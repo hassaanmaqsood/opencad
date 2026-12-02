@@ -108,11 +108,13 @@ export const DEFAULT_TORUS_CDML = `<?xml version="1.0" encoding="UTF-8"?>
       <def name="q1" expr="(u * x + w * y) / r_xy"/>
       <def name="q2" expr="(w * x - u * y) / r_xy"/>
 
-      <!-- C1 R-function intersection of twisted square cross-section -->
+      <!-- C1 R-function intersection of twisted square cross-section (r_xy >= 4.0 excludes the (0,0,z) polar axis) -->
       <def name="d_tube"
         expr="r_intersect(
-                abs_smooth(q1, 1e-3) - ref(a),
-                abs_smooth(q2, 1e-3) - ref(a))"/>
+                r_intersect(
+                  abs_smooth(q1, 1e-3) - ref(a),
+                  abs_smooth(q2, 1e-3) - ref(a)),
+                4.0 - r_xy)"/>
 
       <!-- Intersect with z >= 0 (-z <= 0) so the bottom sits flat on the 3D printer build plate -->
       <field expr="r_intersect(d_tube, 0.0 - z)"/>

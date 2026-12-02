@@ -1,0 +1,44 @@
+{
+  "$schema": "https://opencad.dev/schemas/opencad.config.v1.json",
+  "implicit": {
+    "default_octree_depth": 5,
+    "min_octree_depth": 2,
+    "max_octree_depth": 6,
+    "anisotropic_aspect_threshold": 2.0,
+    "max_anisotropic_axis_multiplier": 2,
+    "default_qef_reg": 0.0001,
+    "qef_svd_tol": 0.05,
+    "qef_smooth_trust_margin": 0.08,
+    "qef_crease_trust_margin": 0.40,
+    "qef_crease_gauss_newton_iters": 3,
+    "qef_surface_newton_iters": 8,
+    "qef_crease_surface_fallback_tol": 0.015,
+    "quad_isosurface_tie_tol": 0.04,
+    "quad_quality_tie_tol": 0.02,
+    "sharp_edge_recovery_enabled": true,
+    "sharp_edge_recovery_cos_threshold": 0.75,
+    "sharp_edge_recovery_sdf_tol": 0.04,
+    "singularity_probe_delta_mm": 0.015,
+    "singularity_neighbor_threshold": 0.5
+  },
+  "tessellation": {
+    "default_chord_tol_mm": 0.05,
+    "default_angle_tol_rad": 0.1,
+    "sliver_cleanup_enabled": true,
+    "sliver_cleanup_passes": 4,
+    "sliver_flip_quality_threshold": 0.16
+  },
+  "step_export": {
+    "cylinder_fit_tol_mm": 0.001,
+    "planar_normal_dot_tol": 0.99999,
+    "coplanar_dist_tol_mm": 0.0001
+  },
+  "viewport": {
+    "crease_normals_angle_deg": 35.0,
+    "default_wireframe": false
+  },
+  "wasm": {
+    "initial_memory_pages": 128,
+    "max_memory_pages": 2048
+  }
+}

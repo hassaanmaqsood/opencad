@@ -1,15 +1,143 @@
 const std = @import("std");
 
+const ImplicitConfig = struct {
+    default_octree_depth: u5 = 5,
+    min_octree_depth: u5 = 2,
+    max_octree_depth: u5 = 6,
+    anisotropic_aspect_threshold: f64 = 2.0,
+    max_anisotropic_axis_multiplier: usize = 2,
+    default_qef_reg: f64 = 1e-4,
+    qef_svd_tol: f64 = 0.05,
+    qef_smooth_trust_margin: f64 = 0.08,
+    qef_crease_trust_margin: f64 = 0.40,
+    qef_crease_gauss_newton_iters: usize = 3,
+    qef_surface_newton_iters: usize = 8,
+    qef_crease_surface_fallback_tol: f64 = 0.015,
+    quad_isosurface_tie_tol: f64 = 0.04,
+    quad_quality_tie_tol: f64 = 0.02,
+    sharp_edge_recovery_enabled: bool = true,
+    sharp_edge_recovery_cos_threshold: f64 = 0.75,
+    sharp_edge_recovery_sdf_tol: f64 = 0.04,
+    singularity_probe_delta_mm: f64 = 0.015,
+    singularity_neighbor_threshold: f64 = 0.5,
+};
+
+const TessellationConfig = struct {
+    default_chord_tol_mm: f32 = 0.05,
+    default_angle_tol_rad: f32 = 0.1,
+    sliver_cleanup_enabled: bool = true,
+    sliver_cleanup_passes: usize = 4,
+    sliver_flip_quality_threshold: f64 = 0.16,
+};
+
+const StepExportConfig = struct {
+    cylinder_fit_tol_mm: f64 = 1e-3,
+    planar_normal_dot_tol: f64 = 0.99999,
+    coplanar_dist_tol_mm: f64 = 1e-4,
+};
+
+const ViewportConfig = struct {
+    crease_normals_angle_deg: f32 = 35.0,
+    default_wireframe: bool = false,
+};
+
+const WasmConfig = struct {
+    initial_memory_pages: u32 = 128,
+    max_memory_pages: u32 = 2048,
+};
+
+const PrecompileConfig = struct {
+    implicit: ImplicitConfig = .{},
+    tessellation: TessellationConfig = .{},
+    step_export: StepExportConfig = .{},
+    viewport: ViewportConfig = .{},
+    wasm: WasmConfig = .{},
+};
+
+fn loadPrecompileConfig(b: *std.Build, config_rel_path: []const u8) PrecompileConfig {
+    const raw = b.root.root_dir.handle.readFileAlloc(b.graph.io, config_rel_path, b.allocator, .limited(64 * 1024)) catch {
+        return .{};
+    };
+    const parsed = std.json.parseFromSlice(PrecompileConfig, b.allocator, raw, .{
+        .ignore_unknown_fields = true,
+    }) catch {
+        return .{};
+    };
+    var cfg = parsed.value;
+
+    // Enforce hard fail-safe ceilings at pre-compile time
+    cfg.implicit.min_octree_depth = std.math.clamp(cfg.implicit.min_octree_depth, 2, 6);
+    cfg.implicit.max_octree_depth = std.math.clamp(cfg.implicit.max_octree_depth, cfg.implicit.min_octree_depth, 7);
+    cfg.implicit.default_octree_depth = std.math.clamp(cfg.implicit.default_octree_depth, cfg.implicit.min_octree_depth, cfg.implicit.max_octree_depth);
+    cfg.implicit.max_anisotropic_axis_multiplier = std.math.clamp(cfg.implicit.max_anisotropic_axis_multiplier, 1, 2);
+    cfg.implicit.anisotropic_aspect_threshold = std.math.clamp(cfg.implicit.anisotropic_aspect_threshold, 1.25, 16.0);
+    cfg.implicit.default_qef_reg = std.math.clamp(cfg.implicit.default_qef_reg, 1e-8, 1e-1);
+    cfg.implicit.qef_svd_tol = std.math.clamp(cfg.implicit.qef_svd_tol, 1e-4, 0.5);
+    cfg.implicit.qef_smooth_trust_margin = std.math.clamp(cfg.implicit.qef_smooth_trust_margin, 0.0, 0.5);
+    cfg.implicit.qef_crease_trust_margin = std.math.clamp(cfg.implicit.qef_crease_trust_margin, cfg.implicit.qef_smooth_trust_margin, 0.75);
+    cfg.implicit.qef_crease_gauss_newton_iters = std.math.clamp(cfg.implicit.qef_crease_gauss_newton_iters, 0, 12);
+    cfg.implicit.qef_surface_newton_iters = std.math.clamp(cfg.implicit.qef_surface_newton_iters, 0, 24);
+    cfg.tessellation.sliver_cleanup_passes = std.math.clamp(cfg.tessellation.sliver_cleanup_passes, 0, 16);
+    cfg.viewport.crease_normals_angle_deg = std.math.clamp(cfg.viewport.crease_normals_angle_deg, 5.0, 85.0);
+    cfg.wasm.initial_memory_pages = std.math.clamp(cfg.wasm.initial_memory_pages, 64, 512);
+    cfg.wasm.max_memory_pages = std.math.clamp(cfg.wasm.max_memory_pages, cfg.wasm.initial_memory_pages, 4096);
+
+    return cfg;
+}
+
+fn createBuildConfigOptions(b: *std.Build, cfg: PrecompileConfig) *std.Build.Step.Options {
+    const opts = b.addOptions();
+    opts.addOption(u5, "default_octree_depth", cfg.implicit.default_octree_depth);
+    opts.addOption(u5, "min_octree_depth", cfg.implicit.min_octree_depth);
+    opts.addOption(u5, "max_octree_depth", cfg.implicit.max_octree_depth);
+    opts.addOption(f64, "anisotropic_aspect_threshold", cfg.implicit.anisotropic_aspect_threshold);
+    opts.addOption(usize, "max_anisotropic_axis_multiplier", cfg.implicit.max_anisotropic_axis_multiplier);
+    opts.addOption(f64, "default_qef_reg", cfg.implicit.default_qef_reg);
+    opts.addOption(f64, "qef_svd_tol", cfg.implicit.qef_svd_tol);
+    opts.addOption(f64, "qef_smooth_trust_margin", cfg.implicit.qef_smooth_trust_margin);
+    opts.addOption(f64, "qef_crease_trust_margin", cfg.implicit.qef_crease_trust_margin);
+    opts.addOption(usize, "qef_crease_gauss_newton_iters", cfg.implicit.qef_crease_gauss_newton_iters);
+    opts.addOption(usize, "qef_surface_newton_iters", cfg.implicit.qef_surface_newton_iters);
+    opts.addOption(f64, "qef_crease_surface_fallback_tol", cfg.implicit.qef_crease_surface_fallback_tol);
+    opts.addOption(f64, "quad_isosurface_tie_tol", cfg.implicit.quad_isosurface_tie_tol);
+    opts.addOption(f64, "quad_quality_tie_tol", cfg.implicit.quad_quality_tie_tol);
+    opts.addOption(bool, "sharp_edge_recovery_enabled", cfg.implicit.sharp_edge_recovery_enabled);
+    opts.addOption(f64, "sharp_edge_recovery_cos_threshold", cfg.implicit.sharp_edge_recovery_cos_threshold);
+    opts.addOption(f64, "sharp_edge_recovery_sdf_tol", cfg.implicit.sharp_edge_recovery_sdf_tol);
+    opts.addOption(f64, "singularity_probe_delta_mm", cfg.implicit.singularity_probe_delta_mm);
+    opts.addOption(f64, "singularity_neighbor_threshold", cfg.implicit.singularity_neighbor_threshold);
+
+    opts.addOption(f32, "default_chord_tol_mm", cfg.tessellation.default_chord_tol_mm);
+    opts.addOption(f32, "default_angle_tol_rad", cfg.tessellation.default_angle_tol_rad);
+    opts.addOption(bool, "sliver_cleanup_enabled", cfg.tessellation.sliver_cleanup_enabled);
+    opts.addOption(usize, "sliver_cleanup_passes", cfg.tessellation.sliver_cleanup_passes);
+    opts.addOption(f64, "sliver_flip_quality_threshold", cfg.tessellation.sliver_flip_quality_threshold);
+
+    opts.addOption(f64, "step_cylinder_fit_tol_mm", cfg.step_export.cylinder_fit_tol_mm);
+    opts.addOption(f64, "step_planar_normal_dot_tol", cfg.step_export.planar_normal_dot_tol);
+    opts.addOption(f64, "step_coplanar_dist_tol_mm", cfg.step_export.coplanar_dist_tol_mm);
+
+    opts.addOption(f32, "viewport_crease_normals_angle_deg", cfg.viewport.crease_normals_angle_deg);
+    opts.addOption(u32, "wasm_initial_memory_pages", cfg.wasm.initial_memory_pages);
+    opts.addOption(u32, "wasm_max_memory_pages", cfg.wasm.max_memory_pages);
+    return opts;
+}
+
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
     const strip = b.option(bool, "strip", "Strip debug symbols") orelse true;
+    const config_path = b.option([]const u8, "config", "Path to pre-compile opencad.config.json (relative to kernel-zig)") orelse "../opencad.config.json";
+
+    const pre_cfg = loadPrecompileConfig(b, config_path);
+    const build_config_opts = createBuildConfigOptions(b, pre_cfg);
 
     const kernel_mod = b.createModule(.{
         .root_source_file = b.path("src/main.zig"),
         .target = target,
         .optimize = optimize,
     });
+    kernel_mod.addOptions("build_config", build_config_opts);
 
     const test_step = b.step("test", "Run all CAD kernel unit tests with leak checks");
 
@@ -63,6 +191,7 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = .ReleaseSafe,
     });
+    kernel_mod_harden.addOptions("build_config", build_config_opts);
 
     inline for (test_files) |test_path| {
         const test_mod_harden = b.createModule(.{
@@ -111,6 +240,7 @@ pub fn build(b: *std.Build) void {
             .optimize = .ReleaseFast,
             .strip = strip,
         });
+        wasm_mod.addOptions("build_config", build_config_opts);
 
         const wasm = b.addExecutable(.{
             .name = wt.name,
@@ -123,8 +253,8 @@ pub fn build(b: *std.Build) void {
         wasm.shared_memory = true;
         wasm.global_base = 0x600000;
         wasm.stack_size = 0x0E0000;
-        wasm.initial_memory = 128 * 65536;
-        wasm.max_memory = 2048 * 65536;
+        wasm.initial_memory = @as(u64, pre_cfg.wasm.initial_memory_pages) * 65536;
+        wasm.max_memory = @as(u64, pre_cfg.wasm.max_memory_pages) * 65536;
 
         b.installArtifact(wasm);
 

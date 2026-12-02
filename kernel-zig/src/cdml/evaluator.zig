@@ -1,4 +1,5 @@
 const std = @import("std");
+const config = @import("../config.zig");
 const memory = @import("../memory.zig");
 const memory_map = @import("../memory_map.zig");
 const autodiff = @import("../autodiff.zig");
@@ -233,6 +234,7 @@ pub const DocumentEvaluator = struct {
 pub var registered_imports: ?std.StringHashMap([]const u8) = null;
 pub var active_evaluator: ?DocumentEvaluator = null;
 pub var active_diagnostic: Diagnostic = .{ .code = types.CDML_OK };
+pub var active_diagnostic_len: usize = 0;
 pub var active_mesh_valid: bool = false;
 
 pub fn setDiagnostic(code: u32, id: []const u8, message: []const u8, line: u32) void {
@@ -252,10 +254,10 @@ pub fn writeDiagnosticJson() void {
 
     active_diagnostic.writeJson(&out_buf, alloc) catch return;
 
-    const scratch = memory_map.getMemorySlice(memory_map.SCRATCH_OFFSET, out_buf.items.len + 1);
+    const scratch = memory_map.getMemorySlice(memory_map.DIAGNOSTIC_OFFSET, out_buf.items.len + 1);
     @memcpy(scratch[0..out_buf.items.len], out_buf.items);
     scratch[out_buf.items.len] = 0;
-    tess_export.export_step_len = out_buf.items.len;
+    active_diagnostic_len = out_buf.items.len;
 }
 
 fn detectExprDagCycle(defs_node: *const XmlNode, alloc: std.mem.Allocator) ?[]const u8 {
@@ -691,6 +693,13 @@ pub fn executeBodyAndExports(ev: *DocumentEvaluator) u32 {
         }
     }
 
+    // Reset previous document/iteration export lengths so models without explicit <step>/<stl> tags
+    // never serve stale geometry from an earlier model or pre-slider evaluation.
+    tess_export.export_step_len = 0;
+    tess_export.export_step_is_heap = false;
+    tess_export.export_stl_len = 0;
+    tess_export.export_stl_is_heap = false;
+
     // Process <exports>: tessellate to 0x0F0000, step, stl (§14.1)
     if (root.findChild("exports")) |exp_node| {
         for (exp_node.children.items) |exp| {
@@ -698,8 +707,8 @@ pub fn executeBodyAndExports(ev: *DocumentEvaluator) u32 {
                 const target_id = exp.getAttr("target") orelse (exp.getAttr("source") orelse "");
                 const solid_h = ev.solids.get(target_id) orelse ev.active_solid_h;
                 if (solid_h != 0) {
-                    const chord_tol = if (exp.getAttr("chord-tol") orelse exp.getAttr("linear_deflection")) |c| std.fmt.parseFloat(f32, c) catch 0.05 else 0.05;
-                    const angle_tol = if (exp.getAttr("angle-tol") orelse exp.getAttr("angular_deflection")) |a| std.fmt.parseFloat(f32, a) catch 0.1 else 0.1;
+                    const chord_tol = if (exp.getAttr("chord-tol") orelse exp.getAttr("linear_deflection")) |c| std.fmt.parseFloat(f32, c) catch config.default_chord_tol_mm else config.default_chord_tol_mm;
+                    const angle_tol = if (exp.getAttr("angle-tol") orelse exp.getAttr("angular_deflection")) |a| std.fmt.parseFloat(f32, a) catch config.default_angle_tol_rad else config.default_angle_tol_rad;
                     tess_export.solid_tessellate(solid_h, chord_tol, angle_tol);
                     active_mesh_valid = true;
                     ev.last_tess_solid_h = solid_h;
@@ -2040,8 +2049,8 @@ fn buildRegionImplicitExpr(ev: *DocumentEvaluator, node: *const XmlNode, alloc: 
 fn constructImplicitSolid(ev: *DocumentEvaluator, node: *const XmlNode) !u64 {
     const alloc = ev.allocator;
     var domain_bbox = [6]f64{ -45.0, -45.0, 0.0, 45.0, 45.0, 16.0 };
-    var parsed_depth: u5 = 4;
-    var qef_reg: f64 = 1e-4;
+    var parsed_depth: u5 = config.default_octree_depth;
+    var qef_reg: f64 = config.default_qef_reg;
 
     if (node.findChild("domain")) |d_node| {
         if (d_node.getAttr("xmin")) |s| domain_bbox[0] = ev.evaluateExpression(s, .residual) catch -45.0;
@@ -2051,11 +2060,11 @@ fn constructImplicitSolid(ev: *DocumentEvaluator, node: *const XmlNode) !u64 {
         if (d_node.getAttr("ymax")) |s| domain_bbox[4] = ev.evaluateExpression(s, .residual) catch 45.0;
         if (d_node.getAttr("zmax")) |s| domain_bbox[5] = ev.evaluateExpression(s, .residual) catch 16.0;
         if (d_node.getAttr("octree-depth")) |s| {
-            const d_val = std.fmt.parseInt(u32, s, 10) catch 5;
-            parsed_depth = if (d_val == 5) 5 else @intCast(std.math.clamp(d_val, 2, 4));
+            const d_val = std.fmt.parseInt(u32, s, 10) catch @as(u32, config.default_octree_depth);
+            parsed_depth = @intCast(std.math.clamp(d_val, @as(u32, config.min_octree_depth), @as(u32, config.max_octree_depth)));
         }
         if (d_node.getAttr("qef-reg")) |s| {
-            qef_reg = std.fmt.parseFloat(f64, s) catch 1e-4;
+            qef_reg = std.fmt.parseFloat(f64, s) catch config.default_qef_reg;
         }
     }
 

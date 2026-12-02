@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import { toCreasedNormals } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
+import { OPENCAD_CONFIG } from '../config/opencadConfig';
 import {
   CadMeshRawBuffers,
   CadTessellatedSolidSlice,
@@ -156,7 +157,7 @@ export class MeshManager {
     );
     baseGeometry.setIndex(new THREE.BufferAttribute(buffers.indices, 1));
 
-    const solidGeometry = toCreasedNormals(baseGeometry, (50 * Math.PI) / 180);
+    const solidGeometry = toCreasedNormals(baseGeometry, OPENCAD_CONFIG.viewport.creaseNormalsAngleRad);
     solidGeometry.computeBoundingBox();
     solidGeometry.computeBoundingSphere();
 
@@ -233,7 +234,7 @@ export class MeshManager {
     baseGeometry.setIndex(new THREE.BufferAttribute(slice.indices, 1));
 
     // 2. Generate Crease-Aware Normals (30-degree threshold)
-    const solidGeometry = toCreasedNormals(baseGeometry, (50 * Math.PI) / 180);
+    const solidGeometry = toCreasedNormals(baseGeometry, OPENCAD_CONFIG.viewport.creaseNormalsAngleRad);
     solidGeometry.computeBoundingBox();
     solidGeometry.computeBoundingSphere();
 

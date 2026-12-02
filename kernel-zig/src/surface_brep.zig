@@ -540,6 +540,29 @@ fn cross2D(ax: f64, ay: f64, bx: f64, by: f64, cx: f64, cy: f64) f64 {
     return (bx - ax) * (cy - ay) - (by - ay) * (cx - ax);
 }
 
+/// Normalized 2D triangle quality Q = 2*sqrt(3)*cross2D / (l0^2 + l1^2 + l2^2) in [0, 1] (1 = equilateral, 0 = needle/collinear).
+fn triQuality2D(au: f64, av: f64, bu: f64, bv: f64, cu: f64, cv: f64) f64 {
+    const cr = cross2D(au, av, bu, bv, cu, cv);
+    if (cr <= 1e-14) return 0.0;
+    const d0 = (bu - au) * (bu - au) + (bv - av) * (bv - av);
+    const d1 = (cu - bu) * (cu - bu) + (cv - bv) * (cv - bv);
+    const d2 = (au - cu) * (au - cu) + (av - cv) * (av - cv);
+    const denom = d0 + d1 + d2;
+    if (denom <= 1e-24) return 0.0;
+    return (3.4641016151377544 * cr) / denom;
+}
+
+/// Normalized 3D triangle quality Q = 2*sqrt(3)*||(b-a)x(c-a)|| / (||b-a||^2 + ||c-b||^2 + ||a-c||^2) in [0, 1].
+pub fn triQuality3D(a: Vec3d, b: Vec3d, c: Vec3d) f64 {
+    const e0 = b.sub(a);
+    const e1 = c.sub(b);
+    const e2 = a.sub(c);
+    const cr_len = e0.cross(c.sub(a)).length();
+    const denom = e0.normSq() + e1.normSq() + e2.normSq();
+    if (denom <= 1e-24) return 0.0;
+    return (3.4641016151377544 * cr_len) / denom;
+}
+
 fn pointInTriangle2D(px: f64, py: f64, ax: f64, ay: f64, bx: f64, by: f64, cx: f64, cy: f64) bool {
     const c1 = cross2D(ax, ay, bx, by, px, py);
     const c2 = cross2D(bx, by, cx, cy, px, py);
@@ -695,7 +718,11 @@ pub fn triangulatePolygonWithHoles2D(
         }
 
         var ear_found = false;
-        // Pass 1: strict convex ear with no interior vertices
+        var best_ear_i: usize = 0;
+        var best_ear_q: f64 = -1.0;
+
+        // Pass 1: select strict convex ear with no interior vertices that maximizes triangle quality Q
+        // (eliminates fan-needle slivers around holes and high-resolution NURBS profile boundaries)
         for (0..n) |i| {
             const prev = poly.items[(i + n - 1) % n];
             const curr = poly.items[i];
@@ -716,16 +743,24 @@ pub fn triangulatePolygonWithHoles2D(
             }
 
             if (!contains_other) {
-                if (prev.orig_idx != curr.orig_idx and curr.orig_idx != next.orig_idx and next.orig_idx != prev.orig_idx) {
-                    try out_tris.append(allocator, .{ prev.orig_idx, curr.orig_idx, next.orig_idx });
+                const q = triQuality2D(prev.u, prev.v, curr.u, curr.v, next.u, next.v);
+                if (!ear_found or q > best_ear_q) {
+                    ear_found = true;
+                    best_ear_q = q;
+                    best_ear_i = i;
                 }
-                _ = poly.orderedRemove(i);
-                ear_found = true;
-                break;
             }
         }
 
-        if (!ear_found) {
+        if (ear_found) {
+            const prev = poly.items[(best_ear_i + n - 1) % n];
+            const curr = poly.items[best_ear_i];
+            const next = poly.items[(best_ear_i + 1) % n];
+            if (prev.orig_idx != curr.orig_idx and curr.orig_idx != next.orig_idx and next.orig_idx != prev.orig_idx) {
+                try out_tris.append(allocator, .{ prev.orig_idx, curr.orig_idx, next.orig_idx });
+            }
+            _ = poly.orderedRemove(best_ear_i);
+        } else {
             // Fallback: clip best convex (or least-reflex) vertex to guarantee termination on degenerate bridge slits
             var best_i: usize = 0;
             var best_cr: f64 = -1e30;
@@ -746,6 +781,109 @@ pub fn triangulatePolygonWithHoles2D(
                 try out_tris.append(allocator, .{ prev.orig_idx, curr.orig_idx, next.orig_idx });
             }
             _ = poly.orderedRemove(best_i);
+        }
+    }
+
+    // Lawson / Max-Min-Quality interior diagonal edge-flipping on the planar cap triangulation:
+    // Converts any remaining skinny bridge/ear diagonals into a high-quality Constrained Delaunay
+    // triangulation while leaving all outer and hole boundary edges (incidence == 1) 100% untouched.
+    const tri_start_idx: usize = 0;
+    if (out_tris.items.len > tri_start_idx + 1) {
+        var uv_map = std.AutoHashMap(u32, [2]f64).init(allocator);
+        defer uv_map.deinit();
+        for (outer_pts) |p| try uv_map.put(p.orig_idx, .{ p.u, p.v });
+        for (holes) |h_slice| {
+            for (h_slice) |p| try uv_map.put(p.orig_idx, .{ p.u, p.v });
+        }
+
+        const EdgeAdj = struct {
+            t0: usize,
+            e0: u8,
+            t1: usize = std.math.maxInt(usize),
+            e1: u8 = 0,
+            count: u8 = 1,
+        };
+        var edge_adj = std.AutoHashMap(u64, EdgeAdj).init(allocator);
+        defer edge_adj.deinit();
+
+        for (0..8) |_| {
+            edge_adj.clearRetainingCapacity();
+            for (out_tris.items, 0..) |tri, ti| {
+                for (0..3) |ei| {
+                    const a = tri[ei];
+                    const b = tri[(ei + 1) % 3];
+                    const ek = makeEdgeKey(a, b);
+                    if (edge_adj.getPtr(ek)) |adj| {
+                        if (adj.count == 1) {
+                            adj.t1 = ti;
+                            adj.e1 = @intCast(ei);
+                        }
+                        adj.count +|= 1;
+                    } else {
+                        try edge_adj.put(ek, .{ .t0 = ti, .e0 = @intCast(ei) });
+                    }
+                }
+            }
+
+            var flipped_any = false;
+            var tri_locked = try allocator.alloc(bool, out_tris.items.len);
+            defer allocator.free(tri_locked);
+            @memset(tri_locked, false);
+
+            var it_e = edge_adj.iterator();
+            while (it_e.next()) |entry| {
+                const adj = entry.value_ptr.*;
+                if (adj.count != 2) continue;
+                if (tri_locked[adj.t0] or tri_locked[adj.t1]) continue;
+
+                const t0 = out_tris.items[adj.t0];
+                const t1 = out_tris.items[adj.t1];
+                const u = t0[adj.e0];
+                const v = t0[(adj.e0 + 1) % 3];
+                const opp0 = t0[(adj.e0 + 2) % 3];
+
+                // Verify opposite half-edge orientation (v -> u) in t1
+                const nb_u = t1[adj.e1];
+                const nb_v = t1[(adj.e1 + 1) % 3];
+                if (nb_u != v or nb_v != u) continue;
+                const opp1 = t1[(adj.e1 + 2) % 3];
+                if (opp0 == opp1 or opp0 == u or opp0 == v or opp1 == u or opp1 == v) continue;
+
+                // Link condition: do not flip if edge (opp0, opp1) already exists in cap
+                const new_ek = makeEdgeKey(opp0, opp1);
+                if (edge_adj.contains(new_ek)) continue;
+
+                const pu = uv_map.get(u) orelse continue;
+                const pv = uv_map.get(v) orelse continue;
+                const pa = uv_map.get(opp0) orelse continue;
+                const pb = uv_map.get(opp1) orelse continue;
+
+                // New triangles after flipping (u, v) -> (opp0, opp1):
+                // new_t0 = (opp0, opp1, v), new_t1 = (opp1, opp0, u)
+                const cr_new0 = cross2D(pa[0], pa[1], pb[0], pb[1], pv[0], pv[1]);
+                const cr_new1 = cross2D(pb[0], pb[1], pa[0], pa[1], pu[0], pu[1]);
+                if (cr_new0 <= 1e-11 or cr_new1 <= 1e-11) continue; // quad not strictly convex
+
+                const q_old = @min(
+                    triQuality2D(pu[0], pu[1], pv[0], pv[1], pa[0], pa[1]),
+                    triQuality2D(pv[0], pv[1], pu[0], pu[1], pb[0], pb[1]),
+                );
+                const q_new = @min(
+                    triQuality2D(pa[0], pa[1], pb[0], pb[1], pv[0], pv[1]),
+                    triQuality2D(pb[0], pb[1], pa[0], pa[1], pu[0], pu[1]),
+                );
+
+                if (q_new > q_old + 1e-4) {
+                    out_tris.items[adj.t0] = .{ opp0, opp1, v };
+                    out_tris.items[adj.t1] = .{ opp1, opp0, u };
+                    tri_locked[adj.t0] = true;
+                    tri_locked[adj.t1] = true;
+                    // Reserve new_ek so no other flip in this sweep creates a duplicate edge
+                    try edge_adj.put(new_ek, .{ .t0 = adj.t0, .e0 = 0, .t1 = adj.t1, .e1 = 0, .count = 2 });
+                    flipped_any = true;
+                }
+            }
+            if (!flipped_any) break;
         }
     }
 }
@@ -3464,25 +3602,42 @@ fn findEdgeZeroCrossing(
     const denom = @abs(f0) + @abs(f1);
     var t_cur: f64 = if (denom > 1e-15) std.math.clamp(@abs(f0) / denom, 0.02, 0.98) else 0.5;
 
-    for (0..6) |_| {
+    for (0..14) |iter| {
         const pt = p0.add(p1.sub(p0).scale(t_cur));
         const fm = sign_mul * evalSolidSignedDistance(other_h, pt) + collar;
         if (@abs(fm) < 1e-7) break;
+        const prev_span = t_hi - t_lo;
         if ((flo >= 0.0 and fm >= 0.0) or (flo < 0.0 and fm < 0.0)) {
             t_lo = t_cur;
             flo = fm;
+            // Illinois anti-stagnation: scale opposite endpoint weight when same side repeats
+            fhi *= 0.5;
         } else {
             t_hi = t_cur;
             fhi = fm;
+            flo *= 0.5;
         }
+        if (t_hi - t_lo < 1e-9) break;
         const span_d = @abs(flo) + @abs(fhi);
-        const secant_t = if (span_d > 1e-15) t_lo + (t_hi - t_lo) * (@abs(flo) / span_d) else 0.5 * (t_lo + t_hi);
-        // Safeguard secant step within the bracket [t_lo, t_hi]
-        const margin = 0.05 * (t_hi - t_lo);
-        t_cur = std.math.clamp(secant_t, t_lo + margin, t_hi - margin);
+        const use_bisect = (iter % 3 == 2) or ((t_hi - t_lo) > 0.75 * prev_span);
+        const next_t = if (!use_bisect and span_d > 1e-15)
+            t_lo + (t_hi - t_lo) * (@abs(flo) / span_d)
+        else
+            0.5 * (t_lo + t_hi);
+        // Safeguard step within the bracket [t_lo, t_hi]
+        const margin = 0.02 * (t_hi - t_lo);
+        t_cur = std.math.clamp(next_t, t_lo + margin, t_hi - margin);
     }
 
     const pos = p0.add(p1.sub(p0).scale(t_cur));
+    // Snap grazing edge-vertex intersections within the CSG weld radius (1e-4 mm) directly onto the
+    // canonical endpoint so neither adjacent triangle emits a sub-micron needle sliver along this edge.
+    if (vec3LenSq(pos.sub(p0)) <= 1e-8) {
+        return .{ .pos = p0, .nrm = n0 };
+    }
+    if (vec3LenSq(pos.sub(p1)) <= 1e-8) {
+        return .{ .pos = p1, .nrm = n1 };
+    }
     const nrm = n0.scale(1.0 - t_cur).add(n1.scale(t_cur)).normalize();
     return .{ .pos = pos, .nrm = nrm };
 }
@@ -3557,8 +3712,28 @@ fn clipAndEmitCsgTriangle(
 
         const m_bc = findEdgeZeroCrossing(other_h, verts[b], s_vals[b], verts[c], s_vals[c], sign_mul, collar);
         const m_ca = findEdgeZeroCrossing(other_h, verts[c], s_vals[c], verts[a], s_vals[a], sign_mul, collar);
-        try addWeldedCsgTriangle(out, allocator, weld_map, verts[a], verts[b], m_bc, invert, tid, curv);
-        try addWeldedCsgTriangle(out, allocator, weld_map, verts[a], m_bc, m_ca, invert, tid, curv);
+
+        // Choose whichever interior quad diagonal ((a, m_bc) vs (b, m_ca)) maximizes minimum triangle quality Q
+        const parent_n = verts[1].pos.sub(verts[0].pos).cross(verts[2].pos.sub(verts[0].pos));
+        const q_diag_a = @min(
+            triQuality3D(verts[a].pos, verts[b].pos, m_bc.pos),
+            triQuality3D(verts[a].pos, m_bc.pos, m_ca.pos),
+        );
+        const q_diag_b = @min(
+            triQuality3D(verts[a].pos, verts[b].pos, m_ca.pos),
+            triQuality3D(verts[b].pos, m_bc.pos, m_ca.pos),
+        );
+        const nb1 = verts[b].pos.sub(verts[a].pos).cross(m_ca.pos.sub(verts[a].pos));
+        const nb2 = m_bc.pos.sub(verts[b].pos).cross(m_ca.pos.sub(verts[b].pos));
+        const diag_b_valid = (nb1.dot(parent_n) >= 0.0 and nb2.dot(parent_n) >= 0.0);
+
+        if (diag_b_valid and q_diag_b > q_diag_a + 1e-4) {
+            try addWeldedCsgTriangle(out, allocator, weld_map, verts[a], verts[b], m_ca, invert, tid, curv);
+            try addWeldedCsgTriangle(out, allocator, weld_map, verts[b], m_bc, m_ca, invert, tid, curv);
+        } else {
+            try addWeldedCsgTriangle(out, allocator, weld_map, verts[a], verts[b], m_bc, invert, tid, curv);
+            try addWeldedCsgTriangle(out, allocator, weld_map, verts[a], m_bc, m_ca, invert, tid, curv);
+        }
     }
 }
 

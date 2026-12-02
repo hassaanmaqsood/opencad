@@ -28,6 +28,7 @@ import { parseStep, exportStep } from './step_io';
 import { exportStl } from './stl_io';
 import { solveAssemblyClient } from './assembly_solver';
 import { getAssetUrl } from '../utils/assets';
+import { OPENCAD_CONFIG } from '../config/opencadConfig';
 
 interface WasmExports {
   memory: WebAssembly.Memory;
@@ -147,8 +148,10 @@ let cachedRollbackIndex: number = cachedDagNodes.length - 1;
 let activeSlice: CadTessellatedSolidSlice | null = null;
 
 function createSharedWasmMemory(): WebAssembly.Memory {
+  const initial = OPENCAD_CONFIG.wasm.initialMemoryPages;
+  const maximum = OPENCAD_CONFIG.wasm.maxMemoryPages;
   try {
-    return new WebAssembly.Memory({ initial: 128, maximum: 512, shared: true });
+    return new WebAssembly.Memory({ initial, maximum, shared: true });
   } catch (err) {
     console.warn(
       '[cad.worker] Shared memory creation failed (crossOriginIsolated:',
@@ -158,9 +161,9 @@ function createSharedWasmMemory(): WebAssembly.Memory {
     );
     const WasmMem: any = WebAssembly.Memory;
     try {
-      return new WasmMem({ initial: 128, maximum: 512 });
+      return new WasmMem({ initial, maximum });
     } catch {
-      return new WasmMem({ initial: 128 });
+      return new WasmMem({ initial });
     }
   }
 }
@@ -775,14 +778,14 @@ self.onmessage = async (e: MessageEvent) => {
       self.postMessage({ type: 'CDML_STEP_EXPORTED', requestId: reqId, stepStr: '' });
       return;
     }
-    let stepLen = (wasmExports as any).get_step_len?.() ?? 0;
+    let stepLen = ((wasmExports as any).get_step_len?.() ?? 0) >>> 0;
     if (stepLen === 0 && typeof (wasmExports as any).cdml_get_active_solid === 'function') {
       const activeH = (wasmExports as any).cdml_get_active_solid();
       if (activeH) {
-        stepLen = (wasmExports as any).solid_export_step?.(activeH) ?? 0;
+        stepLen = (((wasmExports as any).solid_export_step?.(activeH) ?? 0) >>> 0);
       }
     }
-    const stepPtr = (wasmExports as any).get_step_ptr?.();
+    const stepPtr = ((wasmExports as any).get_step_ptr?.() ?? 0) >>> 0;
     let stepStr = '';
     if (stepPtr && stepLen > 0) {
       stepStr = new TextDecoder().decode(new Uint8Array(sharedWasmMemory.buffer, stepPtr, stepLen).slice());
@@ -799,14 +802,14 @@ self.onmessage = async (e: MessageEvent) => {
       self.postMessage({ type: 'CDML_STL_EXPORTED', requestId: reqId, stlBuf: emptyBuf.buffer }, [emptyBuf.buffer]);
       return;
     }
-    let stlLen = (wasmExports as any).get_stl_len?.() ?? 0;
+    let stlLen = ((wasmExports as any).get_stl_len?.() ?? 0) >>> 0;
     if (stlLen === 0 && typeof (wasmExports as any).cdml_get_active_solid === 'function') {
       const activeH = (wasmExports as any).cdml_get_active_solid();
       if (activeH) {
-        stlLen = (wasmExports as any).solid_export_stl?.(activeH, true) ?? 0;
+        stlLen = (((wasmExports as any).solid_export_stl?.(activeH, true) ?? 0) >>> 0);
       }
     }
-    const stlPtr = (wasmExports as any).get_stl_ptr?.();
+    const stlPtr = ((wasmExports as any).get_stl_ptr?.() ?? 0) >>> 0;
     let stlBuf = new Uint8Array(0);
     if (stlPtr && stlLen > 0) {
       stlBuf = new Uint8Array(sharedWasmMemory.buffer, stlPtr, stlLen).slice();

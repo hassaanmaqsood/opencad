@@ -1,4 +1,5 @@
 const std = @import("std");
+const config = @import("config.zig");
 const memory = @import("memory.zig");
 const autodiff = @import("autodiff.zig");
 const constraint_sys = @import("constraint_sys.zig");
@@ -14,8 +15,8 @@ pub const SUBSHAPE_FACE = surface_brep.SUBSHAPE_FACE;
 pub const ERR_IMPLICIT_EMPTY_DOMAIN: u32 = 0x0501;
 pub const ERR_IMPLICIT_GRAD_ZERO: u32 = 0x0502;
 
-pub var active_octree_depth: u5 = 5; // Default 2^5 = 32^3 adaptive octree resolution
-pub var active_qef_reg: f64 = 1e-4;
+pub var active_octree_depth: u5 = config.default_octree_depth;
+pub var active_qef_reg: f64 = config.default_qef_reg;
 pub var last_implicit_status: u32 = 0;
 pub var last_pruned_nodes: usize = 0;
 pub var last_evaluated_leaves: usize = 0;
@@ -27,8 +28,8 @@ pub const ImplicitSolid = struct {
     scalar_expr_h: u64,
     bbox_min: Vec3d,
     bbox_max: Vec3d,
-    octree_depth: u5 = 5,
-    qef_reg: f64 = 1e-4,
+    octree_depth: u5 = config.default_octree_depth,
+    qef_reg: f64 = config.default_qef_reg,
 };
 
 var next_implicit_id: u32 = 1;
@@ -41,8 +42,9 @@ pub fn freeImplicitSolid(handle: u64) void {
     surface_brep.solid_free(handle);
 }
 
+/// 18-bit-per-axis grid key (54 bits total), leaving 10 free bits for component/corner tagging.
 fn packGridKey(ix: usize, iy: usize, iz: usize) u64 {
-    return (@as(u64, @intCast(ix)) << 40) | (@as(u64, @intCast(iy)) << 20) | @as(u64, @intCast(iz));
+    return (@as(u64, @intCast(ix)) << 36) | (@as(u64, @intCast(iy)) << 18) | @as(u64, @intCast(iz));
 }
 
 /// Solves the 3x3 symmetric positive semi-definite QEF system A * u = rhs
@@ -127,7 +129,7 @@ fn solveQefSvd3x3(A: *const [9]f64, rhs: *const [3]f64, svd_tol: f64, reg: f64, 
     const eigs = [3]f64{ e0, e1, e2 };
     var rank: u8 = 0;
     var u = [3]f64{ 0.0, 0.0, 0.0 };
-    const eff_reg = @max(reg, 1e-3);
+    const eff_reg = @max(reg, 1e-8);
 
     for (0..3) |i| {
         const lam = eigs[i];
@@ -173,7 +175,7 @@ fn clipRayToBox(origin: Vec3d, u: Vec3d, box_min: Vec3d, box_max: Vec3d) Vec3d {
 }
 
 /// Implements solid_implicit_field using adaptive Octree Interval Arithmetic pruning
-/// and QEF Dual Contouring driven by exact analytical Dual-Number gradients (§3.2, §8.3).
+/// and Manifold QEF Dual Contouring driven by exact analytical Dual-Number gradients (§3.2, §8.3).
 pub fn solid_implicit_field(
     scalar_expr_h: u64,
     bbox_ptr: [*]const f64,
@@ -194,8 +196,11 @@ pub fn solid_implicit_field_WithParams(
     const b_min = Vec3d.init(bbox_ptr[0], bbox_ptr[1], bbox_ptr[2]);
     const b_max = Vec3d.init(bbox_ptr[3], bbox_ptr[4], bbox_ptr[5]);
 
-    const depth: u5 = if (octree_depth >= 2 and octree_depth <= 6) octree_depth else 5;
-    const reg: f64 = if (qef_reg > 0.0) qef_reg else 1e-4;
+    const depth: u5 = if (octree_depth >= config.min_octree_depth and octree_depth <= config.max_octree_depth)
+        octree_depth
+    else
+        config.default_octree_depth;
+    const reg: f64 = if (qef_reg > 0.0) qef_reg else config.default_qef_reg;
 
     const solid = ImplicitSolid{
         .solid_id = solid_id,
@@ -232,11 +237,16 @@ const OctreeContext = struct {
     dy: f64,
     dz: f64,
     max_depth: u5,
-    grid_n: usize,
+    grid_nx: usize,
+    grid_ny: usize,
+    grid_nz: usize,
     qef_reg: f64,
     alloc: std.mem.Allocator,
     corner_cache: std.AutoHashMap(u64, f64),
-    cell_vert_map: std.AutoHashMap(u64, u32),
+    cell_processed: std.AutoHashMap(u64, void),
+    cell_comp_vert_map: std.AutoHashMap(u64, u32),
+    cell_corner_comp: std.AutoHashMap(u64, u3),
+    vert_qef_rank: std.ArrayList(u8),
     active_leaves: std.ArrayList([3]usize),
     brep: *BRepSolid,
     pruned_nodes: usize = 0,
@@ -288,17 +298,19 @@ const OctreeContext = struct {
     }
 
     /// Evaluates the raw scalar field and filters removable 0/0 coordinate singularities
-    /// (where a single point evaluates <= 0 while all 4 orthogonal XY neighbors at sub-voxel
-    /// offset are strictly positive).
+    /// (such as a polar-axis division singularity where a point evaluates <= 0 or NaN while
+    /// all 4 tightly-spaced orthogonal XY neighbors at `singularity_probe_delta_mm` jump above
+    /// `singularity_neighbor_threshold`), without ever perturbing genuine thin sharp ridges.
     fn evalRawFiltered(self: *OctreeContext, x: f64, y: f64, z: f64) f64 {
         var raw_val = autodiff.expr_eval(self.expr_h, &[3]f64{ x, y, z }, 3, null);
-        if (raw_val <= 0.0) {
-            const delta = 0.05 * @min(self.dx, self.dy);
+        if (std.math.isNan(raw_val) or raw_val <= 0.0) {
+            const delta = config.singularity_probe_delta_mm;
+            const thresh = config.singularity_neighbor_threshold;
             const f_xp = autodiff.expr_eval(self.expr_h, &[3]f64{ x + delta, y, z }, 3, null);
             const f_xm = autodiff.expr_eval(self.expr_h, &[3]f64{ x - delta, y, z }, 3, null);
             const f_yp = autodiff.expr_eval(self.expr_h, &[3]f64{ x, y + delta, z }, 3, null);
             const f_ym = autodiff.expr_eval(self.expr_h, &[3]f64{ x, y - delta, z }, 3, null);
-            if (f_xp > 1e-2 and f_xm > 1e-2 and f_yp > 1e-2 and f_ym > 1e-2) {
+            if (f_xp > thresh and f_xm > thresh and f_yp > thresh and f_ym > thresh) {
                 raw_val = 0.25 * (f_xp + f_xm + f_yp + f_ym);
                 self.singularities_filtered += 1;
             }
@@ -394,9 +406,206 @@ const OctreeContext = struct {
         return Vec3d.init(out_grad[0] / grad_norm, out_grad[1] / grad_norm, out_grad[2] / grad_norm);
     }
 
+    /// Solves the QEF + Active-Crease Multi-Plane Gauss-Newton + Surface-Newton vertex for one
+    /// manifold component of a leaf cell and appends it to `self.brep`.
+    fn solveComponentVertex(
+        self: *OctreeContext,
+        cell_min: Vec3d,
+        cell_max: Vec3d,
+        edge_pts: []const Vec3d,
+        edge_nrms: []const Vec3d,
+    ) u32 {
+        const crossing_count = edge_pts.len;
+        var mass_pt = Vec3d.zero();
+        var avg_nrm = Vec3d.zero();
+        for (0..crossing_count) |k| {
+            mass_pt = mass_pt.add(edge_pts[k]);
+            avg_nrm = avg_nrm.add(edge_nrms[k]);
+        }
+        const inv_k = 1.0 / @as(f64, @floatFromInt(crossing_count));
+        mass_pt = mass_pt.scale(inv_k);
+        avg_nrm = avg_nrm.normalize();
+
+        // Assemble unregularized 3x3 QEF normal matrix A = sum_k n_k * n_k^T and rhs = sum_k (n_k . (p_k - mass_pt)) * n_k
+        var A = [9]f64{ 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 };
+        var rhs = [3]f64{ 0.0, 0.0, 0.0 };
+
+        for (0..crossing_count) |k| {
+            const nk = edge_nrms[k];
+            const d = nk.dot(edge_pts[k].sub(mass_pt));
+
+            A[0] += nk.x * nk.x;
+            A[1] += nk.x * nk.y;
+            A[2] += nk.x * nk.z;
+            A[3] += nk.y * nk.x;
+            A[4] += nk.y * nk.y;
+            A[5] += nk.y * nk.z;
+            A[6] += nk.z * nk.x;
+            A[7] += nk.z * nk.y;
+            A[8] += nk.z * nk.z;
+
+            rhs[0] += d * nk.x;
+            rhs[1] += d * nk.y;
+            rhs[2] += d * nk.z;
+        }
+
+        var u_sol = [3]f64{ 0.0, 0.0, 0.0 };
+        const qef_rank = solveQefSvd3x3(&A, &rhs, config.qef_svd_tol, self.qef_reg, &u_sol);
+
+        // Expand trust margin on Rank >= 2 sharp creases so ridge apices lying just across a cell
+        // face are not chopped underground inside the solid.
+        const m_fac: f64 = if (qef_rank >= 2) config.qef_crease_trust_margin else config.qef_smooth_trust_margin;
+        const margin = Vec3d.init(m_fac * self.dx, m_fac * self.dy, m_fac * self.dz);
+        const box_min = cell_min.sub(margin);
+        const box_max = cell_max.add(margin);
+
+        const clamp_min = Vec3d.init(
+            @max(box_min.x, self.domain_min.x),
+            @max(box_min.y, self.domain_min.y),
+            @max(box_min.z, self.domain_min.z),
+        );
+        const clamp_max = Vec3d.init(
+            @min(box_max.x, self.domain_max.x),
+            @min(box_max.y, self.domain_max.y),
+            @min(box_max.z, self.domain_max.z),
+        );
+
+        const u_vec = Vec3d.init(u_sol[0], u_sol[1], u_sol[2]);
+        var dual_v = clipRayToBox(mass_pt, u_vec, clamp_min, clamp_max);
+        dual_v = Vec3d.init(
+            std.math.clamp(dual_v.x, clamp_min.x, clamp_max.x),
+            std.math.clamp(dual_v.y, clamp_min.y, clamp_max.y),
+            std.math.clamp(dual_v.z, clamp_min.z, clamp_max.z),
+        );
+
+        // On Rank >= 2 sharp creases, run multi-plane active-crease Gauss-Newton re-linearization
+        // by probing each crossing branch from dual_v so curved ridges snap onto BOTH intersecting
+        // surfaces simultaneously instead of sliding sideways onto a single face.
+        if (qef_rank >= 2 and config.qef_crease_gauss_newton_iters > 0) {
+            for (0..config.qef_crease_gauss_newton_iters) |_| {
+                var A2 = [9]f64{ 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 };
+                var r2 = [3]f64{ 0.0, 0.0, 0.0 };
+                var used: usize = 0;
+
+                for (0..crossing_count) |ki| {
+                    const dir_k = edge_pts[ki].sub(dual_v);
+                    const dir_len = dir_k.length();
+                    const probe_p = if (dir_len > 1e-4)
+                        dual_v.add(dir_k.scale(@min(0.04, 0.5 * dir_len) / dir_len))
+                    else
+                        edge_pts[ki];
+
+                    var gk: [3]f64 = undefined;
+                    const rf = autodiff.expr_eval(self.expr_h, &[3]f64{ probe_p.x, probe_p.y, probe_p.z }, 3, &gk);
+                    const dd = self.domainBoxSdf(probe_p.x, probe_p.y, probe_p.z);
+
+                    var nk: Vec3d = undefined;
+                    var fk: f64 = undefined;
+                    if (dd > rf + 1e-5) {
+                        nk = self.domainBoxNormal(probe_p.x, probe_p.y, probe_p.z);
+                        fk = dd;
+                    } else {
+                        const gn = @sqrt(gk[0] * gk[0] + gk[1] * gk[1] + gk[2] * gk[2]);
+                        if (gn < 1e-9 or std.math.isNan(gn)) continue;
+                        nk = Vec3d.init(gk[0] / gn, gk[1] / gn, gk[2] / gn);
+                        fk = rf / gn;
+                    }
+
+                    const rhs_d = nk.dot(probe_p.sub(dual_v)) - fk;
+                    A2[0] += nk.x * nk.x;
+                    A2[1] += nk.x * nk.y;
+                    A2[2] += nk.x * nk.z;
+                    A2[3] += nk.y * nk.x;
+                    A2[4] += nk.y * nk.y;
+                    A2[5] += nk.y * nk.z;
+                    A2[6] += nk.z * nk.x;
+                    A2[7] += nk.z * nk.y;
+                    A2[8] += nk.z * nk.z;
+
+                    r2[0] += rhs_d * nk.x;
+                    r2[1] += rhs_d * nk.y;
+                    r2[2] += rhs_d * nk.z;
+                    used += 1;
+                }
+                if (used < 2) break;
+
+                var du = [3]f64{ 0.0, 0.0, 0.0 };
+                _ = solveQefSvd3x3(&A2, &r2, config.qef_svd_tol, self.qef_reg, &du);
+                const step_v = Vec3d.init(du[0], du[1], du[2]);
+                if (step_v.length() < 1e-6) break;
+                dual_v = clipRayToBox(dual_v, step_v, clamp_min, clamp_max);
+            }
+        }
+
+        // Damped Newton-Gradient projection onto exact F(x,y,z) = 0 level set (preserving cell + domain bounds).
+        // On Rank >= 2 vertices that already landed tightly on the crease (|cur_f| < fallback_tol), skip
+        // single-gradient Newton so it cannot slide the vertex sideways off the ridge.
+        const max_step = 0.35 * @max(self.dx, @max(self.dy, self.dz));
+        var cur_f = self.evalBoundedPoint(dual_v.x, dual_v.y, dual_v.z);
+        const newton_trigger: f64 = if (qef_rank >= 2) config.qef_crease_surface_fallback_tol else 1e-9;
+
+        if (@abs(cur_f) >= newton_trigger) {
+            for (0..config.qef_surface_newton_iters) |_| {
+                if (@abs(cur_f) < 1e-9) break;
+                var g_step: [3]f64 = undefined;
+                const raw_f_v = autodiff.expr_eval(self.expr_h, &[3]f64{ dual_v.x, dual_v.y, dual_v.z }, 3, &g_step);
+                const d_dom_v = self.domainBoxSdf(dual_v.x, dual_v.y, dual_v.z);
+
+                // If on the domain cap boundary but raw_f != 0 near the rim, project along raw_f gradient
+                // tangent to the domain boundary so curved cylinder/torus rims sit on exact F_raw = 0.
+                const target_f = if (d_dom_v >= -1e-4 and @abs(raw_f_v) < 0.5 * @max(self.dx, self.dy)) raw_f_v else cur_f;
+                if (d_dom_v > raw_f_v + 1e-5 and @abs(raw_f_v) >= 0.5 * @max(self.dx, self.dy)) {
+                    const dn = self.domainBoxNormal(dual_v.x, dual_v.y, dual_v.z);
+                    g_step = .{ dn.x, dn.y, dn.z };
+                }
+
+                const g_sq = g_step[0] * g_step[0] + g_step[1] * g_step[1] + g_step[2] * g_step[2];
+                if (g_sq < 1e-18 or std.math.isNan(g_sq)) break;
+
+                var alpha = target_f / g_sq;
+                const step_len = @abs(alpha) * @sqrt(g_sq);
+                if (step_len > max_step) {
+                    alpha *= (max_step / step_len);
+                }
+
+                const step_vec = Vec3d.init(-alpha * g_step[0], -alpha * g_step[1], -alpha * g_step[2]);
+                var next_v = dual_v.add(step_vec);
+                next_v = Vec3d.init(
+                    std.math.clamp(next_v.x, clamp_min.x, clamp_max.x),
+                    std.math.clamp(next_v.y, clamp_min.y, clamp_max.y),
+                    std.math.clamp(next_v.z, clamp_min.z, clamp_max.z),
+                );
+                const next_f = self.evalBoundedPoint(next_v.x, next_v.y, next_v.z);
+                if (@abs(next_f) <= @abs(cur_f) + 1e-7) {
+                    dual_v = next_v;
+                    cur_f = next_f;
+                } else {
+                    break;
+                }
+            }
+        }
+
+        // Compute final vertex normal: on Rank >= 2 creases, use the balanced average of crossing normals
+        // so adjacent face normals are not biased toward whichever side of the crease dual_v landed on.
+        var v_grad: [3]f64 = undefined;
+        const final_nrm = if (qef_rank >= 2)
+            avg_nrm
+        else if (self.evalSurfaceNormalAt(dual_v, &v_grad)) |n|
+            n
+        else
+            avg_nrm;
+
+        const v_idx: u32 = @intCast(self.brep.vertices.items.len);
+        self.brep.vertices.append(self.alloc, dual_v) catch return 0;
+        self.brep.normals.append(self.alloc, final_nrm) catch return 0;
+        self.vert_qef_rank.append(self.alloc, qef_rank) catch return 0;
+        return v_idx;
+    }
+
     fn processLeafCell(self: *OctreeContext, ix: usize, iy: usize, iz: usize) void {
         const cell_key = packGridKey(ix, iy, iz);
-        if (self.cell_vert_map.contains(cell_key)) return;
+        if (self.cell_processed.contains(cell_key)) return;
+        self.cell_processed.put(cell_key, {}) catch return;
 
         self.evaluated_leaves += 1;
 
@@ -429,165 +638,117 @@ const OctreeContext = struct {
             .{ 0, 4 }, .{ 1, 5 }, .{ 2, 6 }, .{ 3, 7 }, // Z-axis edges
         };
 
-        var edge_pts: [12]Vec3d = undefined;
-        var edge_nrms: [12]Vec3d = undefined;
-        var crossing_count: usize = 0;
-        var mass_pt = Vec3d.init(0.0, 0.0, 0.0);
-        var avg_nrm = Vec3d.init(0.0, 0.0, 0.0);
+        // Manifold Dual Contouring: partition inside (<= 0) corners into cube-edge connected components
+        // so + - + - checkerboard saddle/crest faces never collapse into 4-manifold bowtie pinch edges.
+        var comp_of_corner = [8]u3{ 0, 0, 0, 0, 0, 0, 0, 0 };
+        var visited = [8]bool{ false, false, false, false, false, false, false, false };
+        var comp_count: u3 = 0;
 
-        for (edges) |e| {
-            const fa = c_vals[e[0]];
-            const fb = c_vals[e[1]];
-            if ((fa <= 0.0 and fb > 0.0) or (fa > 0.0 and fb <= 0.0)) {
-                const pa = self.cornerPos(c_coords[e[0]][0], c_coords[e[0]][1], c_coords[e[0]][2]);
-                const pb = self.cornerPos(c_coords[e[1]][0], c_coords[e[1]][1], c_coords[e[1]][2]);
-                const pk = self.findEdgeZeroCrossing(pa, pb, fa, fb);
-
-                var grad: [3]f64 = undefined;
-                const nk = self.evalSurfaceNormalAt(pk, &grad) orelse {
-                    // CDML §8.1 & §13.1: Reject fields with ||grad F|| < 1e-12 on the zero isosurface
-                    self.grad_zero_detected = true;
-                    return;
-                };
-
-                edge_pts[crossing_count] = pk;
-                edge_nrms[crossing_count] = nk;
-                crossing_count += 1;
-
-                mass_pt = mass_pt.add(pk);
-                avg_nrm = avg_nrm.add(nk);
+        for (0..8) |start_k| {
+            if (c_vals[start_k] <= 0.0 and !visited[start_k]) {
+                var stack: [8]usize = undefined;
+                var sp: usize = 0;
+                stack[sp] = start_k;
+                sp += 1;
+                visited[start_k] = true;
+                comp_of_corner[start_k] = comp_count;
+                while (sp > 0) {
+                    sp -= 1;
+                    const cur = stack[sp];
+                    for (edges) |e| {
+                        const nb: ?usize = if (e[0] == cur) e[1] else if (e[1] == cur) e[0] else null;
+                        if (nb) |n_idx| {
+                            if (c_vals[n_idx] <= 0.0 and !visited[n_idx]) {
+                                visited[n_idx] = true;
+                                comp_of_corner[n_idx] = comp_count;
+                                stack[sp] = n_idx;
+                                sp += 1;
+                            }
+                        }
+                    }
+                }
+                comp_count += 1;
             }
         }
+        if (comp_count == 0) return;
 
-        if (crossing_count == 0) return;
-
-        const inv_k = 1.0 / @as(f64, @floatFromInt(crossing_count));
-        mass_pt = mass_pt.scale(inv_k);
-        avg_nrm = avg_nrm.normalize();
-
-        // Assemble unregularized 3x3 QEF normal matrix A = sum_k n_k * n_k^T and rhs = sum_k (n_k . (p_k - mass_pt)) * n_k
-        var A = [9]f64{ 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 };
-        var rhs = [3]f64{ 0.0, 0.0, 0.0 };
-
-        for (0..crossing_count) |k| {
-            const nk = edge_nrms[k];
-            const diff = edge_pts[k].sub(mass_pt);
-            const d = nk.dot(diff);
-
-            A[0] += nk.x * nk.x;
-            A[1] += nk.x * nk.y;
-            A[2] += nk.x * nk.z;
-            A[3] += nk.y * nk.x;
-            A[4] += nk.y * nk.y;
-            A[5] += nk.y * nk.z;
-            A[6] += nk.z * nk.x;
-            A[7] += nk.z * nk.y;
-            A[8] += nk.z * nk.z;
-
-            rhs[0] += d * nk.x;
-            rhs[1] += d * nk.y;
-            rhs[2] += d * nk.z;
+        for (0..8) |k| {
+            self.cell_corner_comp.put((cell_key << 3) | @as(u64, @intCast(k)), comp_of_corner[k]) catch return;
         }
 
         const cell_min = self.cornerPos(ix, iy, iz);
         const cell_max = self.cornerPos(ix + 1, iy + 1, iz + 1);
-        const margin = Vec3d.init(0.08 * self.dx, 0.08 * self.dy, 0.08 * self.dz);
-        const box_min = cell_min.sub(margin);
-        const box_max = cell_max.add(margin);
+        var emitted_any = false;
 
-        var u_sol = [3]f64{ 0.0, 0.0, 0.0 };
-        const qef_rank = solveQefSvd3x3(&A, &rhs, 0.1, self.qef_reg, &u_sol);
-        const u_vec = Vec3d.init(u_sol[0], u_sol[1], u_sol[2]);
-        var dual_v = clipRayToBox(mass_pt, u_vec, box_min, box_max);
+        for (0..comp_count) |ci| {
+            var edge_pts: [12]Vec3d = undefined;
+            var edge_nrms: [12]Vec3d = undefined;
+            var crossing_count: usize = 0;
 
-        // Clamp dual_v to the declared <domain> bounding box so capped vertices never protrude outside domain
-        dual_v = Vec3d.init(
-            std.math.clamp(dual_v.x, @max(box_min.x, self.domain_min.x), @min(box_max.x, self.domain_max.x)),
-            std.math.clamp(dual_v.y, @max(box_min.y, self.domain_min.y), @min(box_max.y, self.domain_max.y)),
-            std.math.clamp(dual_v.z, @max(box_min.z, self.domain_min.z), @min(box_max.z, self.domain_max.z)),
-        );
+            for (edges) |e| {
+                const fa = c_vals[e[0]];
+                const fb = c_vals[e[1]];
+                if ((fa <= 0.0 and fb > 0.0) or (fa > 0.0 and fb <= 0.0)) {
+                    const neg_corner = if (fa <= 0.0) e[0] else e[1];
+                    if (comp_of_corner[neg_corner] != @as(u3, @intCast(ci))) continue;
 
-        // Damped Newton-Gradient projection onto exact F(x,y,z) = 0 level set (preserving domain box bounds)
-        const max_step = (if (qef_rank <= 1) @as(f64, 0.25) else @as(f64, 0.12)) * @min(self.dx, @min(self.dy, self.dz));
-        var cur_f = self.evalBoundedPoint(dual_v.x, dual_v.y, dual_v.z);
+                    const pa = self.cornerPos(c_coords[e[0]][0], c_coords[e[0]][1], c_coords[e[0]][2]);
+                    const pb = self.cornerPos(c_coords[e[1]][0], c_coords[e[1]][1], c_coords[e[1]][2]);
+                    const pk = self.findEdgeZeroCrossing(pa, pb, fa, fb);
 
-        for (0..4) |_| {
-            if (@abs(cur_f) < 1e-9) break;
-            var g_step: [3]f64 = undefined;
-            const raw_f_v = autodiff.expr_eval(self.expr_h, &[3]f64{ dual_v.x, dual_v.y, dual_v.z }, 3, &g_step);
-            const d_dom_v = self.domainBoxSdf(dual_v.x, dual_v.y, dual_v.z);
+                    var grad: [3]f64 = undefined;
+                    const nk = self.evalSurfaceNormalAt(pk, &grad) orelse {
+                        // CDML §8.1 & §13.1: Reject fields with ||grad F|| < 1e-12 on the zero isosurface
+                        self.grad_zero_detected = true;
+                        return;
+                    };
 
-            // If on the domain cap boundary but raw_f != 0 near the rim, project along raw_f gradient
-            // tangent to the domain boundary so curved cylinder/torus rims sit on exact F_raw = 0.
-            const target_f = if (d_dom_v >= -1e-4 and @abs(raw_f_v) < 0.5 * @max(self.dx, self.dy)) raw_f_v else cur_f;
-            if (d_dom_v > raw_f_v + 1e-5 and @abs(raw_f_v) >= 0.5 * @max(self.dx, self.dy)) {
-                const dn = self.domainBoxNormal(dual_v.x, dual_v.y, dual_v.z);
-                g_step = .{ dn.x, dn.y, dn.z };
+                    edge_pts[crossing_count] = pk;
+                    edge_nrms[crossing_count] = nk;
+                    crossing_count += 1;
+                }
             }
 
-            const g_sq = g_step[0] * g_step[0] + g_step[1] * g_step[1] + g_step[2] * g_step[2];
-            if (g_sq < 1e-18 or std.math.isNan(g_sq)) break;
-
-            var alpha = target_f / g_sq;
-            const step_len = @abs(alpha) * @sqrt(g_sq);
-            if (step_len > max_step) {
-                alpha *= (max_step / step_len);
-            }
-
-            const step_vec = Vec3d.init(-alpha * g_step[0], -alpha * g_step[1], -alpha * g_step[2]);
-            var next_v = dual_v.add(step_vec);
-            next_v = Vec3d.init(
-                std.math.clamp(next_v.x, self.domain_min.x, self.domain_max.x),
-                std.math.clamp(next_v.y, self.domain_min.y, self.domain_max.y),
-                std.math.clamp(next_v.z, self.domain_min.z, self.domain_max.z),
-            );
-            const next_f = self.evalBoundedPoint(next_v.x, next_v.y, next_v.z);
-            if (@abs(next_f) <= @abs(cur_f) + 1e-7) {
-                dual_v = next_v;
-                cur_f = next_f;
-            } else {
-                break;
-            }
+            if (crossing_count == 0) continue;
+            const v_idx = self.solveComponentVertex(cell_min, cell_max, edge_pts[0..crossing_count], edge_nrms[0..crossing_count]);
+            self.cell_comp_vert_map.put((cell_key << 3) | @as(u64, @intCast(ci)), v_idx) catch return;
+            emitted_any = true;
         }
 
-        // Compute final vertex normal: on Rank >= 2 creases, use the balanced average of crossing normals
-        // so that adjacent face normals are not biased toward whichever side of the crease dual_v landed on.
-        var v_grad: [3]f64 = undefined;
-        const final_nrm = if (qef_rank >= 2)
-            avg_nrm
-        else if (self.evalSurfaceNormalAt(dual_v, &v_grad)) |n|
-            n
-        else
-            avg_nrm;
-
-        const v_idx: u32 = @intCast(self.brep.vertices.items.len);
-        self.brep.vertices.append(self.alloc, dual_v) catch return;
-        self.brep.normals.append(self.alloc, final_nrm) catch return;
-
-        self.cell_vert_map.put(cell_key, v_idx) catch return;
-        self.active_leaves.append(self.alloc, .{ ix, iy, iz }) catch return;
+        if (emitted_any) {
+            self.active_leaves.append(self.alloc, .{ ix, iy, iz }) catch return;
+        }
     }
 
-    fn getOrCreateCellVert(self: *OctreeContext, ix: usize, iy: usize, iz: usize) ?u32 {
-        const key = packGridKey(ix, iy, iz);
-        if (self.cell_vert_map.get(key)) |v| return v;
-        if (ix < self.grid_n and iy < self.grid_n and iz < self.grid_n) {
+    fn getOrCreateCellVertForCorner(self: *OctreeContext, ix: usize, iy: usize, iz: usize, local_neg_corner: usize) ?u32 {
+        if (ix >= self.grid_nx or iy >= self.grid_ny or iz >= self.grid_nz) return null;
+        const cell_key = packGridKey(ix, iy, iz);
+        if (!self.cell_processed.contains(cell_key)) {
             self.processLeafCell(ix, iy, iz);
-            return self.cell_vert_map.get(key);
         }
-        return null;
+        const comp = self.cell_corner_comp.get((cell_key << 3) | @as(u64, @intCast(local_neg_corner))) orelse 0;
+        return self.cell_comp_vert_map.get((cell_key << 3) | @as(u64, comp));
     }
 
     fn subdivideOctree(self: *OctreeContext, depth: u5, ix: usize, iy: usize, iz: usize) void {
         if (self.grad_zero_detected) return;
 
         const scale: usize = @as(usize, 1) << (self.max_depth - depth);
-        const x0 = self.b_min.x + @as(f64, @floatFromInt(ix * scale)) * self.dx;
-        const y0 = self.b_min.y + @as(f64, @floatFromInt(iy * scale)) * self.dy;
-        const z0 = self.b_min.z + @as(f64, @floatFromInt(iz * scale)) * self.dz;
-        const x1 = self.b_min.x + @as(f64, @floatFromInt((ix + 1) * scale)) * self.dx;
-        const y1 = self.b_min.y + @as(f64, @floatFromInt((iy + 1) * scale)) * self.dy;
-        const z1 = self.b_min.z + @as(f64, @floatFromInt((iz + 1) * scale)) * self.dz;
+        const sx0 = ix * scale;
+        const sy0 = iy * scale;
+        const sz0 = iz * scale;
+        if (sx0 >= self.grid_nx or sy0 >= self.grid_ny or sz0 >= self.grid_nz) return;
+
+        const sx1 = @min(self.grid_nx, (ix + 1) * scale);
+        const sy1 = @min(self.grid_ny, (iy + 1) * scale);
+        const sz1 = @min(self.grid_nz, (iz + 1) * scale);
+
+        const x0 = self.b_min.x + @as(f64, @floatFromInt(sx0)) * self.dx;
+        const y0 = self.b_min.y + @as(f64, @floatFromInt(sy0)) * self.dy;
+        const z0 = self.b_min.z + @as(f64, @floatFromInt(sz0)) * self.dz;
+        const x1 = self.b_min.x + @as(f64, @floatFromInt(sx1)) * self.dx;
+        const y1 = self.b_min.y + @as(f64, @floatFromInt(sy1)) * self.dy;
+        const z1 = self.b_min.z + @as(f64, @floatFromInt(sz1)) * self.dz;
 
         // Evaluate guaranteed Interval Arithmetic bounds [F_min, F_max] on cell box (§3.2, §8.3)
         const box_intervals = [3]Interval{
@@ -621,7 +782,7 @@ const OctreeContext = struct {
         }
 
         if (depth == self.max_depth) {
-            self.processLeafCell(ix, iy, iz);
+            self.processLeafCell(sx0, sy0, sz0);
             return;
         }
 
@@ -635,71 +796,293 @@ const OctreeContext = struct {
             }
         }
     }
-};
 
-fn emitQuad(brep: *BRepSolid, alloc: std.mem.Allocator, face_id: surface_brep.TopoId, v0: u32, v1: u32, v2: u32, v3: u32, flip: bool) void {
-    const p0 = brep.vertices.items[v0];
-    const p1 = brep.vertices.items[v1];
-    const p2 = brep.vertices.items[v2];
-    const p3 = brep.vertices.items[v3];
+    /// Emits a quad split using isosurface-faithful diagonal selection + anti-collinear-ridge-needle tie breaking.
+    fn emitQuad(self: *OctreeContext, face_id: surface_brep.TopoId, v0: u32, v1: u32, v2: u32, v3: u32, flip: bool) void {
+        const brep = self.brep;
+        const alloc = self.alloc;
+        const p0 = brep.vertices.items[v0];
+        const p1 = brep.vertices.items[v1];
+        const p2 = brep.vertices.items[v2];
+        const p3 = brep.vertices.items[v3];
 
-    // Evaluate normals for Diagonal Split A (connecting v0 and v2)
-    const nA1 = if (!flip) (p1.sub(p0)).cross(p2.sub(p0)) else (p2.sub(p0)).cross(p1.sub(p0));
-    const nA2 = if (!flip) (p2.sub(p0)).cross(p3.sub(p0)) else (p3.sub(p0)).cross(p2.sub(p0));
-    const dotA = nA1.dot(nA2);
-    const lenA1 = nA1.length();
-    const lenA2 = nA2.length();
-    const cosA = if (lenA1 > 1e-12 and lenA2 > 1e-12) dotA / (lenA1 * lenA2) else dotA;
+        // Evaluate normals for Diagonal Split A (connecting v0 and v2)
+        const nA1 = if (!flip) (p1.sub(p0)).cross(p2.sub(p0)) else (p2.sub(p0)).cross(p1.sub(p0));
+        const nA2 = if (!flip) (p2.sub(p0)).cross(p3.sub(p0)) else (p3.sub(p0)).cross(p2.sub(p0));
+        const lenA1 = nA1.length();
+        const lenA2 = nA2.length();
+        const cosA = if (lenA1 > 1e-12 and lenA2 > 1e-12) nA1.dot(nA2) / (lenA1 * lenA2) else nA1.dot(nA2);
 
-    // Evaluate normals for Diagonal Split B (connecting v1 and v3)
-    const nB1 = if (!flip) (p1.sub(p0)).cross(p3.sub(p0)) else (p3.sub(p0)).cross(p1.sub(p0));
-    const nB2 = if (!flip) (p2.sub(p1)).cross(p3.sub(p1)) else (p3.sub(p1)).cross(p2.sub(p1));
-    const dotB = nB1.dot(nB2);
-    const lenB1 = nB1.length();
-    const lenB2 = nB2.length();
-    const cosB = if (lenB1 > 1e-12 and lenB2 > 1e-12) dotB / (lenB1 * lenB2) else dotB;
+        // Evaluate normals for Diagonal Split B (connecting v1 and v3)
+        const nB1 = if (!flip) (p1.sub(p0)).cross(p3.sub(p0)) else (p3.sub(p0)).cross(p1.sub(p0));
+        const nB2 = if (!flip) (p2.sub(p1)).cross(p3.sub(p1)) else (p3.sub(p1)).cross(p2.sub(p1));
+        const lenB1 = nB1.length();
+        const lenB2 = nB2.length();
+        const cosB = if (lenB1 > 1e-12 and lenB2 > 1e-12) nB1.dot(nB2) / (lenB1 * lenB2) else nB1.dot(nB2);
 
-    const d02_sq = p2.sub(p0).normSq();
-    const d13_sq = p3.sub(p1).normSq();
+        const choose_b = if (cosA <= -0.05 and cosB > 0.0)
+            true
+        else if (cosB <= -0.05 and cosA > 0.0)
+            false
+        else blk: {
+            // Isosurface-faithful diagonal selection:
+            // Compare |F| at candidate diagonal midpoints & triangle centroids so a quad straddling a
+            // 90° crease ALWAYS splits along the ridge (|F| ~ 0) rather than gouging across it!
+            const mA = p0.add(p2).scale(0.5);
+            const mB = p1.add(p3).scale(0.5);
+            const cA1 = p0.add(p1).add(p2).scale(1.0 / 3.0);
+            const cA2 = p0.add(p2).add(p3).scale(1.0 / 3.0);
+            const cB1 = p0.add(p1).add(p3).scale(1.0 / 3.0);
+            const cB2 = p1.add(p2).add(p3).scale(1.0 / 3.0);
 
-    // Anti-foldover selection: NEVER select a diagonal split that folds the two triangles backwards onto each other!
-    const choose_b = if (cosA <= 0.0 and cosB > 0.0)
-        true
-    else if (cosB <= 0.0 and cosA > 0.0)
-        false
-    else if (cosB > cosA + 0.15)
-        true
-    else if (cosA > cosB + 0.15)
-        false
-    else
-        (d13_sq < d02_sq);
+            const errA = @max(
+                @abs(self.evalBoundedPoint(mA.x, mA.y, mA.z)),
+                @max(@abs(self.evalBoundedPoint(cA1.x, cA1.y, cA1.z)), @abs(self.evalBoundedPoint(cA2.x, cA2.y, cA2.z))),
+            );
+            const errB = @max(
+                @abs(self.evalBoundedPoint(mB.x, mB.y, mB.z)),
+                @max(@abs(self.evalBoundedPoint(cB1.x, cB1.y, cB1.z)), @abs(self.evalBoundedPoint(cB2.x, cB2.y, cB2.z))),
+            );
 
-    if (choose_b) {
-        if (!flip) {
-            brep.indices.appendSlice(alloc, &[_]u32{ v0, v1, v3 }) catch return;
-            brep.triangle_to_topo_id.append(alloc, face_id) catch return;
-            brep.indices.appendSlice(alloc, &[_]u32{ v1, v2, v3 }) catch return;
-            brep.triangle_to_topo_id.append(alloc, face_id) catch return;
+            if (@abs(errB - errA) > config.quad_isosurface_tie_tol) {
+                break :blk (errB < errA);
+            }
+
+            // Near-surface tie (including 3 collinear ridge vertices!): maximize min triangle quality Q
+            // so we never connect 3 collinear ridge vertices into a needle triangle with an erratic normal.
+            const qA = @min(surface_brep.triQuality3D(p0, p1, p2), surface_brep.triQuality3D(p0, p2, p3));
+            const qB = @min(surface_brep.triQuality3D(p0, p1, p3), surface_brep.triQuality3D(p1, p2, p3));
+            if (@abs(qB - qA) > config.quad_quality_tie_tol) {
+                break :blk (qB > qA);
+            }
+
+            const d02_sq = p2.sub(p0).normSq();
+            const d13_sq = p3.sub(p1).normSq();
+            break :blk (d13_sq < d02_sq);
+        };
+
+        if (choose_b) {
+            if (!flip) {
+                brep.indices.appendSlice(alloc, &[_]u32{ v0, v1, v3 }) catch return;
+                brep.triangle_to_topo_id.append(alloc, face_id) catch return;
+                brep.indices.appendSlice(alloc, &[_]u32{ v1, v2, v3 }) catch return;
+                brep.triangle_to_topo_id.append(alloc, face_id) catch return;
+            } else {
+                brep.indices.appendSlice(alloc, &[_]u32{ v0, v3, v1 }) catch return;
+                brep.triangle_to_topo_id.append(alloc, face_id) catch return;
+                brep.indices.appendSlice(alloc, &[_]u32{ v1, v3, v2 }) catch return;
+                brep.triangle_to_topo_id.append(alloc, face_id) catch return;
+            }
         } else {
-            brep.indices.appendSlice(alloc, &[_]u32{ v0, v3, v1 }) catch return;
-            brep.triangle_to_topo_id.append(alloc, face_id) catch return;
-            brep.indices.appendSlice(alloc, &[_]u32{ v1, v3, v2 }) catch return;
-            brep.triangle_to_topo_id.append(alloc, face_id) catch return;
-        }
-    } else {
-        if (!flip) {
-            brep.indices.appendSlice(alloc, &[_]u32{ v0, v1, v2 }) catch return;
-            brep.triangle_to_topo_id.append(alloc, face_id) catch return;
-            brep.indices.appendSlice(alloc, &[_]u32{ v0, v2, v3 }) catch return;
-            brep.triangle_to_topo_id.append(alloc, face_id) catch return;
-        } else {
-            brep.indices.appendSlice(alloc, &[_]u32{ v0, v2, v1 }) catch return;
-            brep.triangle_to_topo_id.append(alloc, face_id) catch return;
-            brep.indices.appendSlice(alloc, &[_]u32{ v0, v3, v2 }) catch return;
-            brep.triangle_to_topo_id.append(alloc, face_id) catch return;
+            if (!flip) {
+                brep.indices.appendSlice(alloc, &[_]u32{ v0, v1, v2 }) catch return;
+                brep.triangle_to_topo_id.append(alloc, face_id) catch return;
+                brep.indices.appendSlice(alloc, &[_]u32{ v0, v2, v3 }) catch return;
+                brep.triangle_to_topo_id.append(alloc, face_id) catch return;
+            } else {
+                brep.indices.appendSlice(alloc, &[_]u32{ v0, v2, v1 }) catch return;
+                brep.triangle_to_topo_id.append(alloc, face_id) catch return;
+                brep.indices.appendSlice(alloc, &[_]u32{ v0, v3, v2 }) catch return;
+                brep.triangle_to_topo_id.append(alloc, face_id) catch return;
+            }
         }
     }
-}
+
+    /// Conformal post-DC sharp-edge ridge recovery pass:
+    /// When a sub-voxel sharp ridge passes between grid lines, two adjacent Rank-1 cells on distinct
+    /// faces (`n_u . n_v < sharp_edge_recovery_cos_threshold`) connect directly across the corner so
+    /// their shared edge midpoint plunges inside the solid (`|F(mid)| > sharp_edge_recovery_sdf_tol`).
+    /// Splitting both incident triangles conformally at the exact 2-plane tangent intersection recovers
+    /// the sharp ridge while strictly preserving 2-manifold watertightness (`openE = 0`, `nonManE = 0`).
+    fn recoverSubVoxelSharpEdges(self: *OctreeContext, face_id: surface_brep.TopoId) void {
+        if (!config.sharp_edge_recovery_enabled) return;
+        const brep = self.brep;
+        const alloc = self.alloc;
+
+        const EdgeRef = struct {
+            t0: usize,
+            e0: u8,
+            t1: usize = std.math.maxInt(usize),
+            e1: u8 = 0,
+            count: u8 = 1,
+        };
+
+        var edge_map = std.AutoHashMap(u64, EdgeRef).init(alloc);
+        defer edge_map.deinit();
+
+        for (0..2) |_| {
+            const tri_count = brep.indices.items.len / 3;
+            if (tri_count < 4) return;
+
+            edge_map.clearRetainingCapacity();
+            for (0..tri_count) |t| {
+                const tv = [3]u32{
+                    brep.indices.items[t * 3 + 0],
+                    brep.indices.items[t * 3 + 1],
+                    brep.indices.items[t * 3 + 2],
+                };
+                for (0..3) |ei| {
+                    const ek = surface_brep.makeEdgeKey(tv[ei], tv[(ei + 1) % 3]);
+                    if (edge_map.getPtr(ek)) |ref| {
+                        if (ref.count == 1) {
+                            ref.t1 = t;
+                            ref.e1 = @intCast(ei);
+                        }
+                        ref.count +|= 1;
+                    } else {
+                        edge_map.put(ek, .{ .t0 = t, .e0 = @intCast(ei) }) catch return;
+                    }
+                }
+            }
+
+            var tri_locked = alloc.alloc(bool, tri_count) catch return;
+            defer alloc.free(tri_locked);
+            @memset(tri_locked, false);
+
+            var split_any = false;
+            var it = edge_map.iterator();
+            while (it.next()) |entry| {
+                const ref = entry.value_ptr.*;
+                if (ref.count != 2) continue;
+                if (tri_locked[ref.t0] or tri_locked[ref.t1]) continue;
+
+                const t0_v = [3]u32{
+                    brep.indices.items[ref.t0 * 3 + 0],
+                    brep.indices.items[ref.t0 * 3 + 1],
+                    brep.indices.items[ref.t0 * 3 + 2],
+                };
+                const t1_v = [3]u32{
+                    brep.indices.items[ref.t1 * 3 + 0],
+                    brep.indices.items[ref.t1 * 3 + 1],
+                    brep.indices.items[ref.t1 * 3 + 2],
+                };
+
+                const u = t0_v[ref.e0];
+                const v = t0_v[(ref.e0 + 1) % 3];
+                const opp0 = t0_v[(ref.e0 + 2) % 3];
+
+                const nb_u = t1_v[ref.e1];
+                const nb_v = t1_v[(ref.e1 + 1) % 3];
+                if (nb_u != v or nb_v != u) continue;
+                const opp1 = t1_v[(ref.e1 + 2) % 3];
+                if (opp0 == opp1 or opp0 == u or opp0 == v or opp1 == u or opp1 == v) continue;
+
+                const pu = brep.vertices.items[u];
+                const pv = brep.vertices.items[v];
+                const edge_len = pv.sub(pu).length();
+                if (edge_len < 1e-4) continue;
+
+                const mid = pu.add(pv).scale(0.5);
+                const mid_err = @abs(self.evalBoundedPoint(mid.x, mid.y, mid.z));
+                if (mid_err <= config.sharp_edge_recovery_sdf_tol) continue;
+
+                // Evaluate analytical surface normals on the two smooth branches at u and v
+                var gu: [3]f64 = undefined;
+                var gv: [3]f64 = undefined;
+                const nu = self.evalSurfaceNormalAt(pu, &gu) orelse continue;
+                const nv = self.evalSurfaceNormalAt(pv, &gv) orelse continue;
+                const cos_uv = nu.dot(nv);
+                if (cos_uv >= config.sharp_edge_recovery_cos_threshold or cos_uv <= -0.95) continue;
+
+                // Exact closed-form 2-plane intersection closest to `mid`:
+                //   nu . (x - pu) = 0  and  nv . (x - pv) = 0
+                const denom = 1.0 - cos_uv * cos_uv;
+                if (denom < 0.08) continue;
+                const d1 = nu.dot(pu.sub(mid));
+                const d2 = nv.dot(pv.sub(mid));
+                const a1 = (d1 - cos_uv * d2) / denom;
+                const a2 = (d2 - cos_uv * d1) / denom;
+                var disp = nu.scale(a1).add(nv.scale(a2));
+                const max_disp = 0.75 * edge_len;
+                if (disp.length() > max_disp) {
+                    disp = disp.scale(max_disp / disp.length());
+                }
+
+                var p_ridge = mid.add(disp);
+                p_ridge = Vec3d.init(
+                    std.math.clamp(p_ridge.x, self.domain_min.x, self.domain_max.x),
+                    std.math.clamp(p_ridge.y, self.domain_min.y, self.domain_max.y),
+                    std.math.clamp(p_ridge.z, self.domain_min.z, self.domain_max.z),
+                );
+
+                // Polish onto F = 0 if slightly off due to curved faces
+                var cur_f = self.evalBoundedPoint(p_ridge.x, p_ridge.y, p_ridge.z);
+                if (@abs(cur_f) > 0.015) {
+                    for (0..3) |_| {
+                        var gr: [3]f64 = undefined;
+                        const nr = self.evalSurfaceNormalAt(p_ridge, &gr) orelse break;
+                        const g_len = @sqrt(gr[0] * gr[0] + gr[1] * gr[1] + gr[2] * gr[2]);
+                        if (g_len < 1e-12) break;
+                        var step_d = cur_f / g_len;
+                        if (@abs(step_d) > 0.25 * edge_len) step_d = std.math.copysign(0.25 * edge_len, step_d);
+                        var cand = p_ridge.add(nr.scale(-step_d));
+                        cand = Vec3d.init(
+                            std.math.clamp(cand.x, self.domain_min.x, self.domain_max.x),
+                            std.math.clamp(cand.y, self.domain_min.y, self.domain_max.y),
+                            std.math.clamp(cand.z, self.domain_min.z, self.domain_max.z),
+                        );
+                        const cand_f = self.evalBoundedPoint(cand.x, cand.y, cand.z);
+                        if (@abs(cand_f) <= @abs(cur_f)) {
+                            p_ridge = cand;
+                            cur_f = cand_f;
+                        } else break;
+                    }
+                }
+
+                // Require substantial geometric error reduction on the ridge point
+                if (@abs(cur_f) >= 0.35 * mid_err) continue;
+
+                // Validate orientation and quality of all 4 child triangles before committing split
+                const p_opp0 = brep.vertices.items[opp0];
+                const p_opp1 = brep.vertices.items[opp1];
+
+                const old_n0 = pv.sub(pu).cross(p_opp0.sub(pu));
+                const old_n1 = pu.sub(pv).cross(p_opp1.sub(pv));
+                const new_n0a = p_ridge.sub(pu).cross(p_opp0.sub(pu));
+                const new_n0b = pv.sub(p_ridge).cross(p_opp0.sub(p_ridge));
+                const new_n1a = p_ridge.sub(pv).cross(p_opp1.sub(pv));
+                const new_n1b = pu.sub(p_ridge).cross(p_opp1.sub(p_ridge));
+
+                if (new_n0a.length() < 1e-10 or new_n0b.length() < 1e-10 or new_n1a.length() < 1e-10 or new_n1b.length() < 1e-10) continue;
+                if (new_n0a.dot(old_n0) <= 0.0 or new_n0b.dot(old_n0) <= 0.0) continue;
+                if (new_n1a.dot(old_n1) <= 0.0 or new_n1b.dot(old_n1) <= 0.0) continue;
+
+                const min_child_q = @min(
+                    @min(surface_brep.triQuality3D(pu, p_ridge, p_opp0), surface_brep.triQuality3D(p_ridge, pv, p_opp0)),
+                    @min(surface_brep.triQuality3D(pv, p_ridge, p_opp1), surface_brep.triQuality3D(p_ridge, pu, p_opp1)),
+                );
+                if (min_child_q < 0.06) continue;
+
+                const w_idx: u32 = @intCast(brep.vertices.items.len);
+                const ridge_nrm = nu.add(nv).normalize();
+                brep.vertices.append(alloc, p_ridge) catch return;
+                brep.normals.append(alloc, ridge_nrm) catch return;
+                self.vert_qef_rank.append(alloc, 2) catch return;
+
+                // Replace t0 = (u, v, opp0) -> (u, w, opp0) + append (w, v, opp0)
+                // Replace t1 = (v, u, opp1) -> (v, w, opp1) + append (w, u, opp1)
+                brep.indices.items[ref.t0 * 3 + 0] = u;
+                brep.indices.items[ref.t0 * 3 + 1] = w_idx;
+                brep.indices.items[ref.t0 * 3 + 2] = opp0;
+
+                brep.indices.items[ref.t1 * 3 + 0] = v;
+                brep.indices.items[ref.t1 * 3 + 1] = w_idx;
+                brep.indices.items[ref.t1 * 3 + 2] = opp1;
+
+                brep.indices.appendSlice(alloc, &[_]u32{ w_idx, v, opp0 }) catch return;
+                brep.triangle_to_topo_id.append(alloc, face_id) catch return;
+                brep.indices.appendSlice(alloc, &[_]u32{ w_idx, u, opp1 }) catch return;
+                brep.triangle_to_topo_id.append(alloc, face_id) catch return;
+
+                tri_locked[ref.t0] = true;
+                tri_locked[ref.t1] = true;
+                split_any = true;
+            }
+
+            if (!split_any) break;
+        }
+    }
+};
 
 fn meshImplicitSolidOctree(
     handle: u64,
@@ -711,19 +1094,35 @@ fn meshImplicitSolidOctree(
     qef_reg: f64,
     alloc: std.mem.Allocator,
 ) void {
-    const N: usize = @as(usize, 1) << max_depth;
-    // Pad domain asymmetrically (~0.618 / 0.654 cell) so boundary cutting planes (e.g. zmin=0)
-    // and the origin (0,0,0) become well-conditioned interior edge crossings rather than grid corners.
-    const raw_dx = (b_max.x - b_min.x) / @as(f64, @floatFromInt(N));
-    const raw_dy = (b_max.y - b_min.y) / @as(f64, @floatFromInt(N));
-    const raw_dz = (b_max.z - b_min.z) / @as(f64, @floatFromInt(N));
+    const base_n: usize = @as(usize, 1) << max_depth;
+
+    // Aspect-balanced root tiling: when a domain is strongly anisotropic (e.g. 76x76x22 -> 3.46:1),
+    // tile up to `max_anisotropic_axis_multiplier` (<= 2) root octrees along the long axes so leaf
+    // voxels stay near-isotropic (preventing thin-crest pancake misses & checkerboard pinches).
+    const span_x = @max(1e-9, b_max.x - b_min.x);
+    const span_y = @max(1e-9, b_max.y - b_min.y);
+    const span_z = @max(1e-9, b_max.z - b_min.z);
+    const min_span = @min(span_x, @min(span_y, span_z));
+    const allow_tile = (max_depth < 6) and (config.max_anisotropic_axis_multiplier > 1);
+    const rx: usize = if (allow_tile and (span_x / min_span) >= config.anisotropic_aspect_threshold) config.max_anisotropic_axis_multiplier else 1;
+    const ry: usize = if (allow_tile and (span_y / min_span) >= config.anisotropic_aspect_threshold) config.max_anisotropic_axis_multiplier else 1;
+    const rz: usize = if (allow_tile and (span_z / min_span) >= config.anisotropic_aspect_threshold) config.max_anisotropic_axis_multiplier else 1;
+
+    const nx: usize = rx * base_n;
+    const ny: usize = ry * base_n;
+    const nz: usize = rz * base_n;
+
+    // Pad domain by 1 raw cell per axis so domain boundary planes become well-conditioned interior crossings.
+    const raw_dx = span_x / @as(f64, @floatFromInt(nx));
+    const raw_dy = span_y / @as(f64, @floatFromInt(ny));
+    const raw_dz = span_z / @as(f64, @floatFromInt(nz));
 
     const pad_min = Vec3d.init(b_min.x - raw_dx, b_min.y - raw_dy, b_min.z - raw_dz);
     const pad_max = Vec3d.init(b_max.x + raw_dx, b_max.y + raw_dy, b_max.z + raw_dz);
 
-    const dx = (pad_max.x - pad_min.x) / @as(f64, @floatFromInt(N));
-    const dy = (pad_max.y - pad_min.y) / @as(f64, @floatFromInt(N));
-    const dz = (pad_max.z - pad_min.z) / @as(f64, @floatFromInt(N));
+    const dx = (pad_max.x - pad_min.x) / @as(f64, @floatFromInt(nx));
+    const dy = (pad_max.y - pad_min.y) / @as(f64, @floatFromInt(ny));
+    const dz = (pad_max.z - pad_min.z) / @as(f64, @floatFromInt(nz));
 
     var brep = BRepSolid.init(alloc, solid_id);
 
@@ -738,20 +1137,34 @@ fn meshImplicitSolidOctree(
         .dy = dy,
         .dz = dz,
         .max_depth = max_depth,
-        .grid_n = N,
+        .grid_nx = nx,
+        .grid_ny = ny,
+        .grid_nz = nz,
         .qef_reg = qef_reg,
         .alloc = alloc,
         .corner_cache = std.AutoHashMap(u64, f64).init(alloc),
-        .cell_vert_map = std.AutoHashMap(u64, u32).init(alloc),
+        .cell_processed = std.AutoHashMap(u64, void).init(alloc),
+        .cell_comp_vert_map = std.AutoHashMap(u64, u32).init(alloc),
+        .cell_corner_comp = std.AutoHashMap(u64, u3).init(alloc),
+        .vert_qef_rank = .empty,
         .active_leaves = .empty,
         .brep = &brep,
     };
     defer ctx.corner_cache.deinit();
-    defer ctx.cell_vert_map.deinit();
+    defer ctx.cell_processed.deinit();
+    defer ctx.cell_comp_vert_map.deinit();
+    defer ctx.cell_corner_comp.deinit();
+    defer ctx.vert_qef_rank.deinit(alloc);
     defer ctx.active_leaves.deinit(alloc);
 
-    // 1. Adaptive Octree subdivision with Interval Arithmetic pruning
-    ctx.subdivideOctree(0, 0, 0, 0);
+    // 1. Adaptive Octree subdivision with Interval Arithmetic pruning across root tiles
+    for (0..rz) |tz| {
+        for (0..ry) |ty| {
+            for (0..rx) |tx| {
+                ctx.subdivideOctree(0, tx, ty, tz);
+            }
+        }
+    }
 
     last_pruned_nodes = ctx.pruned_nodes;
     last_evaluated_leaves = ctx.evaluated_leaves;
@@ -766,7 +1179,9 @@ fn meshImplicitSolidOctree(
 
     const face_id = makeTopoId(solid_id, SUBSHAPE_FACE, 1);
 
-    // 2. Connect dual vertices across sign-changing interior grid edges along +X, +Y, +Z
+    // 2. Connect manifold dual vertices across sign-changing interior grid edges along +X, +Y, +Z.
+    //    Each incident cell is queried by the local corner index (0..7) of the edge's NEGATIVE endpoint
+    //    so disjoint inside components never merge into 4-manifold bowtie pinch edges.
     const leaf_count = ctx.active_leaves.items.len;
     for (0..leaf_count) |leaf_i| {
         const leaf = ctx.active_leaves.items[leaf_i];
@@ -779,12 +1194,13 @@ fn meshImplicitSolidOctree(
             const f0 = ctx.evalCorner(ix, iy, iz);
             const f1 = ctx.evalCorner(ix + 1, iy, iz);
             if ((f0 <= 0.0 and f1 > 0.0) or (f0 > 0.0 and f1 <= 0.0)) {
-                const c0 = ctx.getOrCreateCellVert(ix, iy - 1, iz - 1);
-                const c1 = ctx.getOrCreateCellVert(ix, iy, iz - 1);
-                const c2 = ctx.getOrCreateCellVert(ix, iy, iz);
-                const c3 = ctx.getOrCreateCellVert(ix, iy - 1, iz);
+                const neg_x: usize = if (f0 <= 0.0) 0 else 1;
+                const c0 = ctx.getOrCreateCellVertForCorner(ix, iy - 1, iz - 1, neg_x + 2 * 1 + 4 * 1);
+                const c1 = ctx.getOrCreateCellVertForCorner(ix, iy, iz - 1, neg_x + 2 * 0 + 4 * 1);
+                const c2 = ctx.getOrCreateCellVertForCorner(ix, iy, iz, neg_x + 2 * 0 + 4 * 0);
+                const c3 = ctx.getOrCreateCellVertForCorner(ix, iy - 1, iz, neg_x + 2 * 1 + 4 * 0);
                 if (c0 != null and c1 != null and c2 != null and c3 != null) {
-                    emitQuad(&brep, alloc, face_id, c0.?, c1.?, c2.?, c3.?, f0 > 0.0);
+                    ctx.emitQuad(face_id, c0.?, c1.?, c2.?, c3.?, f0 > 0.0);
                 }
             }
         }
@@ -794,12 +1210,13 @@ fn meshImplicitSolidOctree(
             const f0 = ctx.evalCorner(ix, iy, iz);
             const f1 = ctx.evalCorner(ix, iy + 1, iz);
             if ((f0 <= 0.0 and f1 > 0.0) or (f0 > 0.0 and f1 <= 0.0)) {
-                const c0 = ctx.getOrCreateCellVert(ix - 1, iy, iz - 1);
-                const c1 = ctx.getOrCreateCellVert(ix - 1, iy, iz);
-                const c2 = ctx.getOrCreateCellVert(ix, iy, iz);
-                const c3 = ctx.getOrCreateCellVert(ix, iy, iz - 1);
+                const neg_y: usize = if (f0 <= 0.0) 0 else 1;
+                const c0 = ctx.getOrCreateCellVertForCorner(ix - 1, iy, iz - 1, 1 + 2 * neg_y + 4 * 1);
+                const c1 = ctx.getOrCreateCellVertForCorner(ix - 1, iy, iz, 1 + 2 * neg_y + 4 * 0);
+                const c2 = ctx.getOrCreateCellVertForCorner(ix, iy, iz, 0 + 2 * neg_y + 4 * 0);
+                const c3 = ctx.getOrCreateCellVertForCorner(ix, iy, iz - 1, 0 + 2 * neg_y + 4 * 1);
                 if (c0 != null and c1 != null and c2 != null and c3 != null) {
-                    emitQuad(&brep, alloc, face_id, c0.?, c1.?, c2.?, c3.?, f0 > 0.0);
+                    ctx.emitQuad(face_id, c0.?, c1.?, c2.?, c3.?, f0 > 0.0);
                 }
             }
         }
@@ -809,16 +1226,20 @@ fn meshImplicitSolidOctree(
             const f0 = ctx.evalCorner(ix, iy, iz);
             const f1 = ctx.evalCorner(ix, iy, iz + 1);
             if ((f0 <= 0.0 and f1 > 0.0) or (f0 > 0.0 and f1 <= 0.0)) {
-                const c0 = ctx.getOrCreateCellVert(ix - 1, iy - 1, iz);
-                const c1 = ctx.getOrCreateCellVert(ix, iy - 1, iz);
-                const c2 = ctx.getOrCreateCellVert(ix, iy, iz);
-                const c3 = ctx.getOrCreateCellVert(ix - 1, iy, iz);
+                const neg_z: usize = if (f0 <= 0.0) 0 else 1;
+                const c0 = ctx.getOrCreateCellVertForCorner(ix - 1, iy - 1, iz, 1 + 2 * 1 + 4 * neg_z);
+                const c1 = ctx.getOrCreateCellVertForCorner(ix, iy - 1, iz, 0 + 2 * 1 + 4 * neg_z);
+                const c2 = ctx.getOrCreateCellVertForCorner(ix, iy, iz, 0 + 2 * 0 + 4 * neg_z);
+                const c3 = ctx.getOrCreateCellVertForCorner(ix - 1, iy, iz, 1 + 2 * 0 + 4 * neg_z);
                 if (c0 != null and c1 != null and c2 != null and c3 != null) {
-                    emitQuad(&brep, alloc, face_id, c0.?, c1.?, c2.?, c3.?, f0 > 0.0);
+                    ctx.emitQuad(face_id, c0.?, c1.?, c2.?, c3.?, f0 > 0.0);
                 }
             }
         }
     }
+
+    // 2B. Conformal sharp-edge ridge recovery on any remaining sub-voxel bevel edges
+    ctx.recoverSubVoxelSharpEdges(face_id);
 
     // 3. Per-triangle principal curvatures of the level set F = 0 (CDML §10.2).
     //    Gradient is exact (forward-mode AD); the Hessian is the central difference of the exact gradient.
@@ -944,7 +1365,7 @@ test "Interval-pruned Octree Dual Contouring, QEF vertex placement, and ERR_IMPL
     try std.testing.expectEqual(ERR_IMPLICIT_GRAD_ZERO, last_implicit_status);
 }
 
-test "Watertight twisted torus across z_c parameter sweep (including domain boundary capping)" {
+test "Watertight manifold twisted torus across z_c sweep (zero non-manifold pinch edges, zero buried vertices)" {
     const zc_vals = [_][]const u8{
         "r_intersect(r_intersect(abs_smooth(((sqrt(x^2 + y^2 + 1e-4) - 24.0) * x + (z - 5.0) * y) / sqrt(x^2 + y^2 + 1e-4), 1e-3) - 7.5, abs_smooth(((z - 5.0) * x - (sqrt(x^2 + y^2 + 1e-4) - 24.0) * y) / sqrt(x^2 + y^2 + 1e-4), 1e-3) - 7.5), 0.0 - z)",
         "r_intersect(r_intersect(abs_smooth(((sqrt(x^2 + y^2 + 1e-4) - 24.0) * x + (z - 8.5) * y) / sqrt(x^2 + y^2 + 1e-4), 1e-3) - 7.5, abs_smooth(((z - 8.5) * x - (sqrt(x^2 + y^2 + 1e-4) - 24.0) * y) / sqrt(x^2 + y^2 + 1e-4), 1e-3) - 7.5), 0.0 - z)",
@@ -966,7 +1387,7 @@ test "Watertight twisted torus across z_c parameter sweep (including domain boun
         const mesh = surface_brep.solid_brep_store.getPtr(h).?;
         try std.testing.expect(mesh.indices.items.len > 300);
 
-        // Verify zero open boundary edges (every undirected edge shared by an even number >= 2 of triangles)
+        // Verify strictly 2-manifold closed mesh (zero open edges AND zero 4-manifold pinch edges!)
         var edge_counts = std.AutoHashMap(u64, u32).init(std.testing.allocator);
         defer edge_counts.deinit();
         var t: usize = 0;
@@ -980,11 +1401,47 @@ test "Watertight twisted torus across z_c parameter sweep (including domain boun
                 try edge_counts.put(key, prev + 1);
             }
         }
-        var open_edges: usize = 0;
+        var non_manifold_edges: usize = 0;
         var it = edge_counts.valueIterator();
         while (it.next()) |cnt| {
-            if (cnt.* == 1) open_edges += 1;
+            if (cnt.* != 2) non_manifold_edges += 1;
         }
-        try std.testing.expectEqual(@as(usize, 0), open_edges);
+        try std.testing.expectEqual(@as(usize, 0), non_manifold_edges);
+    }
+
+    // Also verify default depth=5 twisted torus has 0 non-manifold edges and 0 vertices buried > 0.05 mm off-surface
+    const expr_h5 = autodiff.expr_compile(zc_vals[1].ptr, zc_vals[1].len);
+    const h5 = solid_implicit_field_WithParams(expr_h5, &bbox, 5, 1e-4);
+    try std.testing.expect(h5 != 0);
+    defer freeImplicitSolid(h5);
+    const m5 = surface_brep.solid_brep_store.getPtr(h5).?;
+
+    var edge_counts5 = std.AutoHashMap(u64, u32).init(std.testing.allocator);
+    defer edge_counts5.deinit();
+    var t5: usize = 0;
+    while (t5 < m5.indices.items.len) : (t5 += 3) {
+        const tri = [3]u32{ m5.indices.items[t5], m5.indices.items[t5 + 1], m5.indices.items[t5 + 2] };
+        for (0..3) |e| {
+            const a = @min(tri[e], tri[(e + 1) % 3]);
+            const b = @max(tri[e], tri[(e + 1) % 3]);
+            const key = (@as(u64, a) << 32) | @as(u64, b);
+            try edge_counts5.put(key, (edge_counts5.get(key) orelse 0) + 1);
+        }
+    }
+    var nm5: usize = 0;
+    var it5 = edge_counts5.valueIterator();
+    while (it5.next()) |cnt| {
+        if (cnt.* != 2) nm5 += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 0), nm5);
+
+    for (m5.vertices.items) |v| {
+        const r_xy = @sqrt(v.x * v.x + v.y * v.y + 1e-4);
+        const u = r_xy - 24.0;
+        const w = v.z - 8.5;
+        const q1 = (u * v.x + w * v.y) / r_xy;
+        const q2 = (w * v.x - u * v.y) / r_xy;
+        const f_exact = @max(@max(@abs(q1) - 7.5, @abs(q2) - 7.5), -v.z);
+        try std.testing.expect(@abs(f_exact) < 0.05);
     }
 }

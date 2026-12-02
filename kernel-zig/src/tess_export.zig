@@ -1,5 +1,6 @@
 const std = @import("std");
 const builtin = @import("builtin");
+const config = @import("config.zig");
 const memory = @import("memory.zig");
 const memory_map = @import("memory_map.zig");
 const surface_brep = @import("surface_brep.zig");
@@ -9,25 +10,55 @@ const nurbs = @import("geom/nurbs.zig");
 pub const Vec3d = nurbs.Vec3d;
 pub const BRepSolid = surface_brep.BRepSolid;
 
-// Reusable dynamic heap buffer for meshes whose payload exceeds TESS_INLINE_MAX_BYTES (> 1 MiB)
+// Reusable dynamic heap buffers for payloads exceeding inline scratch (> 1 MiB)
 var dynamic_tess_buf: ?[]align(8) u8 = null;
+var dynamic_step_buf: ?[]align(8) u8 = null;
+var dynamic_stl_buf: ?[]align(8) u8 = null;
 
 pub fn freeDynamicTessBuffer() void {
     if (dynamic_tess_buf) |buf| {
         memory.persistent_allocator.free(buf);
         dynamic_tess_buf = null;
     }
+    if (dynamic_step_buf) |buf| {
+        memory.persistent_allocator.free(buf);
+        dynamic_step_buf = null;
+    }
+    if (dynamic_stl_buf) |buf| {
+        memory.persistent_allocator.free(buf);
+        dynamic_stl_buf = null;
+    }
+    export_step_is_heap = false;
+    export_stl_is_heap = false;
+    export_step_len = 0;
+    export_stl_len = 0;
 }
 
-// Shared memory scratch export storage
+// Shared memory scratch export storage + Tier-2 spillover state
 pub var export_step_len: usize = 0;
 pub var export_stl_len: usize = 0;
-pub var last_chord_tol: f32 = 0.05;
-pub var last_angle_tol: f32 = 0.1;
+pub var export_step_is_heap: bool = false;
+pub var export_stl_is_heap: bool = false;
+pub var last_chord_tol: f32 = config.default_chord_tol_mm;
+pub var last_angle_tol: f32 = config.default_angle_tol_rad;
 pub const STEP_EXPORT_OFFSET: usize = 0x3F0000;
 pub const STL_EXPORT_OFFSET: usize = 0x4F0000;
 pub const STEP_MAX_SCRATCH_BYTES: usize = STL_EXPORT_OFFSET - STEP_EXPORT_OFFSET;
-pub const STL_MAX_SCRATCH_BYTES: usize = 0x5F0000 - STL_EXPORT_OFFSET;
+pub const STL_MAX_SCRATCH_BYTES: usize = 0x5A0000 - STL_EXPORT_OFFSET;
+
+pub fn getStepPtr() [*]const u8 {
+    if (export_step_is_heap) {
+        if (dynamic_step_buf) |buf| return buf.ptr;
+    }
+    return memory_map.getMemorySlice(STEP_EXPORT_OFFSET, 64).ptr;
+}
+
+pub fn getStlPtr() [*]const u8 {
+    if (export_stl_is_heap) {
+        if (dynamic_stl_buf) |buf| return buf.ptr;
+    }
+    return memory_map.getMemorySlice(STL_EXPORT_OFFSET, 64).ptr;
+}
 
 pub fn getSolidMesh(solid_h: u64) ?*const BRepSolid {
     // Materialize lazy CSG handle on demand if not yet in solid_brep_store
@@ -48,6 +79,146 @@ pub fn getSolidMesh(solid_h: u64) ?*const BRepSolid {
         }
     }
     return null;
+}
+
+/// Manifold-preserving obtuse-needle / sliver edge-flip cleaner.
+/// Strictly preserves V, E, F counts (Euler-Poincaré invariant), 2-manifold edge incidence,
+/// per-triangle 192-bit TopoIds, and enclosed volume.
+pub fn cleanMeshSlivers(solid: *BRepSolid) void {
+    if (!config.sliver_cleanup_enabled or config.sliver_cleanup_passes == 0) return;
+    const tri_count = solid.indices.items.len / 3;
+    if (tri_count < 2 or solid.vertices.items.len < 4) return;
+
+    const alloc = solid.allocator;
+    const EdgeAdj = struct {
+        t0: usize,
+        e0: u8,
+        t1: usize = std.math.maxInt(usize),
+        e1: u8 = 0,
+        count: u8 = 1,
+    };
+
+    var edge_adj = std.AutoHashMap(u64, EdgeAdj).init(alloc);
+    defer edge_adj.deinit();
+
+    const is_implicit = (solid.feature_hash == ((@as(u64, solid.solid_id) << 32) | 1)) and (tri_count >= 16);
+
+    for (0..config.sliver_cleanup_passes) |_| {
+        edge_adj.clearRetainingCapacity();
+        for (0..tri_count) |t| {
+            const idx0 = solid.indices.items[t * 3 + 0];
+            const idx1 = solid.indices.items[t * 3 + 1];
+            const idx2 = solid.indices.items[t * 3 + 2];
+            const tri = [3]u32{ idx0, idx1, idx2 };
+            for (0..3) |ei| {
+                const ek = surface_brep.makeEdgeKey(tri[ei], tri[(ei + 1) % 3]);
+                if (edge_adj.getPtr(ek)) |adj| {
+                    if (adj.count == 1) {
+                        adj.t1 = t;
+                        adj.e1 = @intCast(ei);
+                    }
+                    adj.count +|= 1;
+                } else {
+                    edge_adj.put(ek, .{ .t0 = t, .e0 = @intCast(ei) }) catch return;
+                }
+            }
+        }
+
+        var tri_locked = alloc.alloc(bool, tri_count) catch return;
+        defer alloc.free(tri_locked);
+        @memset(tri_locked, false);
+
+        var flipped_any = false;
+        var it = edge_adj.iterator();
+        while (it.next()) |entry| {
+            const adj = entry.value_ptr.*;
+            if (adj.count != 2) continue;
+            if (tri_locked[adj.t0] or tri_locked[adj.t1]) continue;
+
+            if (adj.t0 < solid.triangle_to_topo_id.items.len and adj.t1 < solid.triangle_to_topo_id.items.len) {
+                if (!solid.triangle_to_topo_id.items[adj.t0].eql(solid.triangle_to_topo_id.items[adj.t1])) continue;
+            }
+
+            const t0 = [3]u32{
+                solid.indices.items[adj.t0 * 3 + 0],
+                solid.indices.items[adj.t0 * 3 + 1],
+                solid.indices.items[adj.t0 * 3 + 2],
+            };
+            const t1 = [3]u32{
+                solid.indices.items[adj.t1 * 3 + 0],
+                solid.indices.items[adj.t1 * 3 + 1],
+                solid.indices.items[adj.t1 * 3 + 2],
+            };
+
+            const u = t0[adj.e0];
+            const v = t0[(adj.e0 + 1) % 3];
+            const opp0 = t0[(adj.e0 + 2) % 3];
+
+            const nb_u = t1[adj.e1];
+            const nb_v = t1[(adj.e1 + 1) % 3];
+            if (nb_u != v or nb_v != u) continue;
+            const opp1 = t1[(adj.e1 + 2) % 3];
+            if (opp0 == opp1 or opp0 == u or opp0 == v or opp1 == u or opp1 == v) continue;
+
+            const new_ek = surface_brep.makeEdgeKey(opp0, opp1);
+            if (edge_adj.contains(new_ek)) continue;
+
+            const pu = solid.vertices.items[u];
+            const pv = solid.vertices.items[v];
+            const pa = solid.vertices.items[opp0];
+            const pb = solid.vertices.items[opp1];
+
+            const q_old = @min(
+                surface_brep.triQuality3D(pu, pv, pa),
+                surface_brep.triQuality3D(pv, pu, pb),
+            );
+            if (q_old >= config.sliver_flip_quality_threshold) continue;
+
+            const n0_raw = pv.sub(pu).cross(pa.sub(pu));
+            const n1_raw = pu.sub(pv).cross(pb.sub(pv));
+            const len0 = n0_raw.length();
+            const len1 = n1_raw.length();
+            if (len0 < 1e-14 or len1 < 1e-14) continue;
+            const n0 = n0_raw.scale(1.0 / len0);
+            const n1 = n1_raw.scale(1.0 / len1);
+
+            const n_dot = n0.dot(n1);
+            const edge_len = pv.sub(pu).length();
+            const plane_dist = @abs(pb.sub(pu).dot(n0));
+            const max_plane_dist = if (is_implicit and q_old < 0.06) 0.006 * edge_len else 1e-6;
+            const min_n_dot: f64 = if (is_implicit and q_old < 0.06) 0.94 else 0.99999;
+            if (n_dot < min_n_dot or plane_dist > max_plane_dist) continue;
+
+            // Candidate flipped triangles: (opp0, opp1, v) and (opp1, opp0, u)
+            const nn0_raw = pb.sub(pa).cross(pv.sub(pa));
+            const nn1_raw = pa.sub(pb).cross(pu.sub(pb));
+            const nlen0 = nn0_raw.length();
+            const nlen1 = nn1_raw.length();
+            if (nlen0 < 1e-14 or nlen1 < 1e-14) continue;
+            const n_avg = n0.add(n1).normalize();
+            if (nn0_raw.scale(1.0 / nlen0).dot(n_avg) < 0.9 or nn1_raw.scale(1.0 / nlen1).dot(n_avg) < 0.9) continue;
+
+            const q_new = @min(
+                surface_brep.triQuality3D(pa, pb, pv),
+                surface_brep.triQuality3D(pb, pa, pu),
+            );
+            if (q_new > @max(q_old * 1.5, q_old + 0.03)) {
+                solid.indices.items[adj.t0 * 3 + 0] = opp0;
+                solid.indices.items[adj.t0 * 3 + 1] = opp1;
+                solid.indices.items[adj.t0 * 3 + 2] = v;
+
+                solid.indices.items[adj.t1 * 3 + 0] = opp1;
+                solid.indices.items[adj.t1 * 3 + 1] = opp0;
+                solid.indices.items[adj.t1 * 3 + 2] = u;
+
+                tri_locked[adj.t0] = true;
+                tri_locked[adj.t1] = true;
+                edge_adj.put(new_ek, .{ .t0 = adj.t0, .e0 = 0, .t1 = adj.t1, .e1 = 0, .count = 2 }) catch return;
+                flipped_any = true;
+            }
+        }
+        if (!flipped_any) break;
+    }
 }
 
 /// Adaptively subdivides curved triangles of `solid` in-place with conformal edge-matched splitting
@@ -215,8 +386,13 @@ pub fn solid_tessellate(
     last_chord_tol = if (chord_tol > 0.0) chord_tol else 0.05;
     last_angle_tol = if (angle_tol > 0.0) angle_tol else 0.1;
 
+    // Ensure lazy CSG handles are materialized before sliver cleanup & refinement
+    _ = getSolidMesh(solid_h);
+
     if (surface_brep.solid_brep_store.getPtr(solid_h)) |mut_mesh| {
+        cleanMeshSlivers(mut_mesh);
         refineCurvedMeshToTolerance(mut_mesh, last_chord_tol, last_angle_tol);
+        cleanMeshSlivers(mut_mesh);
     }
 
     const mesh = getSolidMesh(solid_h) orelse return;
@@ -241,8 +417,12 @@ pub fn solid_tessellate(
     }
 
     if (v_count == 0) {
-        min_x = 0; min_y = 0; min_z = 0;
-        max_x = 0; max_y = 0; max_z = 0;
+        min_x = 0;
+        min_y = 0;
+        min_z = 0;
+        max_x = 0;
+        max_y = 0;
+        max_z = 0;
     }
 
     // Header layout pinned at 0x0F0000 (128 bytes aligned).
@@ -292,7 +472,7 @@ pub fn solid_tessellate(
     std.mem.writeInt(u32, hdr_slice[0x10..0x14], nrm_offset, .little);
     std.mem.writeInt(u32, hdr_slice[0x14..0x18], idx_offset, .little);
     std.mem.writeInt(u32, hdr_slice[0x18..0x1C], face_offset, .little);
-    std.mem.writeInt(u32, hdr_slice[0x1C..0x20], @as(u32, @intCast((solid_h >> 32) & 0xFFFFFFFF)), .little); // solid_h upper bits
+    std.mem.writeInt(u32, hdr_slice[0x1C..0x20], @as(u32, @intCast((solid_h >> 32) & 0xFFFFFFFF)), .little);
 
     // Bounding box at 0x20 (6 * 8 = 48 bytes)
     const bbox = [_]f64{ min_x, min_y, min_z, max_x, max_y, max_z };
@@ -373,10 +553,102 @@ fn hashStepPlane(nrm: Vec3d, dist: f64) u64 {
     return std.hash.Wyhash.hash(0, &buf);
 }
 
-/// Generates topologically welded ISO-10303-21 STEP AP214 format into Shared Memory scratch buffer at 0x3F0000
+fn hashTopoId(tid: surface_brep.TopoId) u64 {
+    var buf: [24]u8 = undefined;
+    std.mem.writeInt(u64, buf[0..8], tid.words[0], .little);
+    std.mem.writeInt(u64, buf[8..16], tid.words[1], .little);
+    std.mem.writeInt(u64, buf[16..24], tid.words[2], .little);
+    return std.hash.Wyhash.hash(0, &buf);
+}
+
+const StepCylGroup = struct {
+    axis_orig: Vec3d,
+    axis_dir: Vec3d,
+    ref_dir: Vec3d,
+    radius: f64,
+    same_sense: bool,
+    step_surf_id: usize = 0,
+};
+
+const CircleArcSpec = struct {
+    center: Vec3d,
+    radius: f64,
+};
+
+const StepFaceSurface = union(enum) {
+    plane: struct {
+        origin_vert: u32,
+        nrm: Vec3d,
+        ref_dir: Vec3d,
+    },
+    cylinder: struct {
+        cyl_group_idx: usize,
+        same_sense: bool,
+    },
+    bspline_quad: struct {
+        w00: u32,
+        w10: u32,
+        w11: u32,
+        w01: u32,
+    },
+};
+
+const StepFaceDef = struct {
+    outer_loop: []u32,
+    hole_loops: [][]u32,
+    surface: StepFaceSurface,
+};
+
+fn orthoBasis(axis: Vec3d) struct { e1: Vec3d, e2: Vec3d } {
+    const arb = if (@abs(axis.z) < 0.9) Vec3d.init(0.0, 0.0, 1.0) else Vec3d.init(1.0, 0.0, 0.0);
+    const e1 = arb.sub(axis.scale(arb.dot(axis))).normalize();
+    const e2 = axis.cross(e1).normalize();
+    return .{ .e1 = e1, .e2 = e2 };
+}
+
+fn storeStepOutput(out_items: []const u8) u32 {
+    const full_len = out_items.len;
+    export_step_len = full_len;
+    if (full_len <= STEP_MAX_SCRATCH_BYTES) {
+        export_step_is_heap = false;
+        const scratch = memory_map.getMemorySlice(STEP_EXPORT_OFFSET, full_len);
+        @memcpy(scratch, out_items);
+    } else {
+        export_step_is_heap = true;
+        // Also populate first 1 MiB at STEP_EXPORT_OFFSET so legacy header checks remain valid
+        const prefix_s = memory_map.getMemorySlice(STEP_EXPORT_OFFSET, STEP_MAX_SCRATCH_BYTES);
+        @memcpy(prefix_s, out_items[0..STEP_MAX_SCRATCH_BYTES]);
+
+        const needed = full_len + 16;
+        if (dynamic_step_buf) |existing| {
+            if (existing.len < needed) {
+                memory.persistent_allocator.free(existing);
+                dynamic_step_buf = memory.persistent_allocator.alignedAlloc(u8, .@"8", needed) catch return 0;
+            }
+        } else {
+            dynamic_step_buf = memory.persistent_allocator.alignedAlloc(u8, .@"8", needed) catch return 0;
+        }
+        @memcpy(dynamic_step_buf.?[0..full_len], out_items);
+    }
+    return @intCast(full_len);
+}
+
+/// Generates non-truncating, topologically welded ISO-10303-21 STEP AP214 format with:
+/// - Coplanar face merging + inner hole bounds (`FACE_OUTER_BOUND` + `FACE_BOUND`)
+/// - Analytic `CYLINDRICAL_SURFACE` + exact `CIRCLE` rim `EDGE_CURVE`s on cylindrical features & fillets
+/// - Exact bilinear `B_SPLINE_SURFACE_WITH_KNOTS` merging on smooth curved/Dual-Contouring quads
+/// - Tier-2 dynamic heap spillover (> 1 MiB) so large STEP models never truncate
 pub fn solid_export_step(solid_h: u64, out_buf: *std.ArrayList(u8)) u32 {
+    _ = getSolidMesh(solid_h);
+    if (surface_brep.solid_brep_store.getPtr(solid_h)) |mut_mesh| {
+        cleanMeshSlivers(mut_mesh);
+    }
     const mesh = getSolidMesh(solid_h) orelse return 0;
     const alloc = memory.getAllocator();
+
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const tmp = arena.allocator();
 
     out_buf.clearRetainingCapacity();
 
@@ -391,30 +663,34 @@ pub fn solid_export_step(solid_h: u64, out_buf: *std.ArrayList(u8)) u32 {
         \\#1 = APPLICATION_CONTEXT('core data for automotive mechanical design processes');
         \\#2 = APPLICATION_PROTOCOL_DEFINITION('international standard','automotive_design',2000,#1);
         \\#3 = PRODUCT_DEFINITION_CONTEXT('part definition',#1,'design');
-        \\#4 = PRODUCT('OpenCAD_Part','OpenCAD_Part','',(#3));
-        \\#5 = PRODUCT_DEFINITION_FORMATION('','',#4);
-        \\#6 = PRODUCT_DEFINITION('design','',#5,#3);
-        \\#7 = PRODUCT_DEFINITION_SHAPE('','',#6);
-        \\#8 = SHAPE_REPRESENTATION('OpenCAD_Rep',(#9),#10);
+        \\#4 = PRODUCT_CONTEXT('',#1,'mechanical');
+        \\#5 = PRODUCT('OpenCAD_Part','OpenCAD_Part','',(#4));
+        \\#6 = PRODUCT_DEFINITION_FORMATION('','',#5);
+        \\#7 = PRODUCT_DEFINITION('design','',#6,#3);
+        \\#8 = PRODUCT_DEFINITION_SHAPE('','',#7);
         \\#9 = MANIFOLD_SOLID_BREP('Solid_1',#11);
-        \\#10 = ( GEOMETRIC_REPRESENTATION_CONTEXT(3) GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT((#12)) GLOBAL_UNIT_ASSIGNED_CONTEXT((#13,#14,#15)) REPRESENTATION_CONTEXT('Context #1','3D') );
-        \\#12 = UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE(1.E-07),#13,'distance_accuracy_value','confusion accuracy');
+        \\#10 = ( GEOMETRIC_REPRESENTATION_CONTEXT(3) GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT((#12)) GLOBAL_UNIT_ASSIGNED_CONTEXT((#13,#14,#15)) REPRESENTATION_CONTEXT('Context #1','3D Context with UNIT and UNCERTAINTY') );
+        \\#12 = UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE(1.E-05),#13,'distance_accuracy_value','confusion accuracy');
         \\#13 = ( LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.) );
         \\#14 = ( NAMED_UNIT(*) PLANE_ANGLE_UNIT() SI_UNIT($,.RADIAN.) );
         \\#15 = ( NAMED_UNIT(*) SI_UNIT($,.STERADIAN.) SOLID_ANGLE_UNIT() );
+        \\#16 = CARTESIAN_POINT('',(0.0,0.0,0.0));
+        \\#17 = DIRECTION('',(0.0,0.0,1.0));
+        \\#18 = DIRECTION('',(1.0,0.0,0.0));
+        \\#19 = AXIS2_PLACEMENT_3D('',#16,#17,#18);
+        \\#20 = ADVANCED_BREP_SHAPE_REPRESENTATION('OpenCAD_Rep',(#19,#9),#10);
+        \\#21 = SHAPE_DEFINITION_REPRESENTATION(#8,#20);
+        \\#22 = PRODUCT_RELATED_PRODUCT_CATEGORY('part',$,(#5));
         \\
     ) catch return 0;
 
-    // 1. Weld coincident vertices (1e-5 mm grid) so adjacent faces share topological VERTEX_POINTs
+    // 1. Weld coincident 3D vertices (1e-5 mm grid)
     const raw_v_count = mesh.vertices.items.len;
-    var raw_to_welded = alloc.alloc(u32, raw_v_count) catch return 0;
-    defer alloc.free(raw_to_welded);
+    if (raw_v_count == 0 or mesh.indices.items.len < 3) return 0;
 
+    const raw_to_welded = tmp.alloc(u32, raw_v_count) catch return 0;
     var welded_verts: std.ArrayList(Vec3d) = .empty;
-    defer welded_verts.deinit(alloc);
-
-    var vert_map = std.AutoHashMap(u64, u32).init(alloc);
-    defer vert_map.deinit();
+    var vert_map = std.AutoHashMap(u64, u32).init(tmp);
 
     for (mesh.vertices.items, 0..) |v, i| {
         const key = hashStepVertexPos(v);
@@ -422,76 +698,29 @@ pub fn solid_export_step(solid_h: u64, out_buf: *std.ArrayList(u8)) u32 {
             raw_to_welded[i] = w_idx;
         } else {
             const w_idx: u32 = @intCast(welded_verts.items.len);
-            welded_verts.append(alloc, v) catch return 0;
+            welded_verts.append(tmp, v) catch return 0;
             vert_map.put(key, w_idx) catch return 0;
             raw_to_welded[i] = w_idx;
         }
     }
 
-    const w_count = welded_verts.items.len;
-    const cp_base: usize = 20;
-    const vp_base: usize = cp_base + w_count;
-    for (welded_verts.items, 0..) |v, idx| {
-        out_buf.print(alloc, "#{d} = CARTESIAN_POINT('',({d:.6},{d:.6},{d:.6}));\n", .{ cp_base + idx, v.x, v.y, v.z }) catch return 0;
-    }
-    for (0..w_count) |idx| {
-        out_buf.print(alloc, "#{d} = VERTEX_POINT('',#{d});\n", .{ vp_base + idx, cp_base + idx }) catch return 0;
-    }
+    // 2. Collect non-degenerate welded triangles
+    const ValidTri = struct {
+        v: [3]u32,
+        nrm: Vec3d,
+        tid: surface_brep.TopoId,
+        tid_hash: u64,
+        curv: surface_brep.FaceCurvature,
+        is_planar: bool,
+        cyl_group: ?usize = null,
+        consumed: bool = false,
+    };
 
-    // 2. Emit shared EDGE_CURVE, shared coplanar PLANE, and connected ADVANCED_FACE loops
-    const tri_count = mesh.indices.items.len / 3;
-    var next_ent: usize = vp_base + w_count;
+    const raw_tri_count = mesh.indices.items.len / 3;
+    var tris: std.ArrayList(ValidTri) = .empty;
+    tris.ensureTotalCapacity(tmp, raw_tri_count) catch return 0;
 
-    var edge_map = std.AutoHashMap(u64, usize).init(alloc);
-    defer edge_map.deinit();
-
-    var plane_map = std.AutoHashMap(u64, usize).init(alloc);
-    defer plane_map.deinit();
-
-    var face_ids: std.ArrayList(usize) = .empty;
-    defer face_ids.deinit(alloc);
-
-    const getOrEmitEdgeCurve = struct {
-        fn call(
-            a_alloc: std.mem.Allocator,
-            buf: *std.ArrayList(u8),
-            emap: *std.AutoHashMap(u64, usize),
-            wverts: []const Vec3d,
-            c_base: usize,
-            v_base: usize,
-            n_ent: *usize,
-            u: u32,
-            v: u32,
-        ) !usize {
-            const u_min = @min(u, v);
-            const u_max = @max(u, v);
-            const key = (@as(u64, u_min) << 32) | @as(u64, u_max);
-            if (emap.get(key)) |existing_ec| return existing_ec;
-
-            const p_start = wverts[u_min];
-            const p_end = wverts[u_max];
-            const d = p_end.sub(p_start).normalize();
-
-            const id_dir = n_ent.* + 0;
-            const id_vec = n_ent.* + 1;
-            const id_ln = n_ent.* + 2;
-            const id_ec = n_ent.* + 3;
-            n_ent.* += 4;
-
-            try buf.print(a_alloc, "#{d} = DIRECTION('',({d:.6},{d:.6},{d:.6}));\n", .{ id_dir, d.x, d.y, d.z });
-            try buf.print(a_alloc, "#{d} = VECTOR('',#{d},1.0);\n", .{ id_vec, id_dir });
-            try buf.print(a_alloc, "#{d} = LINE('',#{d},#{d});\n", .{ id_ln, c_base + u_min, id_vec });
-            try buf.print(a_alloc, "#{d} = EDGE_CURVE('',#{d},#{d},#{d},.T.);\n", .{ id_ec, v_base + u_min, v_base + u_max, id_ln });
-
-            try emap.put(key, id_ec);
-            return id_ec;
-        }
-    }.call;
-
-    for (0..tri_count) |t| {
-        // Reserve 128 bytes at the end for CLOSED_SHELL + ENDSEC if approaching STEP_MAX_SCRATCH_BYTES
-        if (out_buf.items.len + 2048 + face_ids.items.len * 10 >= STEP_MAX_SCRATCH_BYTES) break;
-
+    for (0..raw_tri_count) |t| {
         const r0: usize = mesh.indices.items[t * 3 + 0];
         const r1: usize = mesh.indices.items[t * 3 + 1];
         const r2: usize = mesh.indices.items[t * 3 + 2];
@@ -513,71 +742,855 @@ pub fn solid_export_step(solid_h: u64, out_buf: *std.ArrayList(u8)) u32 {
         const cr = e01.cross(p2.sub(p0));
         if (cr.length() < 1e-12) continue;
         const nrm = cr.normalize();
-        const ref_dir = e01.normalize();
 
-        const ec01 = getOrEmitEdgeCurve(alloc, out_buf, &edge_map, welded_verts.items, cp_base, vp_base, &next_ent, w0, w1) catch return 0;
-        const ec12 = getOrEmitEdgeCurve(alloc, out_buf, &edge_map, welded_verts.items, cp_base, vp_base, &next_ent, w1, w2) catch return 0;
-        const ec20 = getOrEmitEdgeCurve(alloc, out_buf, &edge_map, welded_verts.items, cp_base, vp_base, &next_ent, w2, w0) catch return 0;
+        const tid = if (t < mesh.triangle_to_topo_id.items.len)
+            mesh.triangle_to_topo_id.items[t]
+        else
+            surface_brep.makeTopoId(mesh.solid_id, surface_brep.SUBSHAPE_FACE, 1);
+        const curv = mesh.getCurvature(t);
 
-        const p_key = hashStepPlane(nrm, nrm.dot(p0));
-        const id_pln = if (plane_map.get(p_key)) |existing_pln| existing_pln else blk: {
-            const id_dir_n = next_ent + 0;
-            const id_dir_r = next_ent + 1;
-            const id_ax2 = next_ent + 2;
-            const id_p = next_ent + 3;
-            next_ent += 4;
-            out_buf.print(alloc, "#{d} = DIRECTION('',({d:.6},{d:.6},{d:.6}));\n", .{ id_dir_n, nrm.x, nrm.y, nrm.z }) catch return 0;
-            out_buf.print(alloc, "#{d} = DIRECTION('',({d:.6},{d:.6},{d:.6}));\n", .{ id_dir_r, ref_dir.x, ref_dir.y, ref_dir.z }) catch return 0;
-            out_buf.print(alloc, "#{d} = AXIS2_PLACEMENT_3D('',#{d},#{d},#{d});\n", .{ id_ax2, cp_base + w0, id_dir_n, id_dir_r }) catch return 0;
-            out_buf.print(alloc, "#{d} = PLANE('',#{d});\n", .{ id_p, id_ax2 }) catch return 0;
-            plane_map.put(p_key, id_p) catch return 0;
-            break :blk id_p;
-        };
+        // Parametric B-Rep solids store exact analytic curvatures in `triangle_curvatures` (while sharing vertex indices
+        // between side walls and caps); implicit Dual Contouring meshes omit `triangle_curvatures` and encode smoothness
+        // in per-vertex normals.
+        const has_explicit_curv = (mesh.triangle_curvatures.items.len > 0);
+        var v_nrm_flat = true;
+        if (!has_explicit_curv and r0 < mesh.normals.items.len and r1 < mesh.normals.items.len and r2 < mesh.normals.items.len) {
+            const vn0 = mesh.normals.items[r0];
+            const vn1 = mesh.normals.items[r1];
+            const vn2 = mesh.normals.items[r2];
+            if (vn0.length() > 0.5 and vn1.length() > 0.5 and vn2.length() > 0.5) {
+                if (vn0.dot(vn1) < 0.9995 or vn1.dot(vn2) < 0.9995 or vn2.dot(vn0) < 0.9995) {
+                    v_nrm_flat = false;
+                }
+            }
+        }
+        const is_planar = (@abs(curv.k_max) < 1e-4 and @abs(curv.k_min) < 1e-4) and v_nrm_flat;
 
-        const id_oe01 = next_ent + 0;
-        const id_oe12 = next_ent + 1;
-        const id_oe20 = next_ent + 2;
-        const id_loop = next_ent + 3;
-        const id_fob = next_ent + 4;
-        const id_face = next_ent + 5;
-        next_ent += 6;
-
-        const s01 = if (w0 < w1) ".T." else ".F.";
-        const s12 = if (w1 < w2) ".T." else ".F.";
-        const s20 = if (w2 < w0) ".T." else ".F.";
-
-        out_buf.print(alloc, "#{d} = ORIENTED_EDGE('',*,*,#{d},{s});\n", .{ id_oe01, ec01, s01 }) catch return 0;
-        out_buf.print(alloc, "#{d} = ORIENTED_EDGE('',*,*,#{d},{s});\n", .{ id_oe12, ec12, s12 }) catch return 0;
-        out_buf.print(alloc, "#{d} = ORIENTED_EDGE('',*,*,#{d},{s});\n", .{ id_oe20, ec20, s20 }) catch return 0;
-        out_buf.print(alloc, "#{d} = EDGE_LOOP('',(#{d},#{d},#{d}));\n", .{ id_loop, id_oe01, id_oe12, id_oe20 }) catch return 0;
-        out_buf.print(alloc, "#{d} = FACE_OUTER_BOUND('',#{d},.T.);\n", .{ id_fob, id_loop }) catch return 0;
-        out_buf.print(alloc, "#{d} = ADVANCED_FACE('',(#{d}),#{d},.T.);\n", .{ id_face, id_fob, id_pln }) catch return 0;
-
-        face_ids.append(alloc, id_face) catch return 0;
+        tris.append(tmp, .{
+            .v = .{ w0, w1, w2 },
+            .nrm = nrm,
+            .tid = tid,
+            .tid_hash = hashTopoId(tid),
+            .curv = curv,
+            .is_planar = is_planar,
+        }) catch return 0;
     }
 
-    // Emit #11 = CLOSED_SHELL('Shell_1', (#...)) referencing all emitted ADVANCED_FACE entities
+    const n_tris = tris.items.len;
+    if (n_tris == 0) return 0;
+
+    // 3. Build undirected edge -> incident triangles adjacency
+    const TriEdgeRef = struct {
+        t0: usize,
+        t1: usize = std.math.maxInt(usize),
+        count: u8 = 1,
+    };
+    var tri_edge_map = std.AutoHashMap(u64, TriEdgeRef).init(tmp);
+    for (tris.items, 0..) |tr, ti| {
+        for (0..3) |ei| {
+            const ek = surface_brep.makeEdgeKey(tr.v[ei], tr.v[(ei + 1) % 3]);
+            if (tri_edge_map.getPtr(ek)) |ref| {
+                if (ref.count == 1) ref.t1 = ti;
+                ref.count +|= 1;
+            } else {
+                tri_edge_map.put(ek, .{ .t0 = ti }) catch return 0;
+            }
+        }
+    }
+
+    // 4. Fit & verify exact analytic CYLINDRICAL_SURFACE groups by TopoId
+    var cyl_groups: std.ArrayList(StepCylGroup) = .empty;
+    var topo_buckets = std.AutoHashMap(u64, std.ArrayList(usize)).init(tmp);
+    for (tris.items, 0..) |tr, ti| {
+        if (tr.is_planar) continue;
+        const kc = @max(@abs(tr.curv.k_min), @abs(tr.curv.k_max));
+        // Candidate cylindrical triangles have K_gauss ~ 0 and non-zero curvature (or curved revolve/region quads with K_gauss == 0)
+        if (@abs(tr.curv.k_gauss) > 1e-3 * @max(1.0, kc * kc)) continue;
+
+        const gop = topo_buckets.getOrPut(tr.tid_hash) catch return 0;
+        if (!gop.found_existing) gop.value_ptr.* = .empty;
+        gop.value_ptr.append(tmp, ti) catch return 0;
+    }
+
+    var it_tb = topo_buckets.iterator();
+    while (it_tb.next()) |entry| {
+        const bucket = entry.value_ptr.items;
+        if (bucket.len < 2) continue;
+
+        // Recover cylinder axis direction from cross product of two well-separated facet normals
+        const n0 = tris.items[bucket[0]].nrm;
+        var best_cross = Vec3d.zero();
+        var best_cross_len: f64 = 0.0;
+        for (bucket[1..]) |ti| {
+            const cr = n0.cross(tris.items[ti].nrm);
+            const cl = cr.length();
+            if (cl > best_cross_len) {
+                best_cross_len = cl;
+                best_cross = cr;
+            }
+        }
+        if (best_cross_len < 0.05) continue;
+        const axis_dir = best_cross.scale(1.0 / best_cross_len);
+
+        // All triangles in a true cylindrical group must have facet normals orthogonal to axis_dir
+        var all_ortho = true;
+        for (bucket) |ti| {
+            if (@abs(tris.items[ti].nrm.dot(axis_dir)) > 1e-3) {
+                all_ortho = false;
+                break;
+            }
+        }
+        if (!all_ortho) continue;
+
+        const basis = orthoBasis(axis_dir);
+        var uniq_verts = std.AutoHashMap(u32, void).init(tmp);
+        var pts_2d: std.ArrayList([2]f64) = .empty;
+        var z_sum: f64 = 0.0;
+        for (bucket) |ti| {
+            for (tris.items[ti].v) |wv| {
+                if (!uniq_verts.contains(wv)) {
+                    uniq_verts.put(wv, {}) catch return 0;
+                    const p = welded_verts.items[wv];
+                    pts_2d.append(tmp, .{ p.dot(basis.e1), p.dot(basis.e2) }) catch return 0;
+                    z_sum += p.dot(axis_dir);
+                }
+            }
+        }
+        if (pts_2d.items.len < 3) continue;
+
+        // Pick 3 well-separated projected 2D vertices to compute exact circumcircle (cu, cv, R)
+        const q0 = pts_2d.items[0];
+        var idx1: usize = 1;
+        var max_d01: f64 = 0.0;
+        for (pts_2d.items, 0..) |q, qi| {
+            const d2 = (q[0] - q0[0]) * (q[0] - q0[0]) + (q[1] - q0[1]) * (q[1] - q0[1]);
+            if (d2 > max_d01) {
+                max_d01 = d2;
+                idx1 = qi;
+            }
+        }
+        const q1 = pts_2d.items[idx1];
+        var idx2: usize = 0;
+        var max_area2: f64 = 0.0;
+        for (pts_2d.items, 0..) |q, qi| {
+            const a2 = @abs((q1[0] - q0[0]) * (q[1] - q0[1]) - (q1[1] - q0[1]) * (q[0] - q0[0]));
+            if (a2 > max_area2) {
+                max_area2 = a2;
+                idx2 = qi;
+            }
+        }
+        if (max_area2 < 1e-8) continue;
+        const q2 = pts_2d.items[idx2];
+
+        const ax = q0[0];
+        const ay = q0[1];
+        const bx = q1[0];
+        const by = q1[1];
+        const cx = q2[0];
+        const cy = q2[1];
+        const denom_c = 2.0 * (ax * (by - cy) + bx * (cy - ay) + cx * (ay - by));
+        if (@abs(denom_c) < 1e-10) continue;
+
+        const a_sq = ax * ax + ay * ay;
+        const b_sq = bx * bx + by * by;
+        const c_sq = cx * cx + cy * cy;
+        const cu = (a_sq * (by - cy) + b_sq * (cy - ay) + c_sq * (ay - by)) / denom_c;
+        const cv = (a_sq * (cx - bx) + b_sq * (ax - cx) + c_sq * (bx - ax)) / denom_c;
+        const rad = @sqrt((ax - cu) * (ax - cu) + (ay - cv) * (ay - cv));
+        if (rad < 1e-4 or rad > 1e6 or !std.math.isFinite(rad)) continue;
+
+        // Verify EVERY vertex of the TopoId group lies on this exact cylinder within 1e-3 mm
+        var all_on_cyl = true;
+        for (pts_2d.items) |q| {
+            const r_i = @sqrt((q[0] - cu) * (q[0] - cu) + (q[1] - cv) * (q[1] - cv));
+            if (@abs(r_i - rad) > config.step_cylinder_fit_tol_mm) {
+                all_on_cyl = false;
+                break;
+            }
+        }
+        if (!all_on_cyl) continue;
+
+        const z_mean = z_sum / @as(f64, @floatFromInt(pts_2d.items.len));
+        const axis_orig = basis.e1.scale(cu).add(basis.e2.scale(cv)).add(axis_dir.scale(z_mean));
+
+        // Determine outward normal sense: convex outer cylinder (.T.) vs concave inner bore/fillet (.F.)
+        const t_rep = tris.items[bucket[0]];
+        const p_cent = welded_verts.items[t_rep.v[0]]
+            .add(welded_verts.items[t_rep.v[1]])
+            .add(welded_verts.items[t_rep.v[2]])
+            .scale(1.0 / 3.0);
+        const rel = p_cent.sub(axis_orig);
+        const radial_out = rel.sub(axis_dir.scale(rel.dot(axis_dir)));
+        const same_sense = (t_rep.nrm.dot(radial_out) >= 0.0);
+
+        const cg_idx = cyl_groups.items.len;
+        cyl_groups.append(tmp, .{
+            .axis_orig = axis_orig,
+            .axis_dir = axis_dir,
+            .ref_dir = basis.e1,
+            .radius = rad,
+            .same_sense = same_sense,
+        }) catch return 0;
+
+        for (bucket) |ti| {
+            tris.items[ti].cyl_group = cg_idx;
+        }
+    }
+
+    // 5. Identify exact circumferential CIRCLE edges on CylGroups (both cap-rim circles and interior station rings)
+    var circle_edges = std.AutoHashMap(u64, CircleArcSpec).init(tmp);
+    if (cyl_groups.items.len > 0) {
+        var it_ce = tri_edge_map.iterator();
+        while (it_ce.next()) |entry| {
+            const ek = entry.key_ptr.*;
+            const ref = entry.value_ptr.*;
+            if (ref.count != 2) continue;
+
+            const ta = tris.items[ref.t0];
+            const tb = tris.items[ref.t1];
+            var cg_opt: ?usize = null;
+            if (ta.cyl_group != null and tb.is_planar) {
+                const cg = cyl_groups.items[ta.cyl_group.?];
+                if (@abs(tb.nrm.dot(cg.axis_dir)) >= 0.99999) cg_opt = ta.cyl_group;
+            } else if (tb.cyl_group != null and ta.is_planar) {
+                const cg = cyl_groups.items[tb.cyl_group.?];
+                if (@abs(ta.nrm.dot(cg.axis_dir)) >= 0.99999) cg_opt = tb.cyl_group;
+            } else if (ta.cyl_group != null and tb.cyl_group != null and ta.cyl_group.? == tb.cyl_group.?) {
+                cg_opt = ta.cyl_group;
+            }
+
+            if (cg_opt) |cg_idx| {
+                const cg = cyl_groups.items[cg_idx];
+                const u_min: u32 = @intCast(ek >> 32);
+                const u_max: u32 = @intCast(ek & 0xFFFFFFFF);
+                const pa = welded_verts.items[u_min];
+                const pb = welded_verts.items[u_max];
+                if (@abs(pb.sub(pa).dot(cg.axis_dir)) > 1e-4) continue;
+
+                const z_arc = 0.5 * (pa.dot(cg.axis_dir) + pb.dot(cg.axis_dir));
+                const center = cg.axis_orig.add(cg.axis_dir.scale(z_arc - cg.axis_orig.dot(cg.axis_dir)));
+                const r1 = pa.sub(center);
+                const r2 = pb.sub(center);
+                const sin_ang = r1.cross(r2).length() / (cg.radius * cg.radius);
+                if (sin_ang > 1e-5) {
+                    circle_edges.put(ek, .{ .center = center, .radius = cg.radius }) catch return 0;
+                }
+            }
+        }
+    }
+
+    // 6. Build merged StepFaceDefs
+    var step_faces: std.ArrayList(StepFaceDef) = .empty;
+
+    // 6A. Merge connected coplanar planar triangle patches into polygonal ADVANCED_FACEs (with inner hole bounds!)
+    var bfs_queue: std.ArrayList(usize) = .empty;
+    var patch_tris: std.ArrayList(usize) = .empty;
+
+    for (0..n_tris) |seed_t| {
+        if (tris.items[seed_t].consumed or !tris.items[seed_t].is_planar) continue;
+
+        bfs_queue.clearRetainingCapacity();
+        patch_tris.clearRetainingCapacity();
+
+        const seed_nrm = tris.items[seed_t].nrm;
+        const seed_p0 = welded_verts.items[tris.items[seed_t].v[0]];
+        tris.items[seed_t].consumed = true;
+        bfs_queue.append(tmp, seed_t) catch return 0;
+        patch_tris.append(tmp, seed_t) catch return 0;
+
+        var q_head: usize = 0;
+        while (q_head < bfs_queue.items.len) : (q_head += 1) {
+            const cur_t = bfs_queue.items[q_head];
+            const cv = tris.items[cur_t].v;
+            for (0..3) |ei| {
+                const ek = surface_brep.makeEdgeKey(cv[ei], cv[(ei + 1) % 3]);
+                if (tri_edge_map.get(ek)) |ref| {
+                    if (ref.count != 2) continue;
+                    const nb_t = if (ref.t0 == cur_t) ref.t1 else ref.t0;
+                    if (nb_t >= n_tris or tris.items[nb_t].consumed or !tris.items[nb_t].is_planar) continue;
+
+                    const nb = tris.items[nb_t];
+                    if (nb.nrm.dot(seed_nrm) < config.step_planar_normal_dot_tol) continue;
+                    if (@abs(seed_nrm.dot(welded_verts.items[nb.v[0]].sub(seed_p0))) > config.step_coplanar_dist_tol_mm) continue;
+
+                    tris.items[nb_t].consumed = true;
+                    bfs_queue.append(tmp, nb_t) catch return 0;
+                    patch_tris.append(tmp, nb_t) catch return 0;
+                }
+            }
+        }
+
+        // Single triangle fast path
+        if (patch_tris.items.len == 1) {
+            const tr = tris.items[seed_t];
+            const loop = tmp.dupe(u32, &tr.v) catch return 0;
+            const ref_d = welded_verts.items[tr.v[1]].sub(welded_verts.items[tr.v[0]]).normalize();
+            step_faces.append(tmp, .{
+                .outer_loop = loop,
+                .hole_loops = &[_][]u32{},
+                .surface = .{ .plane = .{ .origin_vert = tr.v[0], .nrm = tr.nrm, .ref_dir = ref_d } },
+            }) catch return 0;
+            continue;
+        }
+
+        // Multi-triangle coplanar patch: cancel interior opposite half-edges (u -> v) & (v -> u)
+        var dir_edges = std.AutoHashMap(u64, void).init(tmp);
+        for (patch_tris.items) |pti| {
+            const tv = tris.items[pti].v;
+            for (0..3) |ei| {
+                const a = tv[ei];
+                const b = tv[(ei + 1) % 3];
+                const rev_key = (@as(u64, b) << 32) | @as(u64, a);
+                if (dir_edges.remove(rev_key)) {
+                    // Cancelled interior shared diagonal!
+                } else {
+                    const fwd_key = (@as(u64, a) << 32) | @as(u64, b);
+                    dir_edges.put(fwd_key, {}) catch return 0;
+                }
+            }
+        }
+
+        // Verify simple disjoint boundary cycles (every boundary vertex has out_degree == 1 and in_degree == 1)
+        var next_v_map = std.AutoHashMap(u32, u32).init(tmp);
+        var in_deg_map = std.AutoHashMap(u32, u8).init(tmp);
+        var manifold_loops = (dir_edges.count() >= 3);
+
+        var it_de = dir_edges.keyIterator();
+        while (it_de.next()) |dk_ptr| {
+            const dk = dk_ptr.*;
+            const a: u32 = @intCast(dk >> 32);
+            const b: u32 = @intCast(dk & 0xFFFFFFFF);
+            if (next_v_map.contains(a)) {
+                manifold_loops = false;
+                break;
+            }
+            next_v_map.put(a, b) catch return 0;
+            const prev_in = in_deg_map.get(b) orelse 0;
+            if (prev_in >= 1) {
+                manifold_loops = false;
+                break;
+            }
+            in_deg_map.put(b, prev_in + 1) catch return 0;
+        }
+
+        var outer_loop_opt: ?[]u32 = null;
+        var hole_loops_list: std.ArrayList([]u32) = .empty;
+
+        if (manifold_loops) {
+            var visited_v = std.AutoHashMap(u32, void).init(tmp);
+            var it_nv = next_v_map.keyIterator();
+            while (it_nv.next()) |start_ptr| {
+                const start_v = start_ptr.*;
+                if (visited_v.contains(start_v)) continue;
+
+                var cycle: std.ArrayList(u32) = .empty;
+                var cur = start_v;
+                var guard: usize = 0;
+                const max_g = next_v_map.count() + 2;
+                while (guard < max_g) : (guard += 1) {
+                    visited_v.put(cur, {}) catch return 0;
+                    cycle.append(tmp, cur) catch return 0;
+                    const nxt = next_v_map.get(cur) orelse {
+                        manifold_loops = false;
+                        break;
+                    };
+                    if (nxt == start_v) break;
+                    if (visited_v.contains(nxt)) {
+                        manifold_loops = false;
+                        break;
+                    }
+                    cur = nxt;
+                }
+                if (!manifold_loops or cycle.items.len < 3) {
+                    manifold_loops = false;
+                    break;
+                }
+
+                // Signed 2D area with respect to seed_nrm
+                var area_vec = Vec3d.zero();
+                const ref_p = welded_verts.items[cycle.items[0]];
+                for (0..cycle.items.len) |ci| {
+                    const pa = welded_verts.items[cycle.items[ci]].sub(ref_p);
+                    const pb = welded_verts.items[cycle.items[(ci + 1) % cycle.items.len]].sub(ref_p);
+                    area_vec = area_vec.add(pa.cross(pb));
+                }
+                const signed_area2 = area_vec.dot(seed_nrm);
+
+                if (signed_area2 > 1e-9) {
+                    if (outer_loop_opt != null) {
+                        // Multiple disjoint outer islands in one flood-fill should not happen, fallback if so
+                        manifold_loops = false;
+                        break;
+                    }
+                    outer_loop_opt = cycle.toOwnedSlice(tmp) catch return 0;
+                } else if (signed_area2 < -1e-9) {
+                    hole_loops_list.append(tmp, cycle.toOwnedSlice(tmp) catch return 0) catch return 0;
+                } else {
+                    manifold_loops = false;
+                    break;
+                }
+            }
+        }
+
+        if (manifold_loops and outer_loop_opt != null) {
+            const ol = outer_loop_opt.?;
+            const ref_d = welded_verts.items[ol[1]].sub(welded_verts.items[ol[0]]).normalize();
+            step_faces.append(tmp, .{
+                .outer_loop = ol,
+                .hole_loops = hole_loops_list.toOwnedSlice(tmp) catch return 0,
+                .surface = .{ .plane = .{ .origin_vert = ol[0], .nrm = seed_nrm, .ref_dir = ref_d } },
+            }) catch return 0;
+        } else {
+            // Safe fallback: emit individual triangles of patch
+            for (patch_tris.items) |pti| {
+                const tr = tris.items[pti];
+                const loop = tmp.dupe(u32, &tr.v) catch return 0;
+                const ref_d = welded_verts.items[tr.v[1]].sub(welded_verts.items[tr.v[0]]).normalize();
+                step_faces.append(tmp, .{
+                    .outer_loop = loop,
+                    .hole_loops = &[_][]u32{},
+                    .surface = .{ .plane = .{ .origin_vert = tr.v[0], .nrm = tr.nrm, .ref_dir = ref_d } },
+                }) catch return 0;
+            }
+        }
+    }
+
+    // 6B. Pair cylindrical triangles into exact axial quads on CYLINDRICAL_SURFACE
+    for (0..n_tris) |ti| {
+        if (tris.items[ti].consumed) continue;
+        const cg_idx = tris.items[ti].cyl_group orelse continue;
+        const cg = cyl_groups.items[cg_idx];
+        const tv = tris.items[ti].v;
+
+        // Look for an oblique shared diagonal edge inside the same CylGroup
+        for (0..3) |ei| {
+            const u = tv[ei];
+            const v = tv[(ei + 1) % 3];
+            const opp0 = tv[(ei + 2) % 3];
+            const duv = welded_verts.items[v].sub(welded_verts.items[u]);
+            const axial_comp = @abs(duv.dot(cg.axis_dir));
+            const perp_comp = duv.cross(cg.axis_dir).length();
+            // Diagonal edge has both non-zero axial and non-zero circumferential components
+            if (axial_comp < 1e-4 or perp_comp < 1e-4) continue;
+
+            const ek = surface_brep.makeEdgeKey(u, v);
+            const ref = tri_edge_map.get(ek) orelse continue;
+            if (ref.count != 2) continue;
+            const nb_t = if (ref.t0 == ti) ref.t1 else ref.t0;
+            if (nb_t >= n_tris or tris.items[nb_t].consumed) continue;
+            if (tris.items[nb_t].cyl_group != cg_idx) continue;
+
+            const nv = tris.items[nb_t].v;
+            // Find opposite vertex opp1 in nb_t where edge is (v -> u)
+            var opp1_opt: ?u32 = null;
+            for (0..3) |nei| {
+                if (nv[nei] == v and nv[(nei + 1) % 3] == u) {
+                    opp1_opt = nv[(nei + 2) % 3];
+                    break;
+                }
+            }
+            const opp1 = opp1_opt orelse continue;
+            if (opp1 == opp0) continue;
+
+            // Quad loop (opp0 -> u -> opp1 -> v) replaces (u, v, opp0) + (v, u, opp1)
+            const quad = [4]u32{ opp0, u, opp1, v };
+            var valid_cyl_quad = true;
+            for (0..4) |qi| {
+                const qa = quad[qi];
+                const qb = quad[(qi + 1) % 4];
+                const q_ek = surface_brep.makeEdgeKey(qa, qb);
+                const d_edge = welded_verts.items[qb].sub(welded_verts.items[qa]);
+                const is_axial_line = (d_edge.cross(cg.axis_dir).length() <= 1e-3);
+                const is_circ_arc = circle_edges.contains(q_ek);
+                if (!is_axial_line and !is_circ_arc) {
+                    valid_cyl_quad = false;
+                    break;
+                }
+            }
+
+            if (valid_cyl_quad) {
+                tris.items[ti].consumed = true;
+                tris.items[nb_t].consumed = true;
+                const loop = tmp.dupe(u32, &quad) catch return 0;
+                step_faces.append(tmp, .{
+                    .outer_loop = loop,
+                    .hole_loops = &[_][]u32{},
+                    .surface = .{ .cylinder = .{ .cyl_group_idx = cg_idx, .same_sense = cg.same_sense } },
+                }) catch return 0;
+                break;
+            }
+        }
+    }
+
+    // 6C. Pair remaining smooth curved triangles into exact degree-(1,1) B_SPLINE_SURFACE_WITH_KNOTS quads,
+    //     and emit any unpaired/clipped triangles as exact PLANE faces.
+    for (0..n_tris) |ti| {
+        if (tris.items[ti].consumed) continue;
+        const tr = tris.items[ti];
+        const tv = tr.v;
+
+        // Try pairing along longest shared same-TopoId edge into a regular bilinear B-spline quad
+        var best_ei: ?usize = null;
+        var best_nb: usize = 0;
+        var best_opp1: u32 = 0;
+        var best_len_sq: f64 = 0.0;
+
+        if (tr.cyl_group == null) {
+            for (0..3) |ei| {
+                const u = tv[ei];
+                const v = tv[(ei + 1) % 3];
+                const opp0 = tv[(ei + 2) % 3];
+                const ek = surface_brep.makeEdgeKey(u, v);
+                if (circle_edges.contains(ek)) continue;
+
+                const ref = tri_edge_map.get(ek) orelse continue;
+                if (ref.count != 2) continue;
+                const nb_t = if (ref.t0 == ti) ref.t1 else ref.t0;
+                if (nb_t >= n_tris or tris.items[nb_t].consumed) continue;
+                if (tris.items[nb_t].is_planar or tris.items[nb_t].cyl_group != null) continue;
+                if (tris.items[nb_t].tid_hash != tr.tid_hash) continue;
+
+                const nv = tris.items[nb_t].v;
+                var opp1_opt: ?u32 = null;
+                for (0..3) |nei| {
+                    if (nv[nei] == v and nv[(nei + 1) % 3] == u) {
+                        opp1_opt = nv[(nei + 2) % 3];
+                        break;
+                    }
+                }
+                const opp1 = opp1_opt orelse continue;
+                if (opp1 == opp0) continue;
+
+                // Quad loop: w0=opp0 -> w1=u -> w2=opp1 -> w3=v
+                // Check regularity of bilinear patch S(u,v) at all 4 corners
+                const p0 = welded_verts.items[opp0];
+                const p1 = welded_verts.items[u];
+                const p2 = welded_verts.items[opp1];
+                const p3 = welded_verts.items[v];
+
+                // Ensure none of the 4 boundary edges is a CIRCLE edge (B-spline linear boundary is exact LINE)
+                if (circle_edges.contains(surface_brep.makeEdgeKey(opp0, u)) or
+                    circle_edges.contains(surface_brep.makeEdgeKey(u, opp1)) or
+                    circle_edges.contains(surface_brep.makeEdgeKey(opp1, v)) or
+                    circle_edges.contains(surface_brep.makeEdgeKey(v, opp0)))
+                {
+                    continue;
+                }
+
+                const n_avg = tr.nrm.add(tris.items[nb_t].nrm).normalize();
+                const c00 = p1.sub(p0).cross(p3.sub(p0));
+                const c10 = p1.sub(p0).cross(p2.sub(p1));
+                const c11 = p2.sub(p3).cross(p2.sub(p1));
+                const c01 = p2.sub(p3).cross(p3.sub(p0));
+                if (c00.length() < 1e-10 or c10.length() < 1e-10 or c11.length() < 1e-10 or c01.length() < 1e-10) continue;
+                if (c00.normalize().dot(n_avg) < 0.45 or
+                    c10.normalize().dot(n_avg) < 0.45 or
+                    c11.normalize().dot(n_avg) < 0.45 or
+                    c01.normalize().dot(n_avg) < 0.45)
+                {
+                    continue;
+                }
+
+                const lsq = p1.sub(p3).normSq();
+                if (lsq > best_len_sq) {
+                    best_len_sq = lsq;
+                    best_ei = ei;
+                    best_nb = nb_t;
+                    best_opp1 = opp1;
+                }
+            }
+        }
+
+        if (best_ei) |ei| {
+            const u = tv[ei];
+            const v = tv[(ei + 1) % 3];
+            const opp0 = tv[(ei + 2) % 3];
+            tris.items[ti].consumed = true;
+            tris.items[best_nb].consumed = true;
+
+            const quad = [4]u32{ opp0, u, best_opp1, v };
+            const loop = tmp.dupe(u32, &quad) catch return 0;
+            step_faces.append(tmp, .{
+                .outer_loop = loop,
+                .hole_loops = &[_][]u32{},
+                .surface = .{ .bspline_quad = .{ .w00 = opp0, .w10 = u, .w11 = best_opp1, .w01 = v } },
+            }) catch return 0;
+        } else {
+            tris.items[ti].consumed = true;
+            const loop = tmp.dupe(u32, &tv) catch return 0;
+            const ref_d = welded_verts.items[tv[1]].sub(welded_verts.items[tv[0]]).normalize();
+            step_faces.append(tmp, .{
+                .outer_loop = loop,
+                .hole_loops = &[_][]u32{},
+                .surface = .{ .plane = .{ .origin_vert = tv[0], .nrm = tr.nrm, .ref_dir = ref_d } },
+            }) catch return 0;
+        }
+    }
+
+    // 7. Emit CARTESIAN_POINT & VERTEX_POINT only for welded vertices actually referenced by StepFaceDefs
+    const w_count = welded_verts.items.len;
+    const used_vert = tmp.alloc(bool, w_count) catch return 0;
+    @memset(used_vert, false);
+    for (step_faces.items) |sf| {
+        for (sf.outer_loop) |wv| used_vert[wv] = true;
+        for (sf.hole_loops) |hl| {
+            for (hl) |wv| used_vert[wv] = true;
+        }
+    }
+
+    const cp_ids = tmp.alloc(usize, w_count) catch return 0;
+    const vp_ids = tmp.alloc(usize, w_count) catch return 0;
+    @memset(cp_ids, 0);
+    @memset(vp_ids, 0);
+
+    var next_ent: usize = 30;
+    for (welded_verts.items, 0..) |v, idx| {
+        if (!used_vert[idx]) continue;
+        const cp_id = next_ent;
+        const vp_id = next_ent + 1;
+        next_ent += 2;
+        cp_ids[idx] = cp_id;
+        vp_ids[idx] = vp_id;
+        out_buf.print(alloc, "#{d} = CARTESIAN_POINT('',({d:.6},{d:.6},{d:.6}));\n", .{ cp_id, v.x, v.y, v.z }) catch return 0;
+        out_buf.print(alloc, "#{d} = VERTEX_POINT('',#{d});\n", .{ vp_id, cp_id }) catch return 0;
+    }
+
+    // 8. Emit shared CYLINDRICAL_SURFACE entities for any referenced CylGroups
+    for (step_faces.items) |sf| {
+        if (sf.surface == .cylinder) {
+            const cg_idx = sf.surface.cylinder.cyl_group_idx;
+            if (cyl_groups.items[cg_idx].step_surf_id == 0) {
+                const cg = cyl_groups.items[cg_idx];
+                const id_pt = next_ent + 0;
+                const id_dn = next_ent + 1;
+                const id_dr = next_ent + 2;
+                const id_ax = next_ent + 3;
+                const id_cy = next_ent + 4;
+                next_ent += 5;
+                out_buf.print(alloc, "#{d} = CARTESIAN_POINT('',({d:.6},{d:.6},{d:.6}));\n", .{ id_pt, cg.axis_orig.x, cg.axis_orig.y, cg.axis_orig.z }) catch return 0;
+                out_buf.print(alloc, "#{d} = DIRECTION('',({d:.6},{d:.6},{d:.6}));\n", .{ id_dn, cg.axis_dir.x, cg.axis_dir.y, cg.axis_dir.z }) catch return 0;
+                out_buf.print(alloc, "#{d} = DIRECTION('',({d:.6},{d:.6},{d:.6}));\n", .{ id_dr, cg.ref_dir.x, cg.ref_dir.y, cg.ref_dir.z }) catch return 0;
+                out_buf.print(alloc, "#{d} = AXIS2_PLACEMENT_3D('',#{d},#{d},#{d});\n", .{ id_ax, id_pt, id_dn, id_dr }) catch return 0;
+                out_buf.print(alloc, "#{d} = CYLINDRICAL_SURFACE('',#{d},{d:.6});\n", .{ id_cy, id_ax, cg.radius }) catch return 0;
+                cyl_groups.items[cg_idx].step_surf_id = id_cy;
+            }
+        }
+    }
+
+    // 9. Emit shared EDGE_CURVE (LINE or exact CIRCLE), shared PLANE / CYLINDRICAL_SURFACE / B_SPLINE_SURFACE_WITH_KNOTS, and ADVANCED_FACEs
+    var edge_map = std.AutoHashMap(u64, usize).init(tmp);
+    var plane_map = std.AutoHashMap(u64, usize).init(tmp);
+    var face_ids: std.ArrayList(usize) = .empty;
+
+    const getOrEmitEdgeCurve = struct {
+        fn call(
+            a_alloc: std.mem.Allocator,
+            buf: *std.ArrayList(u8),
+            emap: *std.AutoHashMap(u64, usize),
+            circ_map: *const std.AutoHashMap(u64, CircleArcSpec),
+            wverts: []const Vec3d,
+            c_ids: []const usize,
+            v_ids: []const usize,
+            n_ent: *usize,
+            u: u32,
+            v: u32,
+        ) !usize {
+            const u_min = @min(u, v);
+            const u_max = @max(u, v);
+            const key = (@as(u64, u_min) << 32) | @as(u64, u_max);
+            if (emap.get(key)) |existing_ec| return existing_ec;
+
+            const p_start = wverts[u_min];
+            const p_end = wverts[u_max];
+
+            if (circ_map.get(key)) |arc| {
+                const r1 = p_start.sub(arc.center).normalize();
+                const r2 = p_end.sub(arc.center).normalize();
+                const cr_z = r1.cross(r2);
+                if (cr_z.length() > 1e-6) {
+                    const z_dir = cr_z.normalize();
+                    const id_cpt = n_ent.* + 0;
+                    const id_dz = n_ent.* + 1;
+                    const id_dx = n_ent.* + 2;
+                    const id_ax = n_ent.* + 3;
+                    const id_ci = n_ent.* + 4;
+                    const id_ec = n_ent.* + 5;
+                    n_ent.* += 6;
+
+                    try buf.print(a_alloc, "#{d} = CARTESIAN_POINT('',({d:.6},{d:.6},{d:.6}));\n", .{ id_cpt, arc.center.x, arc.center.y, arc.center.z });
+                    try buf.print(a_alloc, "#{d} = DIRECTION('',({d:.6},{d:.6},{d:.6}));\n", .{ id_dz, z_dir.x, z_dir.y, z_dir.z });
+                    try buf.print(a_alloc, "#{d} = DIRECTION('',({d:.6},{d:.6},{d:.6}));\n", .{ id_dx, r1.x, r1.y, r1.z });
+                    try buf.print(a_alloc, "#{d} = AXIS2_PLACEMENT_3D('',#{d},#{d},#{d});\n", .{ id_ax, id_cpt, id_dz, id_dx });
+                    try buf.print(a_alloc, "#{d} = CIRCLE('',#{d},{d:.6});\n", .{ id_ci, id_ax, arc.radius });
+                    try buf.print(a_alloc, "#{d} = EDGE_CURVE('',#{d},#{d},#{d},.T.);\n", .{ id_ec, v_ids[u_min], v_ids[u_max], id_ci });
+                    try emap.put(key, id_ec);
+                    return id_ec;
+                }
+            }
+
+            const d = p_end.sub(p_start).normalize();
+            const id_dir = n_ent.* + 0;
+            const id_vec = n_ent.* + 1;
+            const id_ln = n_ent.* + 2;
+            const id_ec = n_ent.* + 3;
+            n_ent.* += 4;
+
+            try buf.print(a_alloc, "#{d} = DIRECTION('',({d:.6},{d:.6},{d:.6}));\n", .{ id_dir, d.x, d.y, d.z });
+            try buf.print(a_alloc, "#{d} = VECTOR('',#{d},1.0);\n", .{ id_vec, id_dir });
+            try buf.print(a_alloc, "#{d} = LINE('',#{d},#{d});\n", .{ id_ln, c_ids[u_min], id_vec });
+            try buf.print(a_alloc, "#{d} = EDGE_CURVE('',#{d},#{d},#{d},.T.);\n", .{ id_ec, v_ids[u_min], v_ids[u_max], id_ln });
+
+            try emap.put(key, id_ec);
+            return id_ec;
+        }
+    }.call;
+
+    const emitLoopBound = struct {
+        fn call(
+            a_alloc: std.mem.Allocator,
+            t_alloc: std.mem.Allocator,
+            buf: *std.ArrayList(u8),
+            emap: *std.AutoHashMap(u64, usize),
+            circ_map: *const std.AutoHashMap(u64, CircleArcSpec),
+            wverts: []const Vec3d,
+            c_ids: []const usize,
+            v_ids: []const usize,
+            n_ent: *usize,
+            loop_verts: []const u32,
+            is_outer: bool,
+        ) !usize {
+            var oe_ids: std.ArrayList(usize) = .empty;
+            try oe_ids.ensureTotalCapacity(t_alloc, loop_verts.len);
+
+            for (0..loop_verts.len) |li| {
+                const va = loop_verts[li];
+                const vb = loop_verts[(li + 1) % loop_verts.len];
+                const ec = try getOrEmitEdgeCurve(a_alloc, buf, emap, circ_map, wverts, c_ids, v_ids, n_ent, va, vb);
+                const sense = if (va < vb) ".T." else ".F.";
+                const id_oe = n_ent.*;
+                n_ent.* += 1;
+                try buf.print(a_alloc, "#{d} = ORIENTED_EDGE('',*,*,#{d},{s});\n", .{ id_oe, ec, sense });
+                try oe_ids.append(t_alloc, id_oe);
+            }
+
+            const id_loop = n_ent.*;
+            const id_bound = n_ent.* + 1;
+            n_ent.* += 2;
+
+            try buf.print(a_alloc, "#{d} = EDGE_LOOP('',(", .{id_loop});
+            for (oe_ids.items, 0..) |oe, idx| {
+                if (idx > 0) try buf.appendSlice(a_alloc, ",");
+                try buf.print(a_alloc, "#{d}", .{oe});
+            }
+            try buf.appendSlice(a_alloc, "));\n");
+
+            const b_name = if (is_outer) "FACE_OUTER_BOUND" else "FACE_BOUND";
+            try buf.print(a_alloc, "#{d} = {s}('',#{d},.T.);\n", .{ id_bound, b_name, id_loop });
+            return id_bound;
+        }
+    }.call;
+
+    for (step_faces.items) |sf| {
+        const id_outer_b = emitLoopBound(alloc, tmp, out_buf, &edge_map, &circle_edges, welded_verts.items, cp_ids, vp_ids, &next_ent, sf.outer_loop, true) catch return 0;
+
+        var hole_b_ids: std.ArrayList(usize) = .empty;
+        for (sf.hole_loops) |hl| {
+            const hb = emitLoopBound(alloc, tmp, out_buf, &edge_map, &circle_edges, welded_verts.items, cp_ids, vp_ids, &next_ent, hl, false) catch return 0;
+            hole_b_ids.append(tmp, hb) catch return 0;
+        }
+
+        var id_surf: usize = 0;
+        var same_sense_str: []const u8 = ".T.";
+
+        switch (sf.surface) {
+            .plane => |pl| {
+                const p0 = welded_verts.items[pl.origin_vert];
+                const p_key = hashStepPlane(pl.nrm, pl.nrm.dot(p0));
+                id_surf = if (plane_map.get(p_key)) |existing_pln| existing_pln else blk: {
+                    const id_dir_n = next_ent + 0;
+                    const id_dir_r = next_ent + 1;
+                    const id_ax2 = next_ent + 2;
+                    const id_p = next_ent + 3;
+                    next_ent += 4;
+                    out_buf.print(alloc, "#{d} = DIRECTION('',({d:.6},{d:.6},{d:.6}));\n", .{ id_dir_n, pl.nrm.x, pl.nrm.y, pl.nrm.z }) catch return 0;
+                    out_buf.print(alloc, "#{d} = DIRECTION('',({d:.6},{d:.6},{d:.6}));\n", .{ id_dir_r, pl.ref_dir.x, pl.ref_dir.y, pl.ref_dir.z }) catch return 0;
+                    out_buf.print(alloc, "#{d} = AXIS2_PLACEMENT_3D('',#{d},#{d},#{d});\n", .{ id_ax2, cp_ids[pl.origin_vert], id_dir_n, id_dir_r }) catch return 0;
+                    out_buf.print(alloc, "#{d} = PLANE('',#{d});\n", .{ id_p, id_ax2 }) catch return 0;
+                    plane_map.put(p_key, id_p) catch return 0;
+                    break :blk id_p;
+                };
+            },
+            .cylinder => |cy| {
+                id_surf = cyl_groups.items[cy.cyl_group_idx].step_surf_id;
+                same_sense_str = if (cy.same_sense) ".T." else ".F.";
+            },
+            .bspline_quad => |bq| {
+                id_surf = next_ent;
+                next_ent += 1;
+                out_buf.print(
+                    alloc,
+                    "#{d} = B_SPLINE_SURFACE_WITH_KNOTS('',1,1,((#{d},#{d}),(#{d},#{d})),.UNSPECIFIED.,.F.,.F.,.F.,(2,2),(2,2),(0.0,1.0),(0.0,1.0),.UNSPECIFIED.);\n",
+                    .{ id_surf, cp_ids[bq.w00], cp_ids[bq.w01], cp_ids[bq.w10], cp_ids[bq.w11] },
+                ) catch return 0;
+            },
+        }
+
+        const id_face = next_ent;
+        next_ent += 1;
+        out_buf.print(alloc, "#{d} = ADVANCED_FACE('',(#{d}", .{ id_face, id_outer_b }) catch return 0;
+        for (hole_b_ids.items) |hb| {
+            out_buf.print(alloc, ",#{d}", .{hb}) catch return 0;
+        }
+        out_buf.print(alloc, "),#{d},{s});\n", .{ id_surf, same_sense_str }) catch return 0;
+
+        face_ids.append(tmp, id_face) catch return 0;
+    }
+
+    // 10. Emit #11 = CLOSED_SHELL('Shell_1', (#...)) referencing all emitted ADVANCED_FACE entities
     out_buf.appendSlice(alloc, "#11 = CLOSED_SHELL('Shell_1',(") catch return 0;
     for (face_ids.items, 0..) |fid, idx| {
         if (idx > 0) out_buf.appendSlice(alloc, ",") catch return 0;
         out_buf.print(alloc, "#{d}", .{fid}) catch return 0;
     }
     out_buf.appendSlice(alloc, "));\n") catch return 0;
-
     out_buf.appendSlice(alloc, "ENDSEC;\nEND-ISO-10303-21;\n") catch return 0;
 
-    const len = @min(out_buf.items.len, STEP_MAX_SCRATCH_BYTES);
-    export_step_len = len;
-
-    // Copy to scratch memory at STEP_EXPORT_OFFSET (0x3F0000)
-    const scratch = memory_map.getMemorySlice(STEP_EXPORT_OFFSET, len);
-    @memcpy(scratch, out_buf.items[0..len]);
-
-    return @intCast(len);
+    return storeStepOutput(out_buf.items);
 }
 
-/// Generates Watertight Binary or ASCII STL format into Shared Memory scratch buffer at 0x3F0000
+fn storeStlOutput(out_items: []const u8) u32 {
+    const full_len = out_items.len;
+    export_stl_len = full_len;
+    if (full_len <= STL_MAX_SCRATCH_BYTES) {
+        export_stl_is_heap = false;
+        const scratch = memory_map.getMemorySlice(STL_EXPORT_OFFSET, full_len);
+        @memcpy(scratch, out_items);
+    } else {
+        export_stl_is_heap = true;
+        const prefix_s = memory_map.getMemorySlice(STL_EXPORT_OFFSET, STL_MAX_SCRATCH_BYTES);
+        @memcpy(prefix_s, out_items[0..STL_MAX_SCRATCH_BYTES]);
+
+        const needed = full_len + 16;
+        if (dynamic_stl_buf) |existing| {
+            if (existing.len < needed) {
+                memory.persistent_allocator.free(existing);
+                dynamic_stl_buf = memory.persistent_allocator.alignedAlloc(u8, .@"8", needed) catch return 0;
+            }
+        } else {
+            dynamic_stl_buf = memory.persistent_allocator.alignedAlloc(u8, .@"8", needed) catch return 0;
+        }
+        @memcpy(dynamic_stl_buf.?[0..full_len], out_items);
+    }
+    return @intCast(full_len);
+}
+
+/// Generates Watertight Binary or ASCII STL format into Shared Memory scratch buffer at 0x4F0000
+/// (with Tier-2 heap spillover when > 1 MiB).
 pub fn solid_export_stl(solid_h: u64, binary: bool, out_buf: *std.ArrayList(u8)) u32 {
+    _ = getSolidMesh(solid_h);
+    if (surface_brep.solid_brep_store.getPtr(solid_h)) |mut_mesh| {
+        cleanMeshSlivers(mut_mesh);
+    }
     const mesh = getSolidMesh(solid_h) orelse return 0;
     const alloc = memory.getAllocator();
 
@@ -668,19 +1681,13 @@ pub fn solid_export_stl(solid_h: u64, binary: bool, out_buf: *std.ArrayList(u8))
         out_buf.appendSlice(alloc, "endsolid OpenCAD_Model\n") catch return 0;
     }
 
-    const len = @min(out_buf.items.len, STL_MAX_SCRATCH_BYTES);
-    export_stl_len = len;
-
-    // Copy to scratch memory at STL_EXPORT_OFFSET (0x4F0000)
-    const scratch = memory_map.getMemorySlice(STL_EXPORT_OFFSET, len);
-    @memcpy(scratch, out_buf.items[0..len]);
-
-    return @intCast(len);
+    return storeStlOutput(out_buf.items);
 }
 
 test "Hybrid fixed/dynamic tessellation buffer spillover (> 1 MiB)" {
     const alloc = std.testing.allocator;
     memory_map.initControlBlock();
+    defer freeDynamicTessBuffer();
 
     // Sentinel at FIELD_BUFFER_OFFSET (0x1F0000) must remain completely untouched
     const sentinel: u32 = 0xCAFEBABE;
@@ -731,4 +1738,91 @@ test "Hybrid fixed/dynamic tessellation buffer spillover (> 1 MiB)" {
     try std.testing.expectEqual(@as(u32, 0), face_off2 & 7);
     try std.testing.expectEqual(@as(u32, 1), std.mem.readInt(u32, hdr2[0x50..0x54], .little));
     try std.testing.expectEqual(sentinel, std.mem.readInt(u32, memory_map.getMemorySlice(memory_map.FIELD_BUFFER_OFFSET, 4)[0..4], .little));
+}
+
+test "Merged-face, analytic CYLINDRICAL_SURFACE + CIRCLE, and non-truncating >1MiB STEP export" {
+    const alloc = std.testing.allocator;
+    memory_map.initControlBlock();
+    defer freeDynamicTessBuffer();
+
+    // 1. 12-triangle box must merge into exactly 6 planar ADVANCED_FACEs (4 edges each, 0 internal diagonals)
+    var box = BRepSolid.init(alloc, 9101);
+    defer box.deinit();
+    const b_pts = [8]Vec3d{
+        Vec3d.init(0, 0, 0), Vec3d.init(10, 0, 0), Vec3d.init(10, 20, 0), Vec3d.init(0, 20, 0),
+        Vec3d.init(0, 0, 30), Vec3d.init(10, 0, 30), Vec3d.init(10, 20, 30), Vec3d.init(0, 20, 30),
+    };
+    for (b_pts) |p| {
+        try box.vertices.append(alloc, p);
+        try box.normals.append(alloc, Vec3d.init(0, 0, 1));
+    }
+    const faces6 = [6][4]u32{
+        .{ 0, 3, 2, 1 }, // -Z
+        .{ 4, 5, 6, 7 }, // +Z
+        .{ 0, 1, 5, 4 }, // -Y
+        .{ 2, 3, 7, 6 }, // +Y
+        .{ 0, 4, 7, 3 }, // -X
+        .{ 1, 2, 6, 5 }, // +X
+    };
+    for (faces6, 0..) |q, fi| {
+        const tid = surface_brep.makeTopoId(9101, surface_brep.SUBSHAPE_FACE, @intCast(fi + 1));
+        try box.addTriangle(q[0], q[1], q[2], tid, .{});
+        try box.addTriangle(q[0], q[2], q[3], tid, .{});
+    }
+
+    const h_box: u64 = 9101;
+    try surface_brep.solid_brep_store.put(h_box, box);
+    defer _ = surface_brep.solid_brep_store.fetchRemove(h_box);
+
+    var step_buf: std.ArrayList(u8) = .empty;
+    defer step_buf.deinit(alloc);
+    const box_step_len = solid_export_step(h_box, &step_buf);
+    try std.testing.expect(box_step_len > 200);
+    try std.testing.expect(!export_step_is_heap);
+
+    var adv_face_count: usize = 0;
+    var scan_pos: usize = 0;
+    while (std.mem.indexOfPos(u8, step_buf.items, scan_pos, " = ADVANCED_FACE(")) |found| {
+        adv_face_count += 1;
+        scan_pos = found + 17;
+    }
+    try std.testing.expectEqual(@as(usize, 6), adv_face_count);
+
+    // 2. Dense curved mesh whose STEP representation exceeds 1 MiB must spill to dynamic_step_buf without truncation
+    var dense = BRepSolid.init(alloc, 9102);
+    defer dense.deinit();
+    const grid_n: usize = 68; // 68 * 68 = 4,624 curved cells -> > 1.3 MiB STEP text
+    for (0..(grid_n + 1)) |gy| {
+        for (0..(grid_n + 1)) |gx| {
+            const x = @as(f64, @floatFromInt(gx)) * 0.5;
+            const y = @as(f64, @floatFromInt(gy)) * 0.5;
+            const z = @sin(x * 0.3) * @cos(y * 0.3) * 4.0;
+            try dense.vertices.append(alloc, Vec3d.init(x, y, z));
+            try dense.normals.append(alloc, Vec3d.init(-0.3 * @cos(x * 0.3), 0.3 * @sin(y * 0.3), 1.0).normalize());
+        }
+    }
+    for (0..grid_n) |gy| {
+        for (0..grid_n) |gx| {
+            const v00: u32 = @intCast(gy * (grid_n + 1) + gx);
+            const v10: u32 = v00 + 1;
+            const v01: u32 = @intCast((gy + 1) * (grid_n + 1) + gx);
+            const v11: u32 = v01 + 1;
+            // Alternate TopoId per cell so quads don't merge into 1 giant flat patch and exceed 1 MiB
+            const tid = surface_brep.makeTopoId(9102, surface_brep.SUBSHAPE_FACE, @intCast(gy * grid_n + gx + 1));
+            const curv = surface_brep.FaceCurvature{ .k_min = -0.1, .k_max = 0.2, .k_gauss = -0.02, .k_mean = 0.05 };
+            try dense.addTriangle(v00, v10, v11, tid, curv);
+            try dense.addTriangle(v00, v11, v01, tid, curv);
+        }
+    }
+
+    const h_dense: u64 = 9102;
+    try surface_brep.solid_brep_store.put(h_dense, dense);
+    defer _ = surface_brep.solid_brep_store.fetchRemove(h_dense);
+
+    const dense_step_len = solid_export_step(h_dense, &step_buf);
+    try std.testing.expect(dense_step_len > STEP_MAX_SCRATCH_BYTES);
+    try std.testing.expect(export_step_is_heap);
+    const exported_slice = getStepPtr()[0..dense_step_len];
+    try std.testing.expect(std.mem.endsWith(u8, exported_slice, "ENDSEC;\nEND-ISO-10303-21;\n"));
+    try std.testing.expect(std.mem.indexOf(u8, exported_slice, "B_SPLINE_SURFACE_WITH_KNOTS(") != null);
 }

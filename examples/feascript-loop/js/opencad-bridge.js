@@ -151,8 +151,16 @@ export class OpenCadBridge {
    * @returns {Uint8Array|null}
    */
   getExportBytes(kind) {
-    const ptr = kind === 'step' ? this.api.get_step_ptr() : this.api.get_stl_ptr();
-    const len = kind === 'step' ? this.api.get_step_len() : this.api.get_stl_len();
+    let len = (kind === 'step' ? this.api.get_step_len() : this.api.get_stl_len()) >>> 0;
+    if (!len && typeof this.api.cdml_get_active_solid === 'function') {
+      const activeH = this.api.cdml_get_active_solid();
+      if (activeH) {
+        len = (kind === 'step'
+          ? this.api.solid_export_step(activeH)
+          : this.api.solid_export_stl(activeH, true)) >>> 0;
+      }
+    }
+    const ptr = (kind === 'step' ? this.api.get_step_ptr() : this.api.get_stl_ptr()) >>> 0;
     if (!ptr || !len) return null;
     return new Uint8Array(this.memory.buffer, ptr, len).slice();
   }

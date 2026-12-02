@@ -9,6 +9,7 @@ pub const SOLID_ARENA_OFFSET: usize = 0x001000;
 pub const TESS_BUFFER_OFFSET: usize = 0x0F0000;
 pub const FIELD_BUFFER_OFFSET: usize = 0x1F0000;
 pub const SCRATCH_OFFSET: usize = 0x3F0000;
+pub const DIAGNOSTIC_OFFSET: usize = 0x5EC000;
 
 pub const TESS_HEADER_SIZE: usize = 0x80;
 pub const TESS_INLINE_PAYLOAD_OFFSET: usize = TESS_BUFFER_OFFSET + TESS_HEADER_SIZE; // 0x0F0080

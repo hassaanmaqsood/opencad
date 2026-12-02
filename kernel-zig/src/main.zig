@@ -1,4 +1,5 @@
 const std = @import("std");
+pub const config = @import("config.zig");
 const memory = @import("memory.zig");
 pub const c_abi = @import("c_abi.zig");
 const topology = @import("brep/topology.zig");
@@ -2273,18 +2274,17 @@ pub export fn get_face_ids_len() u32 {
 
 pub export fn get_string_ptr() ?[*]const u8 {
     if (cdml.evaluator.active_diagnostic.code != cdml.types.CDML_OK) {
-        const mem = memory_map.getMemorySlice(memory_map.SCRATCH_OFFSET, 64);
+        const mem = memory_map.getMemorySlice(memory_map.DIAGNOSTIC_OFFSET, 64);
         return mem.ptr;
     }
     if (wasm_step_export_buf.items.len > 0) return wasm_step_export_buf.items.ptr;
     if (wasm_stl_export_buf.items.len > 0) return wasm_stl_export_buf.items.ptr;
-    const mem = memory_map.getMemorySlice(memory_map.SCRATCH_OFFSET, 64);
-    return mem.ptr;
+    return tess_export.getStepPtr();
 }
 
 pub export fn get_string_len() usize {
     if (cdml.evaluator.active_diagnostic.code != cdml.types.CDML_OK) {
-        return tess_export.export_step_len;
+        return cdml.evaluator.active_diagnostic_len;
     }
     if (wasm_step_export_buf.items.len > 0) return wasm_step_export_buf.items.len;
     if (wasm_stl_export_buf.items.len > 0) return wasm_stl_export_buf.items.len;
@@ -2292,8 +2292,7 @@ pub export fn get_string_len() usize {
 }
 
 pub export fn get_step_ptr() ?[*]const u8 {
-    const mem = memory_map.getMemorySlice(tess_export.STEP_EXPORT_OFFSET, 64);
-    return mem.ptr;
+    return tess_export.getStepPtr();
 }
 
 pub export fn get_step_len() usize {
@@ -2301,8 +2300,7 @@ pub export fn get_step_len() usize {
 }
 
 pub export fn get_stl_ptr() ?[*]const u8 {
-    const mem = memory_map.getMemorySlice(tess_export.STL_EXPORT_OFFSET, 64);
-    return mem.ptr;
+    return tess_export.getStlPtr();
 }
 
 pub export fn get_stl_len() usize {
