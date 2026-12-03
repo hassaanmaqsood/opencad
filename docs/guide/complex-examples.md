@@ -72,7 +72,7 @@ console.log('Compliance Matrix:', flexureStage.metadata.flexureAnalysis.complian
 flexureStage.dispose();
 ```
 
-## Example 3: Field-Modulated TPMS Gyroid Flange (`flange_normative.cdml`)
+## Example 3: Stress-Modulated TPMS Rib Bracket (`examples/aerospace/tpms_rib_bracket.cdml`)
 
 This example uses the 4-step `cdml()` builder to combine an exact $SE(3)$ swept B-Rep flange with an implicit TPMS Gyroid lattice core (`0b00 + 0b01 + 0b10`).
 

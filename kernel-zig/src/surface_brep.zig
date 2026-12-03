@@ -54,6 +54,304 @@ pub const FaceCurvature = struct {
 // B-Rep Solid Mesh & Topology Data Structure
 // ============================================================================
 
+pub const BrepBvh = struct {
+    pub const TriEntry = struct {
+        min: Vec3d,
+        max: Vec3d,
+        p0: Vec3d,
+        p1: Vec3d,
+        p2: Vec3d,
+    };
+
+    pub const Node = struct {
+        min: Vec3d,
+        max: Vec3d,
+        left_or_start: u32,
+        count: u32, // 0 => internal node with children left_or_start and left_or_start + 1; >0 => leaf
+    };
+
+    tris: []TriEntry,
+    nodes: []Node,
+
+    pub fn build(allocator: std.mem.Allocator, brep: *const BRepSolid) !BrepBvh {
+        const tri_count = brep.indices.items.len / 3;
+        if (tri_count == 0) {
+            return .{ .tris = &.{}, .nodes = &.{} };
+        }
+
+        const tris = try allocator.alloc(TriEntry, tri_count);
+        errdefer allocator.free(tris);
+
+        for (0..tri_count) |t| {
+            const p0 = brep.vertices.items[brep.indices.items[t * 3 + 0]];
+            const p1 = brep.vertices.items[brep.indices.items[t * 3 + 1]];
+            const p2 = brep.vertices.items[brep.indices.items[t * 3 + 2]];
+            tris[t] = .{
+                .min = Vec3d.init(@min(p0.x, @min(p1.x, p2.x)), @min(p0.y, @min(p1.y, p2.y)), @min(p0.z, @min(p1.z, p2.z))),
+                .max = Vec3d.init(@max(p0.x, @max(p1.x, p2.x)), @max(p0.y, @max(p1.y, p2.y)), @max(p0.z, @max(p1.z, p2.z))),
+                .p0 = p0,
+                .p1 = p1,
+                .p2 = p2,
+            };
+        }
+
+        var nodes: std.ArrayList(Node) = .empty;
+        errdefer nodes.deinit(allocator);
+        try nodes.ensureTotalCapacity(allocator, tri_count * 2);
+        try nodes.append(allocator, undefined);
+        try buildNodeRecursive(allocator, tris, &nodes, 0, 0, @intCast(tri_count));
+
+        return .{
+            .tris = tris,
+            .nodes = try nodes.toOwnedSlice(allocator),
+        };
+    }
+
+    pub fn deinit(self: *BrepBvh, allocator: std.mem.Allocator) void {
+        if (self.tris.len > 0) allocator.free(self.tris);
+        if (self.nodes.len > 0) allocator.free(self.nodes);
+        self.tris = &.{};
+        self.nodes = &.{};
+    }
+
+    fn computeBounds(tris: []const TriEntry, start: u32, count: u32) struct { min: Vec3d, max: Vec3d, cmin: Vec3d, cmax: Vec3d } {
+        var bmin = Vec3d.init(1e30, 1e30, 1e30);
+        var bmax = Vec3d.init(-1e30, -1e30, -1e30);
+        var cmin = Vec3d.init(1e30, 1e30, 1e30);
+        var cmax = Vec3d.init(-1e30, -1e30, -1e30);
+        for (tris[start .. start + count]) |tr| {
+            bmin.x = @min(bmin.x, tr.min.x);
+            bmin.y = @min(bmin.y, tr.min.y);
+            bmin.z = @min(bmin.z, tr.min.z);
+            bmax.x = @max(bmax.x, tr.max.x);
+            bmax.y = @max(bmax.y, tr.max.y);
+            bmax.z = @max(bmax.z, tr.max.z);
+            const cx = 0.5 * (tr.min.x + tr.max.x);
+            const cy = 0.5 * (tr.min.y + tr.max.y);
+            const cz = 0.5 * (tr.min.z + tr.max.z);
+            cmin.x = @min(cmin.x, cx);
+            cmin.y = @min(cmin.y, cy);
+            cmin.z = @min(cmin.z, cz);
+            cmax.x = @max(cmax.x, cx);
+            cmax.y = @max(cmax.y, cy);
+            cmax.z = @max(cmax.z, cz);
+        }
+        return .{ .min = bmin, .max = bmax, .cmin = cmin, .cmax = cmax };
+    }
+
+    fn buildNodeRecursive(
+        allocator: std.mem.Allocator,
+        tris: []TriEntry,
+        nodes: *std.ArrayList(Node),
+        node_idx: u32,
+        start: u32,
+        count: u32,
+    ) !void {
+        const bounds = computeBounds(tris, start, count);
+        if (count <= 8) {
+            nodes.items[node_idx] = .{
+                .min = bounds.min,
+                .max = bounds.max,
+                .left_or_start = start,
+                .count = count,
+            };
+            return;
+        }
+
+        const span_x = bounds.cmax.x - bounds.cmin.x;
+        const span_y = bounds.cmax.y - bounds.cmin.y;
+        const span_z = bounds.cmax.z - bounds.cmin.z;
+        const axis: u2 = if (span_x >= span_y and span_x >= span_z) 0 else if (span_y >= span_z) 1 else 2;
+        const split_pos: f64 = switch (axis) {
+            0 => 0.5 * (bounds.cmin.x + bounds.cmax.x),
+            1 => 0.5 * (bounds.cmin.y + bounds.cmax.y),
+            else => 0.5 * (bounds.cmin.z + bounds.cmax.z),
+        };
+
+        var i: u32 = start;
+        var j: u32 = start + count;
+        while (i < j) {
+            const tr = tris[i];
+            const c = switch (axis) {
+                0 => 0.5 * (tr.min.x + tr.max.x),
+                1 => 0.5 * (tr.min.y + tr.max.y),
+                else => 0.5 * (tr.min.z + tr.max.z),
+            };
+            if (c < split_pos) {
+                i += 1;
+            } else {
+                j -= 1;
+                const tmp = tris[i];
+                tris[i] = tris[j];
+                tris[j] = tmp;
+            }
+        }
+
+        var left_count = i - start;
+        if (left_count == 0 or left_count == count) {
+            left_count = count / 2;
+        }
+
+        const left_idx: u32 = @intCast(nodes.items.len);
+        try nodes.append(allocator, undefined);
+        try nodes.append(allocator, undefined);
+
+        nodes.items[node_idx] = .{
+            .min = bounds.min,
+            .max = bounds.max,
+            .left_or_start = left_idx,
+            .count = 0,
+        };
+
+        try buildNodeRecursive(allocator, tris, nodes, left_idx, start, left_count);
+        try buildNodeRecursive(allocator, tris, nodes, left_idx + 1, start + left_count, count - left_count);
+    }
+
+    inline fn boxDistSq(pt: Vec3d, bmin: Vec3d, bmax: Vec3d) f64 {
+        const dx = @max(0.0, @max(bmin.x - pt.x, pt.x - bmax.x));
+        const dy = @max(0.0, @max(bmin.y - pt.y, pt.y - bmax.y));
+        const dz = @max(0.0, @max(bmin.z - pt.z, pt.z - bmax.z));
+        return dx * dx + dy * dy + dz * dz;
+    }
+
+    pub fn evalSignedDist(self: *const BrepBvh, pt: Vec3d) f64 {
+        if (self.nodes.len == 0) return 1.0;
+        const root = self.nodes[0];
+        const d_box = @sqrt(boxDistSq(pt, root.min, root.max));
+        if (d_box > 3.0) {
+            return d_box;
+        }
+
+        // 1. Closest-point branch-and-bound
+        var min_dist_sq: f64 = 16.0;
+        var stack: [64]u32 = undefined;
+        var sp: usize = 0;
+        stack[sp] = 0;
+        sp += 1;
+
+        while (sp > 0) {
+            sp -= 1;
+            const node = self.nodes[stack[sp]];
+            if (boxDistSq(pt, node.min, node.max) >= min_dist_sq) continue;
+            if (node.count > 0) {
+                for (self.tris[node.left_or_start .. node.left_or_start + node.count]) |tr| {
+                    if (boxDistSq(pt, tr.min, tr.max) < min_dist_sq) {
+                        const dsq = pointToTriangleDistSq(pt, tr.p0, tr.p1, tr.p2);
+                        if (dsq < min_dist_sq) min_dist_sq = dsq;
+                    }
+                }
+            } else {
+                const l_idx = node.left_or_start;
+                const r_idx = l_idx + 1;
+                const dl = boxDistSq(pt, self.nodes[l_idx].min, self.nodes[l_idx].max);
+                const dr = boxDistSq(pt, self.nodes[r_idx].min, self.nodes[r_idx].max);
+                // Push farther child first so nearer child is popped first
+                if (dl < dr) {
+                    if (dr < min_dist_sq and sp < stack.len) {
+                        stack[sp] = r_idx;
+                        sp += 1;
+                    }
+                    if (dl < min_dist_sq and sp < stack.len) {
+                        stack[sp] = l_idx;
+                        sp += 1;
+                    }
+                } else {
+                    if (dl < min_dist_sq and sp < stack.len) {
+                        stack[sp] = l_idx;
+                        sp += 1;
+                    }
+                    if (dr < min_dist_sq and sp < stack.len) {
+                        stack[sp] = r_idx;
+                        sp += 1;
+                    }
+                }
+            }
+        }
+
+        // 2. Ray-parity test only when pt is inside root AABB
+        if (d_box > 1e-5) {
+            return @max(1e-9, @sqrt(min_dist_sq));
+        }
+
+        const dir = Vec3d.init(1.0, 0.000137, 0.000293).normalize();
+        const slope_y = dir.y / dir.x;
+        const slope_z = dir.z / dir.x;
+        var hits: usize = 0;
+
+        sp = 0;
+        stack[sp] = 0;
+        sp += 1;
+        while (sp > 0) {
+            sp -= 1;
+            const node = self.nodes[stack[sp]];
+            if (node.max.x < pt.x - 1e-7) continue;
+            const dx_min = @max(0.0, node.min.x - pt.x);
+            const dx_max = @max(0.0, node.max.x - pt.x);
+            if (node.max.y < pt.y + dx_min * slope_y - 0.1 or node.min.y > pt.y + dx_max * slope_y + 0.01) continue;
+            if (node.max.z < pt.z + dx_min * slope_z - 0.1 or node.min.z > pt.z + dx_max * slope_z + 0.01) continue;
+
+            if (node.count > 0) {
+                for (self.tris[node.left_or_start .. node.left_or_start + node.count]) |tr| {
+                    if (tr.max.x < pt.x or pt.y < tr.min.y - 0.1 or pt.y > tr.max.y + 0.01 or pt.z < tr.min.z - 0.1 or pt.z > tr.max.z + 0.01) continue;
+                    const e1 = tr.p1.sub(tr.p0);
+                    const e2 = tr.p2.sub(tr.p0);
+                    const h = dir.cross(e2);
+                    const a = e1.dot(h);
+                    if (@abs(a) < 1e-12) continue;
+                    const f = 1.0 / a;
+                    const s = pt.sub(tr.p0);
+                    const u = f * s.dot(h);
+                    if (u < 0.0 or u > 1.0) continue;
+                    const q = s.cross(e1);
+                    const v = f * dir.dot(q);
+                    if (v < 0.0 or u + v > 1.0) continue;
+                    const dist = f * e2.dot(q);
+                    if (dist > 1e-7) hits += 1;
+                }
+            } else {
+                if (sp + 2 <= stack.len) {
+                    stack[sp] = node.left_or_start;
+                    stack[sp + 1] = node.left_or_start + 1;
+                    sp += 2;
+                }
+            }
+        }
+
+        const sign: f64 = if ((hits % 2) == 1) -1.0 else 1.0;
+        return sign * @max(1e-9, @sqrt(min_dist_sq));
+    }
+
+    pub fn boxCanStraddle(self: *const BrepBvh, bmin: Vec3d, bmax: Vec3d, collar: f64) bool {
+        if (self.nodes.len == 0) return false;
+        var stack: [64]u32 = undefined;
+        var sp: usize = 0;
+        stack[sp] = 0;
+        sp += 1;
+
+        while (sp > 0) {
+            sp -= 1;
+            const node = self.nodes[stack[sp]];
+            if (bmax.x < node.min.x - collar or bmin.x > node.max.x + collar) continue;
+            if (bmax.y < node.min.y - collar or bmin.y > node.max.y + collar) continue;
+            if (bmax.z < node.min.z - collar or bmin.z > node.max.z + collar) continue;
+
+            if (node.count > 0) {
+                for (self.tris[node.left_or_start .. node.left_or_start + node.count]) |tr| {
+                    if (bmax.x < tr.min.x - collar or bmin.x > tr.max.x + collar) continue;
+                    if (bmax.y < tr.min.y - collar or bmin.y > tr.max.y + collar) continue;
+                    if (bmax.z < tr.min.z - collar or bmin.z > tr.max.z + collar) continue;
+                    return true;
+                }
+            } else if (sp + 2 <= stack.len) {
+                stack[sp] = node.left_or_start;
+                stack[sp + 1] = node.left_or_start + 1;
+                sp += 2;
+            }
+        }
+        return false;
+    }
+};
+
 pub const BRepSolid = struct {
     solid_id: u32,
     feature_hash: u64 = 0,
@@ -64,6 +362,7 @@ pub const BRepSolid = struct {
     triangle_curvatures: std.ArrayList(FaceCurvature) = .empty,
     genus: usize = 0,
     shells: usize = 1,
+    bvh: ?*BrepBvh = null,
     allocator: std.mem.Allocator,
 
     pub fn init(allocator: std.mem.Allocator, solid_id: u32) BRepSolid {
@@ -74,7 +373,28 @@ pub const BRepSolid = struct {
         };
     }
 
+    pub fn invalidateBvh(self: *BRepSolid) void {
+        if (self.bvh) |ptr| {
+            ptr.deinit(self.allocator);
+            self.allocator.destroy(ptr);
+            self.bvh = null;
+        }
+    }
+
+    pub fn getOrBuildBvh(self: *BRepSolid) ?*const BrepBvh {
+        if (self.bvh) |ptr| return ptr;
+        if (self.indices.items.len / 3 < 16) return null;
+        const ptr = self.allocator.create(BrepBvh) catch return null;
+        ptr.* = BrepBvh.build(self.allocator, self) catch {
+            self.allocator.destroy(ptr);
+            return null;
+        };
+        self.bvh = ptr;
+        return ptr;
+    }
+
     pub fn deinit(self: *BRepSolid) void {
+        self.invalidateBvh();
         self.vertices.deinit(self.allocator);
         self.normals.deinit(self.allocator);
         self.indices.deinit(self.allocator);
@@ -3434,7 +3754,7 @@ fn pointToTriangleDistSq(pt: Vec3d, a: Vec3d, b: Vec3d, c: Vec3d) f64 {
     return vec3LenSq(pt.sub(closest));
 }
 
-fn evalPointInBrepMesh(brep: *const BRepSolid, pt: Vec3d) f64 {
+fn evalPointInBrepMeshLinear(brep: *const BRepSolid, pt: Vec3d) f64 {
     if (brep.vertices.items.len == 0) return 1.0;
     var min_p = Vec3d.init(1e30, 1e30, 1e30);
     var max_p = Vec3d.init(-1e30, -1e30, -1e30);
@@ -3502,6 +3822,13 @@ fn evalPointInBrepMesh(brep: *const BRepSolid, pt: Vec3d) f64 {
     }
     const sign: f64 = if (d_box <= 1e-5 and (hits % 2) == 1) -1.0 else 1.0;
     return sign * @max(1e-9, @sqrt(min_dist_sq));
+}
+
+fn evalPointInBrepMesh(brep: *BRepSolid, pt: Vec3d) f64 {
+    if (brep.getOrBuildBvh()) |bvh| {
+        return bvh.evalSignedDist(pt);
+    }
+    return evalPointInBrepMeshLinear(brep, pt);
 }
 
 const CsgVertData = struct {
@@ -3642,6 +3969,148 @@ fn findEdgeZeroCrossing(
     return .{ .pos = pos, .nrm = nrm };
 }
 
+fn evalSolidBoxCanStraddleZero(other_h: u64, bmin: Vec3d, bmax: Vec3d, collar: f64) bool {
+    const tag = other_h >> 62;
+    if (tag == 0b10) {
+        if (implicit_field.implicit_store.get(other_h)) |imp| {
+            if (bmax.x < imp.bbox_min.x - collar or bmin.x > imp.bbox_max.x + collar or
+                bmax.y < imp.bbox_min.y - collar or bmin.y > imp.bbox_max.y + collar or
+                bmax.z < imp.bbox_min.z - collar or bmin.z > imp.bbox_max.z + collar)
+            {
+                return false;
+            }
+            const dx_lo = @max(imp.bbox_min.x - bmax.x, bmin.x - imp.bbox_max.x);
+            const dy_lo = @max(imp.bbox_min.y - bmax.y, bmin.y - imp.bbox_max.y);
+            const dz_lo = @max(imp.bbox_min.z - bmax.z, bmin.z - imp.bbox_max.z);
+            const d_dom_min = @max(dx_lo, @max(dy_lo, dz_lo));
+            if (d_dom_min > collar) return false;
+
+            const dx_hi = @max(imp.bbox_min.x - bmin.x, bmax.x - imp.bbox_max.x);
+            const dy_hi = @max(imp.bbox_min.y - bmin.y, bmax.y - imp.bbox_max.y);
+            const dz_hi = @max(imp.bbox_min.z - bmin.z, bmax.z - imp.bbox_max.z);
+            const d_dom_max = @max(dx_hi, @max(dy_hi, dz_hi));
+
+            const ivs = [3]autodiff.Interval{
+                autodiff.Interval.init(bmin.x, bmax.x),
+                autodiff.Interval.init(bmin.y, bmax.y),
+                autodiff.Interval.init(bmin.z, bmax.z),
+            };
+            const raw = autodiff.expr_eval_interval(imp.scalar_expr_h, &ivs);
+            const f_min = @max(raw.min, d_dom_min);
+            const f_max = @max(raw.max, d_dom_max);
+            return f_min <= collar and f_max >= -collar;
+        }
+    } else if (tag == 0b01) {
+        if (solid_brep_store.getPtr(other_h)) |csg_brep| {
+            var cmin = Vec3d.init(1e30, 1e30, 1e30);
+            var cmax = Vec3d.init(-1e30, -1e30, -1e30);
+            if (csg_brep.getOrBuildBvh()) |bvh| {
+                cmin = bvh.nodes[0].min;
+                cmax = bvh.nodes[0].max;
+            } else {
+                for (csg_brep.vertices.items) |v| {
+                    cmin.x = @min(cmin.x, v.x);
+                    cmin.y = @min(cmin.y, v.y);
+                    cmin.z = @min(cmin.z, v.z);
+                    cmax.x = @max(cmax.x, v.x);
+                    cmax.y = @max(cmax.y, v.y);
+                    cmax.z = @max(cmax.z, v.z);
+                }
+            }
+            if (bmax.x < cmin.x - collar or bmin.x > cmax.x + collar or
+                bmax.y < cmin.y - collar or bmin.y > cmax.y + collar or
+                bmax.z < cmin.z - collar or bmin.z > cmax.z + collar)
+            {
+                return false;
+            }
+        }
+        if (csg_store.get(other_h)) |node| {
+            return evalSolidBoxCanStraddleZero(node.left, bmin, bmax, collar) or
+                (node.right != 0 and evalSolidBoxCanStraddleZero(node.right, bmin, bmax, collar));
+        }
+    } else if (solid_brep_store.getPtr(other_h)) |other_brep| {
+        if (other_brep.getOrBuildBvh()) |bvh| {
+            return bvh.boxCanStraddle(bmin, bmax, collar);
+        }
+        const tri_count = other_brep.indices.items.len / 3;
+        for (0..tri_count) |t| {
+            const p0 = other_brep.vertices.items[other_brep.indices.items[t * 3 + 0]];
+            const p1 = other_brep.vertices.items[other_brep.indices.items[t * 3 + 1]];
+            const p2 = other_brep.vertices.items[other_brep.indices.items[t * 3 + 2]];
+            const t_min_x = @min(p0.x, @min(p1.x, p2.x)) - collar;
+            const t_max_x = @max(p0.x, @max(p1.x, p2.x)) + collar;
+            if (bmax.x < t_min_x or bmin.x > t_max_x) continue;
+            const t_min_y = @min(p0.y, @min(p1.y, p2.y)) - collar;
+            const t_max_y = @max(p0.y, @max(p1.y, p2.y)) + collar;
+            if (bmax.y < t_min_y or bmin.y > t_max_y) continue;
+            const t_min_z = @min(p0.z, @min(p1.z, p2.z)) - collar;
+            const t_max_z = @max(p0.z, @max(p1.z, p2.z)) + collar;
+            if (bmax.z < t_min_z or bmin.z > t_max_z) continue;
+            return true;
+        }
+        return false;
+    }
+    return false;
+}
+
+fn getCsgMaxBisectDepth(other_h: u64) u8 {
+    if (other_h == 0) return 0;
+    const tag = other_h >> 62;
+    if (tag == 0b10) return 16;
+    if (tag == 0b01) return 2;
+    if (solid_brep_store.getPtr(other_h)) |brep| {
+        const tri_count = brep.indices.items.len / 3;
+        return if (tri_count <= 512) 10 else 2;
+    }
+    return 2;
+}
+
+fn getCsgSeamTargetEdge(other_h: u64) f64 {
+    if (other_h == 0) return 1.5;
+    if ((other_h >> 62) == 0b10) {
+        if (implicit_field.implicit_store.get(other_h)) |imp| {
+            const sx = imp.bbox_max.x - imp.bbox_min.x;
+            const sy = imp.bbox_max.y - imp.bbox_min.y;
+            const sz = imp.bbox_max.z - imp.bbox_min.z;
+            const min_dim = @max(1.0, @min(sx, @min(sy, sz)));
+            const grid_n = @as(f64, @floatFromInt(@as(u32, 1) << imp.octree_depth));
+            return std.math.clamp(min_dim / grid_n, 0.9, 2.2);
+        }
+    }
+    if (solid_brep_store.getPtr(other_h)) |brep| {
+        if (brep.vertices.items.len > 0) {
+            if (brep.indices.items.len / 3 > 512) return 4.0;
+            var bmin = Vec3d.init(1e30, 1e30, 1e30);
+            var bmax = Vec3d.init(-1e30, -1e30, -1e30);
+            if (brep.getOrBuildBvh()) |bvh| {
+                bmin = bvh.nodes[0].min;
+                bmax = bvh.nodes[0].max;
+            } else {
+                for (brep.vertices.items) |v| {
+                    bmin.x = @min(bmin.x, v.x);
+                    bmin.y = @min(bmin.y, v.y);
+                    bmin.z = @min(bmin.z, v.z);
+                    bmax.x = @max(bmax.x, v.x);
+                    bmax.y = @max(bmax.y, v.y);
+                    bmax.z = @max(bmax.z, v.z);
+                }
+            }
+            const sx = bmax.x - bmin.x;
+            const sy = bmax.y - bmin.y;
+            const sz = bmax.z - bmin.z;
+            const min_dim = @max(1.0, @min(sx, @min(sy, sz)));
+            return std.math.clamp(min_dim / 10.0, 0.9, 2.2);
+        }
+    }
+    return 1.5;
+}
+
+fn csgPosLessThan(a: Vec3d, b: Vec3d) bool {
+    if (a.x != b.x) return a.x < b.x;
+    if (a.y != b.y) return a.y < b.y;
+    return a.z < b.z;
+}
+
 fn clipAndEmitCsgTriangle(
     out: *BRepSolid,
     allocator: std.mem.Allocator,
@@ -3655,10 +4124,12 @@ fn clipAndEmitCsgTriangle(
     other_h: u64,
     sign_mul: f64,
     collar: f64,
+    h_seam: f64,
+    max_depth: u8,
     invert: bool,
     tid: TopoId,
     curv: FaceCurvature,
-    depth: u2,
+    depth: u8,
 ) !void {
     if (other_h == 0) {
         try addWeldedCsgTriangle(out, allocator, weld_map, v0, v1, v2, invert, tid, curv);
@@ -3670,22 +4141,86 @@ fn clipAndEmitCsgTriangle(
     const k2 = s2 >= 0.0;
     const kept_count: u8 = @as(u8, @intFromBool(k0)) + @as(u8, @intFromBool(k1)) + @as(u8, @intFromBool(k2));
 
-    if (kept_count == 3 or kept_count == 0) {
-        if (depth < 1 and ((other_h >> 62) == 0b10)) {
-            const centroid = v0.pos.add(v1.pos).add(v2.pos).scale(1.0 / 3.0);
-            const sc = sign_mul * evalSolidSignedDistance(other_h, centroid) + collar;
-            const kc = sc >= 0.0;
-            if (kc != k0) {
-                const vc = CsgVertData{
-                    .pos = centroid,
-                    .nrm = v0.nrm.add(v1.nrm).add(v2.nrm).normalize(),
-                };
-                try clipAndEmitCsgTriangle(out, allocator, weld_map, v0, s0, v1, s1, vc, sc, other_h, sign_mul, collar, invert, tid, curv, depth + 1);
-                try clipAndEmitCsgTriangle(out, allocator, weld_map, v1, s1, v2, s2, vc, sc, other_h, sign_mul, collar, invert, tid, curv, depth + 1);
-                try clipAndEmitCsgTriangle(out, allocator, weld_map, v2, s2, v0, s0, vc, sc, other_h, sign_mul, collar, invert, tid, curv, depth + 1);
-                return;
-            }
+    const l0 = vec3LenSq(v1.pos.sub(v0.pos));
+    const l1 = vec3LenSq(v2.pos.sub(v1.pos));
+    const l2 = vec3LenSq(v0.pos.sub(v2.pos));
+    const max_edge_sq = @max(l0, @max(l1, l2));
+    const max_edge = @sqrt(max_edge_sq);
+
+    const under_budget = out.indices.items.len < 450_000;
+
+    var do_bisect = false;
+    if (depth < max_depth and under_budget) {
+        if (kept_count == 1 or kept_count == 2) {
+            do_bisect = max_edge > h_seam;
+        } else if (max_edge > h_seam * 1.15) {
+            const bmin = Vec3d.init(
+                @min(v0.pos.x, @min(v1.pos.x, v2.pos.x)),
+                @min(v0.pos.y, @min(v1.pos.y, v2.pos.y)),
+                @min(v0.pos.z, @min(v1.pos.z, v2.pos.z)),
+            );
+            const bmax = Vec3d.init(
+                @max(v0.pos.x, @max(v1.pos.x, v2.pos.x)),
+                @max(v0.pos.y, @max(v1.pos.y, v2.pos.y)),
+                @max(v0.pos.z, @max(v1.pos.z, v2.pos.z)),
+            );
+            do_bisect = evalSolidBoxCanStraddleZero(other_h, bmin, bmax, collar);
         }
+    }
+
+    if (do_bisect) {
+        // Canonical tie-breaking when edge lengths match so shared edges across triangles bisect consistently
+        const tie_tol = 1e-12 * max_edge_sq;
+        const m0_a = if (csgPosLessThan(v0.pos, v1.pos)) v0.pos else v1.pos;
+        const m0_b = if (csgPosLessThan(v0.pos, v1.pos)) v1.pos else v0.pos;
+        const m1_a = if (csgPosLessThan(v1.pos, v2.pos)) v1.pos else v2.pos;
+        const m1_b = if (csgPosLessThan(v1.pos, v2.pos)) v2.pos else v1.pos;
+        const m2_a = if (csgPosLessThan(v2.pos, v0.pos)) v2.pos else v0.pos;
+        const m2_b = if (csgPosLessThan(v2.pos, v0.pos)) v0.pos else v2.pos;
+
+        var split_edge: u8 = 0;
+        var best_l = l0;
+        var best_a = m0_a;
+        var best_b = m0_b;
+        if (l1 > best_l + tie_tol or (@abs(l1 - best_l) <= tie_tol and (csgPosLessThan(m1_a, best_a) or (m1_a.x == best_a.x and m1_a.y == best_a.y and m1_a.z == best_a.z and csgPosLessThan(m1_b, best_b))))) {
+            split_edge = 1;
+            best_l = l1;
+            best_a = m1_a;
+            best_b = m1_b;
+        }
+        if (l2 > best_l + tie_tol or (@abs(l2 - best_l) <= tie_tol and (csgPosLessThan(m2_a, best_a) or (m2_a.x == best_a.x and m2_a.y == best_a.y and m2_a.z == best_a.z and csgPosLessThan(m2_b, best_b))))) {
+            split_edge = 2;
+        }
+
+        if (split_edge == 0) {
+            const vm = CsgVertData{
+                .pos = v0.pos.add(v1.pos).scale(0.5),
+                .nrm = v0.nrm.add(v1.nrm).normalize(),
+            };
+            const sm = sign_mul * evalSolidSignedDistance(other_h, vm.pos) + collar;
+            try clipAndEmitCsgTriangle(out, allocator, weld_map, v0, s0, vm, sm, v2, s2, other_h, sign_mul, collar, h_seam, max_depth, invert, tid, curv, depth + 1);
+            try clipAndEmitCsgTriangle(out, allocator, weld_map, vm, sm, v1, s1, v2, s2, other_h, sign_mul, collar, h_seam, max_depth, invert, tid, curv, depth + 1);
+        } else if (split_edge == 1) {
+            const vm = CsgVertData{
+                .pos = v1.pos.add(v2.pos).scale(0.5),
+                .nrm = v1.nrm.add(v2.nrm).normalize(),
+            };
+            const sm = sign_mul * evalSolidSignedDistance(other_h, vm.pos) + collar;
+            try clipAndEmitCsgTriangle(out, allocator, weld_map, v0, s0, v1, s1, vm, sm, other_h, sign_mul, collar, h_seam, max_depth, invert, tid, curv, depth + 1);
+            try clipAndEmitCsgTriangle(out, allocator, weld_map, v0, s0, vm, sm, v2, s2, other_h, sign_mul, collar, h_seam, max_depth, invert, tid, curv, depth + 1);
+        } else {
+            const vm = CsgVertData{
+                .pos = v2.pos.add(v0.pos).scale(0.5),
+                .nrm = v2.nrm.add(v0.nrm).normalize(),
+            };
+            const sm = sign_mul * evalSolidSignedDistance(other_h, vm.pos) + collar;
+            try clipAndEmitCsgTriangle(out, allocator, weld_map, v0, s0, v1, s1, vm, sm, other_h, sign_mul, collar, h_seam, max_depth, invert, tid, curv, depth + 1);
+            try clipAndEmitCsgTriangle(out, allocator, weld_map, vm, sm, v1, s1, v2, s2, other_h, sign_mul, collar, h_seam, max_depth, invert, tid, curv, depth + 1);
+        }
+        return;
+    }
+
+    if (kept_count == 3 or kept_count == 0) {
         if (kept_count == 3) {
             try addWeldedCsgTriangle(out, allocator, weld_map, v0, v1, v2, invert, tid, curv);
         }
@@ -3792,6 +4327,8 @@ pub fn materializeCsgNode(
             @memset(s_cache_a, 1.0);
         }
 
+        const h_seam_a = getCsgSeamTargetEdge(other_b);
+        const max_depth_a = getCsgMaxBisectDepth(other_b);
         const tri_count = lm.indices.items.len / 3;
         for (0..tri_count) |t| {
             const idx0 = lm.indices.items[t * 3];
@@ -3805,7 +4342,7 @@ pub fn materializeCsgNode(
             else
                 makeTopoId(solid_id, SUBSHAPE_FACE, 1);
             const curv = lm.getCurvature(t);
-            try clipAndEmitCsgTriangle(&out, allocator, &weld_map, v0, s_cache_a[idx0], v1, s_cache_a[idx1], v2, s_cache_a[idx2], other_b, sign_mul_a, collar, false, tid, curv, 0);
+            try clipAndEmitCsgTriangle(&out, allocator, &weld_map, v0, s_cache_a[idx0], v1, s_cache_a[idx1], v2, s_cache_a[idx2], other_b, sign_mul_a, collar, h_seam_a, max_depth_a, false, tid, curv, 0);
         }
     }
 
@@ -3832,6 +4369,8 @@ pub fn materializeCsgNode(
                 @memset(s_cache_b, 1.0);
             }
 
+            const h_seam_b = getCsgSeamTargetEdge(other_a);
+            const max_depth_b = getCsgMaxBisectDepth(other_a);
             const tri_count = rm.indices.items.len / 3;
             for (0..tri_count) |t| {
                 const idx0 = rm.indices.items[t * 3];
@@ -3845,7 +4384,7 @@ pub fn materializeCsgNode(
                 else
                     makeTopoId(solid_id, SUBSHAPE_FACE, 2);
                 const curv = rm.getCurvature(t);
-                try clipAndEmitCsgTriangle(&out, allocator, &weld_map, v0, s_cache_b[idx0], v1, s_cache_b[idx1], v2, s_cache_b[idx2], other_a, sign_mul_b, collar, invert_b, tid, curv, 0);
+                try clipAndEmitCsgTriangle(&out, allocator, &weld_map, v0, s_cache_b[idx0], v1, s_cache_b[idx1], v2, s_cache_b[idx2], other_a, sign_mul_b, collar, h_seam_b, max_depth_b, invert_b, tid, curv, 0);
             }
         }
     }
@@ -4160,6 +4699,13 @@ pub fn solid_offset_shell(
     for (0..G) |g| group_nrm_sum[g] = Vec3d.zero();
 
     // 2. Evaluate face predicate on every triangle
+    if (face_pred_expr_h != 0 and (solid_h >> 62) == 0b10) {
+        if (autodiff.getExpressionPtr(face_pred_expr_h)) |pred_ep| {
+            if (pred_ep.usesCurvatureVars()) {
+                implicit_field.ensureImplicitCurvatures(solid_h, base);
+            }
+        }
+    }
     var is_open = alloc.alloc(bool, tri_count) catch return 0;
     defer alloc.free(is_open);
 
@@ -4409,5 +4955,123 @@ pub fn solid_free(h: u64) void {
             var s = kv.value;
             s.deinit();
         }
+    }
+}
+
+test "CSG adaptive refinement cuts small implicit hole and slots through coarse B-Rep cap" {
+    const allocator = std.testing.allocator;
+    const outer_pts = [_]ProfileEdgeSample2D{
+        .{ .u = -50.0, .v = -30.0, .curve_hash = 1 },
+        .{ .u = 50.0, .v = -30.0, .curve_hash = 2 },
+        .{ .u = 50.0, .v = 30.0, .curve_hash = 3 },
+        .{ .u = -50.0, .v = 30.0, .curve_hash = 4 },
+    };
+    const steps = [_]TrajectoryStep{
+        .{ .v = 0.0, .translation = Vec3d.init(0.0, 0.0, 0.0), .axis = Vec3d.init(0.0, 0.0, 1.0), .angle_rad = 0.0 },
+        .{ .v = 1.0, .translation = Vec3d.init(0.0, 0.0, 10.0), .axis = Vec3d.init(0.0, 0.0, 1.0), .angle_rad = 0.0 },
+    };
+    const plate_h = try sweepProfileLoopsSE3(
+        allocator,
+        101,
+        102,
+        Vec3d.init(0.0, 0.0, 0.0),
+        Vec3d.init(1.0, 0.0, 0.0),
+        Vec3d.init(0.0, 1.0, 0.0),
+        .{ .wire_id = "outer", .is_hole = false, .points = &outer_pts },
+        &[_]ProfileLoop2D{},
+        &steps,
+        true,
+    );
+    defer solid_free(plate_h);
+
+    // Off-center implicit hole at (20, 0) with r = 5.0 (misses all corners and box centroid!)
+    const compiled = try autodiff.compileExpression(allocator, "sqrt((x - 20.0)^2 + y^2) - 5.0");
+    const expr_h = autodiff.registerCompiledExpression(compiled);
+    const bbox = [6]f64{ -52.0, -32.0, -2.0, 52.0, 32.0, 12.0 };
+    const hole_h = implicit_field.solid_implicit_field_WithParams(expr_h, &bbox, 4, 1e-4);
+    try std.testing.expect(hole_h != 0);
+    defer implicit_field.freeImplicitSolid(hole_h);
+
+    const cut_h = solid_boolean(1, plate_h, hole_h);
+    try std.testing.expect(cut_h != 0);
+    defer solid_free(cut_h);
+
+    const cut_solid = solid_brep_store.getPtr(cut_h).?;
+    const tri_count = cut_solid.indices.items.len / 3;
+    try std.testing.expect(tri_count > 100);
+
+    var wall_near_hole: usize = 0;
+    for (0..tri_count) |t| {
+        const p0 = cut_solid.vertices.items[cut_solid.indices.items[t * 3 + 0]];
+        const p1 = cut_solid.vertices.items[cut_solid.indices.items[t * 3 + 1]];
+        const p2 = cut_solid.vertices.items[cut_solid.indices.items[t * 3 + 2]];
+        const tri_n = p1.sub(p0).cross(p2.sub(p0)).normalize();
+        const cx = (p0.x + p1.x + p2.x) / 3.0;
+        const cy = (p0.y + p1.y + p2.y) / 3.0;
+        const cz = (p0.z + p1.z + p2.z) / 3.0;
+        const r = @sqrt((cx - 20.0) * (cx - 20.0) + cy * cy);
+
+        // Top and bottom flat cap triangles must NOT cover the interior of the hole!
+        if (@abs(tri_n.z) > 0.99 and (cz > 9.9 or cz < 0.1)) {
+            try std.testing.expect(r >= 4.90);
+        }
+        if (cz > 1.0 and cz < 9.0 and @abs(r - 5.0) < 0.8) {
+            wall_near_hole += 1;
+        }
+    }
+    try std.testing.expect(wall_near_hole > 0);
+}
+
+test "BrepBvh signed distance matches brute-force linear B-Rep scan across probe points" {
+    const allocator = std.testing.allocator;
+    const outer_pts = [_]ProfileEdgeSample2D{
+        .{ .u = -30.0, .v = -20.0, .curve_hash = 1 },
+        .{ .u = 30.0, .v = -20.0, .curve_hash = 2 },
+        .{ .u = 30.0, .v = 20.0, .curve_hash = 3 },
+        .{ .u = -30.0, .v = 20.0, .curve_hash = 4 },
+    };
+    var hole_pts: [24]ProfileEdgeSample2D = undefined;
+    for (0..24) |i| {
+        const t = (@as(f64, @floatFromInt(i)) / 24.0) * 2.0 * std.math.pi;
+        hole_pts[i] = .{ .u = 7.0 * @cos(t), .v = 7.0 * @sin(t), .curve_hash = 10 };
+    }
+    const holes = [_]ProfileLoop2D{.{
+        .wire_id = "hole",
+        .is_hole = true,
+        .points = &hole_pts,
+    }};
+    const steps = [_]TrajectoryStep{
+        .{ .v = 0.0, .translation = Vec3d.init(0.0, 0.0, 0.0), .axis = Vec3d.init(0.0, 0.0, 1.0), .angle_rad = 0.0 },
+        .{ .v = 1.0, .translation = Vec3d.init(0.0, 0.0, 12.0), .axis = Vec3d.init(0.0, 0.0, 1.0), .angle_rad = 0.0 },
+    };
+    const box_h = try sweepProfileLoopsSE3(
+        allocator,
+        201,
+        202,
+        Vec3d.init(0.0, 0.0, 0.0),
+        Vec3d.init(1.0, 0.0, 0.0),
+        Vec3d.init(0.0, 1.0, 0.0),
+        .{ .wire_id = "outer", .is_hole = false, .points = &outer_pts },
+        &holes,
+        &steps,
+        true,
+    );
+    defer solid_free(box_h);
+
+    const brep = solid_brep_store.getPtr(box_h).?;
+    const bvh = brep.getOrBuildBvh().?;
+
+    var seed: u64 = 0x5EED_BEEF_1234_5678;
+    for (0..50) |_| {
+        seed = seed *% 6364136223846793005 +% 1442695040888963407;
+        const ux = @as(f64, @floatFromInt((seed >> 16) & 0xFFFF)) / 65535.0;
+        seed = seed *% 6364136223846793005 +% 1442695040888963407;
+        const uy = @as(f64, @floatFromInt((seed >> 16) & 0xFFFF)) / 65535.0;
+        seed = seed *% 6364136223846793005 +% 1442695040888963407;
+        const uz = @as(f64, @floatFromInt((seed >> 16) & 0xFFFF)) / 65535.0;
+        const pt = Vec3d.init(-35.0 + 70.0 * ux, -25.0 + 50.0 * uy, -3.0 + 18.0 * uz);
+        const d_lin = evalPointInBrepMeshLinear(brep, pt);
+        const d_bvh = bvh.evalSignedDist(pt);
+        try std.testing.expectApproxEqAbs(d_lin, d_bvh, 1e-12);
     }
 }

@@ -1,0 +1,118 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<cdml version="1.0" units="mm" linear_tol="1e-7" angular_tol="1e-11">
+  <!-- DIN 933 / ISO 4017 Parametric Hex Bolt with Exposed Continuous Helical Thread -->
+  <defs>
+    <var id="nominal_d" value="8.0"  min="4.0"  max="12.0" unit="mm"/>
+    <var id="pitch"     value="1.5"  min="0.75" max="2.5"  unit="mm"/>
+    <var id="shank_l"   value="32.0" min="20.0" max="60.0" unit="mm"/>
+    <var id="thread_l"  value="18.0" min="6.0"  max="28.0" unit="mm"/>
+    <var id="head_s"    value="15.0" min="13.5" max="28.0" unit="mm"/>
+    <var id="head_h"    value="5.5"  min="2.5"  max="12.0" unit="mm"/>
+
+    <expr id="r_maj"   expr="nominal_d * 0.5"/>
+    <expr id="r_min"   expr="r_maj - 0.65 * pitch"/>
+    <expr id="r_mid"   expr="0.5 * (r_maj + r_min)"/>
+    <expr id="amp"     expr="0.5 * (r_maj - r_min)"/>
+    <expr id="turns"   expr="thread_l / pitch"/>
+    <expr id="r_circ"  expr="head_s / sqrt(3)"/>
+
+    <assert id="valid_thread_len" expr="shank_l - thread_l - 1.0" error="thread_l must be less than shank_l"/>
+    <assert id="valid_head_width" expr="head_s - nominal_d - 1.0" error="head_s must exceed nominal_d"/>
+  </defs>
+
+  <body>
+    <chart id="ch_xy">
+      <vars>
+        <vec3 id="p0" x="0" y="0" z="0" fixed="true"/>
+        <vec3 id="e1" x="1" y="0" z="0" fixed="true"/>
+        <vec3 id="e2" x="0" y="1" z="0" fixed="true"/>
+      </vars>
+    </chart>
+    <chart id="ch_shank">
+      <vars>
+        <vec3 id="p0" x="0" y="0" z="ref(thread_l) - 0.5" fixed="true"/>
+        <vec3 id="e1" x="1" y="0" z="0" fixed="true"/>
+        <vec3 id="e2" x="0" y="1" z="0" fixed="true"/>
+      </vars>
+    </chart>
+    <chart id="ch_head">
+      <vars>
+        <vec3 id="p0" x="0" y="0" z="ref(shank_l)" fixed="true"/>
+        <vec3 id="e1" x="1" y="0" z="0" fixed="true"/>
+        <vec3 id="e2" x="0" y="1" z="0" fixed="true"/>
+      </vars>
+    </chart>
+
+    <!-- Single-start helical thread cross-section: radial ridge cosine rotates 2*PI per pitch -->
+    <sketch id="sk_thread" chart="ch_xy">
+      <wire id="w_thread" closed="true" role="outer">
+        <param-curve id="c_thd" param="t" domain="0 1"
+          u-expr="(ref(r_mid) + ref(amp) * cos(2 * PI * t)) * cos(2 * PI * t)"
+          v-expr="(ref(r_mid) + ref(amp) * cos(2 * PI * t)) * sin(2 * PI * t)"/>
+      </wire>
+    </sketch>
+
+    <!-- Unthreaded upper shank collar above thread_l -->
+    <sketch id="sk_shank" chart="ch_shank">
+      <wire id="w_shank" closed="true" role="outer">
+        <param-curve id="c_shk" param="t" domain="0 1"
+          u-expr="ref(r_maj) * cos(2 * PI * t)"
+          v-expr="ref(r_maj) * sin(2 * PI * t)"/>
+      </wire>
+    </sketch>
+
+    <!-- Parametric 6-sided hex head -->
+    <sketch id="sk_head" chart="ch_head">
+      <vars>
+        <point2d id="h0" u="ref(r_circ)"        v="0"               fixed="true"/>
+        <point2d id="h1" u="ref(r_circ) * 0.5"  v="ref(head_s)*0.5" fixed="true"/>
+        <point2d id="h2" u="-ref(r_circ) * 0.5" v="ref(head_s)*0.5" fixed="true"/>
+        <point2d id="h3" u="-ref(r_circ)"       v="0"               fixed="true"/>
+        <point2d id="h4" u="-ref(r_circ) * 0.5" v="-ref(head_s)*0.5" fixed="true"/>
+        <point2d id="h5" u="ref(r_circ) * 0.5"  v="-ref(head_s)*0.5" fixed="true"/>
+      </vars>
+      <wire id="w_head" closed="true" role="outer">
+        <line p0="h0" p1="h1"/><line p0="h1" p1="h2"/><line p0="h2" p1="h3"/>
+        <line p0="h3" p1="h4"/><line p0="h4" p1="h5"/><line p0="h5" p1="h0"/>
+      </wire>
+    </sketch>
+
+    <brep id="solid_threaded">
+      <sweep id="sw_thd" sketch="sk_thread" cap-ends="true">
+        <trajectory>
+          <translate x="0" y="0" z-expr="ref(thread_l) * v"/>
+          <rotate axis="0 0 1" angle-expr="2 * PI * ref(turns) * v"/>
+        </trajectory>
+      </sweep>
+    </brep>
+
+    <brep id="solid_shank">
+      <sweep id="sw_shk" sketch="sk_shank" cap-ends="true">
+        <trajectory>
+          <translate x="0" y="0" z-expr="(ref(shank_l) - ref(thread_l) + 1.0) * v"/>
+        </trajectory>
+      </sweep>
+    </brep>
+
+    <brep id="solid_head">
+      <sweep id="sw_head" sketch="sk_head" cap-ends="true">
+        <trajectory>
+          <translate x="0" y="0" z-expr="ref(head_h) * v"/>
+        </trajectory>
+      </sweep>
+    </brep>
+
+    <csg id="bolt_assembly">
+      <boolean id="u1" op="union" left="solid_threaded" right="solid_shank"/>
+      <boolean id="u2" op="union" left="u1"             right="solid_head"/>
+    </csg>
+
+    <probe id="bolt_volume" type="volume" target="bolt_assembly"/>
+  </body>
+
+  <exports>
+    <tessellate target="bolt_assembly" chord-tol="0.03" angle-tol="0.06"/>
+    <step target="solid_threaded" schema="AP214"/>
+    <stl  target="bolt_assembly" binary="true"/>
+  </exports>
+</cdml>

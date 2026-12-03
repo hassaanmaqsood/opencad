@@ -117,7 +117,7 @@ test.describe('OpenCAD Responsive Flex Studio & Minimal Embed Viewer E2E', () =>
 
   test('Fault-Tolerant Live CDML Editing: retains valid mesh when invalid assert is typed', async ({ page }) => {
     await page.setViewportSize({ width: 1280, height: 800 });
-    await page.goto('/?cdml=/examples/flange_normative.cdml');
+    await page.goto('/?cdml=/examples/aerospace/tpms_rib_bracket.cdml');
 
     await expect(page.locator('#cad-canvas')).toBeVisible();
     await page.waitForFunction(() => {
@@ -156,7 +156,7 @@ test.describe('OpenCAD Responsive Flex Studio & Minimal Embed Viewer E2E', () =>
   test('Minimal Embed Viewer: URL sourcing with data-gui=false renders zero GUI elements', async ({ page }) => {
     await page.setViewportSize({ width: 1280, height: 800 });
     // Navigate with ?embed=true, ?cdml=..., and ?gui=false
-    await page.goto('/?embed=true&cdml=/examples/flange_normative.cdml&gui=false');
+    await page.goto('/?embed=true&cdml=/examples/aerospace/tpms_rib_bracket.cdml&gui=false');
 
     await expect(page.locator('#cad-canvas')).toBeVisible();
     await page.waitForFunction(() => {
@@ -192,7 +192,7 @@ test.describe('OpenCAD Responsive Flex Studio & Minimal Embed Viewer E2E', () =>
     await page.setViewportSize({ width: 1280, height: 800 });
     // Navigate with filtered gui attributes
     await page.goto(
-      '/?embed=true&cdml=/examples/flange_normative.cdml&gui=true&vars=flange_w,bore_r&probes=housing_volume&exports=stl'
+      '/?embed=true&cdml=/examples/aerospace/tpms_rib_bracket.cdml&gui=true&vars=flange_w,bore_r&probes=housing_volume&exports=stl'
     );
 
     await expect(page.locator('#cad-canvas')).toBeVisible();
@@ -236,7 +236,7 @@ test.describe('OpenCAD Responsive Flex Studio & Minimal Embed Viewer E2E', () =>
 
   test('Live Reactive Geometry Updates: changing text/CDML or slider updates real 3D mesh dimensions without fake geometry', async ({ page }) => {
     await page.setViewportSize({ width: 1280, height: 800 });
-    await page.goto('/?cdml=/examples/flange_normative.cdml');
+    await page.goto('/?cdml=/examples/aerospace/tpms_rib_bracket.cdml');
 
     await expect(page.locator('#cad-canvas')).toBeVisible();
     await page.waitForFunction(() => {
@@ -481,7 +481,7 @@ test.describe('OpenCAD Responsive Flex Studio & Minimal Embed Viewer E2E', () =>
     await page.setViewportSize({ width: 1280, height: 800 });
 
     // 1. Embedded URL with code=false and params=false hides both dock toggle buttons
-    await page.goto('/?embed=true&cdml=/examples/flange_normative.cdml&code=false&params=false');
+    await page.goto('/?embed=true&cdml=/examples/aerospace/tpms_rib_bracket.cdml&code=false&params=false');
     await expect(page.locator('#cad-canvas')).toBeVisible();
     await page.waitForFunction(() => {
       const viewer = (window as any).__cadViewer;
@@ -494,7 +494,7 @@ test.describe('OpenCAD Responsive Flex Studio & Minimal Embed Viewer E2E', () =>
     await expect(page.locator('.lil-gui')).toHaveCount(0);
 
     // 2. Explicit code-toggle=false and params-toggle=false disable toggles in studio URL
-    await page.goto('/?cdml=/examples/flange_normative.cdml&code-toggle=false&params-toggle=false');
+    await page.goto('/?cdml=/examples/aerospace/tpms_rib_bracket.cdml&code-toggle=false&params-toggle=false');
     await expect(page.locator('#cad-canvas')).toBeVisible();
     await page.waitForFunction(() => {
       const viewer = (window as any).__cadViewer;

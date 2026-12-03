@@ -103,6 +103,7 @@ pub fn cleanMeshSlivers(solid: *BRepSolid) void {
 
     const is_implicit = (solid.feature_hash == ((@as(u64, solid.solid_id) << 32) | 1)) and (tri_count >= 16);
 
+    var any_mutated = false;
     for (0..config.sliver_cleanup_passes) |_| {
         edge_adj.clearRetainingCapacity();
         for (0..tri_count) |t| {
@@ -215,10 +216,12 @@ pub fn cleanMeshSlivers(solid: *BRepSolid) void {
                 tri_locked[adj.t1] = true;
                 edge_adj.put(new_ek, .{ .t0 = adj.t0, .e0 = 0, .t1 = adj.t1, .e1 = 0, .count = 2 }) catch return;
                 flipped_any = true;
+                any_mutated = true;
             }
         }
         if (!flipped_any) break;
     }
+    if (any_mutated) solid.invalidateBvh();
 }
 
 /// Adaptively subdivides curved triangles of `solid` in-place with conformal edge-matched splitting
@@ -374,6 +377,7 @@ fn refineCurvedMeshToTolerance(solid: *BRepSolid, chord_tol: f32, angle_tol: f32
     solid.indices = new_indices;
     solid.triangle_to_topo_id = new_tids;
     solid.triangle_curvatures = new_curvs;
+    solid.invalidateBvh();
 }
 
 /// Tessellates solid directly into Shared Memory Tessellation Buffer at 0x0F0000

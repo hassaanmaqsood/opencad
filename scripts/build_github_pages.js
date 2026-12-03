@@ -91,8 +91,10 @@ if (fs.existsSync(examplesSrc)) {
   for (const destBase of [path.resolve(pagesDir, 'examples'), path.resolve(studioOut, 'examples')]) {
     fs.mkdirSync(destBase, { recursive: true });
     for (const entry of fs.readdirSync(examplesSrc)) {
-      if (entry.endsWith('.cdml') || entry === 'lib') {
-        fs.cpSync(path.resolve(examplesSrc, entry), path.resolve(destBase, entry), { recursive: true });
+      if (entry === 'feascript-loop') continue;
+      const full = path.resolve(examplesSrc, entry);
+      if (entry.endsWith('.cdml') || fs.statSync(full).isDirectory()) {
+        fs.cpSync(full, path.resolve(destBase, entry), { recursive: true });
       }
     }
   }

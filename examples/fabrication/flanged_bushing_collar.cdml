@@ -1,0 +1,70 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<cdml version="1.0" units="mm" linear_tol="1e-7" angular_tol="1e-11">
+  <!-- Split Flanged Bearing Bushing & Shaft Clamp Collar -->
+  <defs>
+    <var id="bore_d"    value="10.0" min="5.0"  max="16.0" unit="mm"/>
+    <var id="sleeve_od" value="20.0" min="18.5" max="30.0" unit="mm"/>
+    <var id="flange_od" value="34.0" min="32.5" max="60.0" unit="mm"/>
+    <var id="total_h"   value="22.0" min="12.0" max="45.0" unit="mm"/>
+    <var id="flange_t"  value="5.0"  min="2.0"  max="9.0"  unit="mm"/>
+    <var id="slot_w"    value="2.5"  min="0.5"  max="5.0"  unit="mm"/>
+
+    <expr id="r_bore"   expr="bore_d * 0.5"/>
+    <expr id="r_sleeve" expr="sleeve_od * 0.5"/>
+    <expr id="r_flange" expr="flange_od * 0.5"/>
+
+    <assert id="sleeve_gt_bore"   expr="sleeve_od - bore_d - 2.0"    error="sleeve_od must exceed bore_d + 2 mm"/>
+    <assert id="flange_gt_sleeve" expr="flange_od - sleeve_od - 2.0" error="flange_od must exceed sleeve_od + 2 mm"/>
+    <assert id="height_gt_flange" expr="total_h - flange_t - 2.0"    error="total_h must exceed flange_t + 2 mm"/>
+  </defs>
+
+  <body>
+    <chart id="ch_xz">
+      <vars>
+        <vec3 id="p0" x="0" y="0" z="0" fixed="true"/>
+        <vec3 id="e1" x="1" y="0" z="0" fixed="true"/>
+        <vec3 id="e2" x="0" y="0" z="1" fixed="true"/>
+      </vars>
+    </chart>
+
+    <sketch id="sk_bushing" chart="ch_xz">
+      <vars>
+        <point2d id="b0" u="ref(r_bore)"   v="0"             fixed="true"/>
+        <point2d id="b1" u="ref(r_flange)" v="0"             fixed="true"/>
+        <point2d id="b2" u="ref(r_flange)" v="ref(flange_t)" fixed="true"/>
+        <point2d id="b3" u="ref(r_sleeve)" v="ref(flange_t)" fixed="true"/>
+        <point2d id="b4" u="ref(r_sleeve)" v="ref(total_h)"  fixed="true"/>
+        <point2d id="b5" u="ref(r_bore)"   v="ref(total_h)"  fixed="true"/>
+      </vars>
+      <wire id="w_bush" closed="true" role="outer">
+        <line p0="b0" p1="b1"/><line p0="b1" p1="b2"/><line p0="b2" p1="b3"/>
+        <line p0="b3" p1="b4"/><line p0="b4" p1="b5"/><line p0="b5" p1="b0"/>
+      </wire>
+    </sketch>
+
+    <brep id="solid_bushing">
+      <solid_revolve sketch="sk_bushing" axis_origin="vec3(0, 0, 0)" axis_direction="vec3(0, 0, 1)" angle="360.0"/>
+    </brep>
+
+    <!-- Axial clamping split slot on +X side -->
+    <implicit id="split_slot">
+      <domain xmin="-1" xmax="ref(r_flange) + 2"
+              ymin="-ref(slot_w) - 1" ymax="ref(slot_w) + 1"
+              zmin="-2" zmax="ref(total_h) + 2"
+              octree-depth="5" qef-reg="1e-4"/>
+      <field expr="r_intersect(abs_smooth(y, 1e-3) - ref(slot_w)*0.5, 0.0 - x)"/>
+    </implicit>
+
+    <csg id="bushing_split">
+      <boolean id="cut_slot" op="subtract" left="solid_bushing" right="split_slot"/>
+    </csg>
+
+    <probe id="bushing_volume" type="volume" target="bushing_split"/>
+  </body>
+
+  <exports>
+    <tessellate target="bushing_split" chord-tol="0.02" angle-tol="0.05"/>
+    <step target="solid_bushing" schema="AP214"/>
+    <stl  target="bushing_split" binary="true"/>
+  </exports>
+</cdml>

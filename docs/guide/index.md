@@ -153,7 +153,7 @@ Point an `<iframe>` to `/opencad/studio/` (or `/opencad/`, which forwards Studio
 
 ```html
 <iframe
-  src="https://hassaanmaqsood.github.io/opencad/studio/?embed=true&src=/opencad/examples/flange_normative.cdml&gui=true"
+  src="https://hassaanmaqsood.github.io/opencad/studio/?embed=true&src=/opencad/examples/aerospace/tpms_rib_bracket.cdml&gui=true"
   width="100%"
   height="500"
   style="border: 0; border-radius: 8px;"
@@ -164,7 +164,7 @@ Point an `<iframe>` to `/opencad/studio/` (or `/opencad/`, which forwards Studio
 
 Supported URL query parameters:
 - `embed`: Set to `true` to hide the code editor and render a full-bleed 3D viewport.
-- `src` or `cdml`: URL, relative path (such as `/opencad/examples/flange_normative.cdml`), or inline XML string.
+- `src` or `cdml`: URL, relative path (such as `/opencad/examples/aerospace/tpms_rib_bracket.cdml`), or inline XML string.
 - `gui` or `params`: Set to `true` or `false` to show or hide the parameter slider panel.
 - `code-toggle`: Set to `false` to hide the code editor toggle button in the left dock.
 - `params-toggle`: Set to `false` to hide the parameters toggle button in the left dock.
@@ -179,7 +179,7 @@ Load the web component from the distribution CDN and point `src` to a valid `.cd
 <script type="module" src="https://cdn.jsdelivr.net/gh/hassaanmaqsood/opencad@dist/opencad-element.mjs"></script>
 
 <opencad-viewer
-  src="https://raw.githubusercontent.com/hassaanmaqsood/opencad/main/examples/constrained_bracket.cdml"
+  src="https://raw.githubusercontent.com/hassaanmaqsood/opencad/main/examples/fabrication/drill_alignment_jig.cdml"
   data-gui="true"
   style="width: 100%; height: 500px; display: block;">
 </opencad-viewer>

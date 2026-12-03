@@ -1,0 +1,74 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<cdml version="1.0" units="mm" linear_tol="1e-7" angular_tol="1e-11">
+  <!-- Unified TPMS Metamaterial Specimen (Blends Gyroid, Schwarz-P, Schwarz-D + Graded Wall + End Plates) -->
+  <defs>
+    <var id="specimen_w"   value="32.0" min="16.0" max="60.0" unit="mm"/>
+    <var id="specimen_h"   value="32.0" min="16.0" max="60.0" unit="mm"/>
+    <var id="cell_size"    value="22.0" min="12.0" max="36.0" unit="mm"/>
+    <var id="wall_t"       value="2.4"  min="1.2"  max="4.5"  unit="mm"/>
+    <var id="gyroid_w"     value="0.7"  min="0.0"  max="1.0"  unit=""/>
+    <var id="schwarz_p_w"  value="0.2"  min="0.0"  max="1.0"  unit=""/>
+    <var id="schwarz_d_w"  value="0.1"  min="0.0"  max="1.0"  unit=""/>
+    <var id="density_grad" value="0.25" min="-0.5" max="0.5"  unit=""/>
+    <var id="plate_t"      value="2.5"  min="0.5"  max="6.0"  unit="mm"/>
+
+    <expr id="hw"      expr="specimen_w * 0.5"/>
+    <expr id="tot_h"   expr="specimen_h + 2.0 * plate_t"/>
+
+    <assert id="has_tpms" expr="(gyroid_w + schwarz_p_w + schwarz_d_w) - 0.1" error="at least one TPMS weight must be positive"/>
+  </defs>
+
+  <body>
+    <implicit id="tpms_core">
+      <domain xmin="-ref(hw)" xmax="ref(hw)"
+              ymin="-ref(hw)" ymax="ref(hw)"
+              zmin="ref(plate_t) - 0.5" zmax="ref(plate_t) + ref(specimen_h) + 0.5"
+              octree-depth="5" qef-reg="1e-4"/>
+
+      <def name="w"     expr="2 * PI / ref(cell_size)"/>
+      <def name="f_gyr" expr="sin(w*x)*cos(w*y) + sin(w*y)*cos(w*z) + sin(w*z)*cos(w*x)"/>
+      <def name="f_swp" expr="cos(w*x) + cos(w*y) + cos(w*z)"/>
+      <def name="f_swd" expr="sin(w*x)*sin(w*y)*sin(w*z) + sin(w*x)*cos(w*y)*cos(w*z) + cos(w*x)*sin(w*y)*cos(w*z) + cos(w*x)*cos(w*y)*sin(w*z)"/>
+
+      <def name="w_sum" expr="ref(gyroid_w) + ref(schwarz_p_w) + ref(schwarz_d_w) + 1e-6"/>
+      <def name="f_mix" expr="(ref(gyroid_w)*f_gyr + ref(schwarz_p_w)*f_swp + ref(schwarz_d_w)*f_swd) / w_sum"/>
+
+      <!-- Functionally Z-graded relative wall thickness -->
+      <def name="zn"    expr="(z - ref(plate_t)) / ref(specimen_h) - 0.5"/>
+      <def name="t_loc" expr="ref(wall_t) * (1.0 + ref(density_grad) * zn)"/>
+      <def name="d_lat" expr="abs_smooth(f_mix, 1e-4) - (0.5 * w * t_loc)"/>
+
+      <!-- Flat clip to specimen envelope -->
+      <def name="d_box" expr="r_intersect(abs_smooth(x, 1e-3) - (ref(hw) - 0.3), r_intersect(abs_smooth(y, 1e-3) - (ref(hw) - 0.3), r_intersect(ref(plate_t) - 0.2 - z, z - (ref(plate_t) + ref(specimen_h) + 0.2))))"/>
+      <field expr="r_intersect(d_lat, d_box)"/>
+    </implicit>
+
+    <!-- B-Rep compression/mounting top & bottom end plates -->
+    <chart id="ch_xy"><vars><vec3 id="p0" x="0" y="0" z="0" fixed="true"/><vec3 id="e1" x="1" y="0" z="0" fixed="true"/><vec3 id="e2" x="0" y="1" z="0" fixed="true"/></vars></chart>
+    <sketch id="sk_plate" chart="ch_xy">
+      <vars>
+        <point2d id="p0" u="-ref(hw)" v="-ref(hw)" fixed="true"/><point2d id="p1" u="ref(hw)" v="-ref(hw)" fixed="true"/>
+        <point2d id="p2" u="ref(hw)"  v="ref(hw)"  fixed="true"/><point2d id="p3" u="-ref(hw)" v="ref(hw)" fixed="true"/>
+      </vars>
+      <wire id="w_pl" closed="true" role="outer"><line p0="p0" p1="p1"/><line p0="p1" p1="p2"/><line p0="p2" p1="p3"/><line p0="p3" p1="p0"/></wire>
+    </sketch>
+    <brep id="bot_plate">
+      <sweep id="sw_bot" sketch="sk_plate" cap-ends="true"><trajectory><translate x="0" y="0" z-expr="ref(plate_t) * v"/></trajectory></sweep>
+    </brep>
+    <brep id="top_plate">
+      <sweep id="sw_top" sketch="sk_plate" cap-ends="true"><trajectory><translate x="0" y="0" z-expr="ref(plate_t) * v + ref(plate_t) + ref(specimen_h)"/></trajectory></sweep>
+    </brep>
+
+    <csg id="tpms_specimen">
+      <boolean id="u1" op="union" left="tpms_core" right="bot_plate"/>
+      <boolean id="u2" op="union" left="u1"        right="top_plate"/>
+    </csg>
+
+    <probe id="tpms_volume" type="volume" target="tpms_specimen"/>
+  </body>
+
+  <exports>
+    <tessellate target="tpms_specimen" chord-tol="0.03" angle-tol="0.06"/>
+    <stl target="tpms_specimen" binary="true"/>
+  </exports>
+</cdml>

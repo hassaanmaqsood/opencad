@@ -17,8 +17,11 @@ pub const default_octree_depth: u5 = bc.default_octree_depth;
 /// to keep leaf voxels near-isotropic (avoiding thin-crest pancake artifacts).
 pub const anisotropic_aspect_threshold: f64 = bc.anisotropic_aspect_threshold;
 
-/// Hard fail-safe cap on per-axis root-tile multiplier (1 = disabled, 2 = up to 2x cells on long axes).
+/// Hard fail-safe cap on per-axis root-tile multiplier (1 = disabled, up to 4x cells on long axes).
 pub const max_anisotropic_axis_multiplier: usize = bc.max_anisotropic_axis_multiplier;
+
+/// Hard fail-safe cap on total octree leaf grid cells after anisotropic root tiling.
+pub const max_anisotropic_grid_cells: usize = bc.max_anisotropic_grid_cells;
 
 pub const default_qef_reg: f64 = bc.default_qef_reg;
 pub const qef_svd_tol: f64 = bc.qef_svd_tol;
@@ -75,8 +78,11 @@ comptime {
     if (default_octree_depth < min_octree_depth or default_octree_depth > max_octree_depth) {
         @compileError("opencad.config.json: default_octree_depth must lie within [min_octree_depth, max_octree_depth]");
     }
-    if (max_anisotropic_axis_multiplier < 1 or max_anisotropic_axis_multiplier > 2) {
-        @compileError("opencad.config.json: max_anisotropic_axis_multiplier must be 1 or 2 for memory safety");
+    if (max_anisotropic_axis_multiplier < 1 or max_anisotropic_axis_multiplier > 4) {
+        @compileError("opencad.config.json: max_anisotropic_axis_multiplier must be within 1..4 for memory safety");
+    }
+    if (max_anisotropic_grid_cells < 4_096 or max_anisotropic_grid_cells > 524_288) {
+        @compileError("opencad.config.json: max_anisotropic_grid_cells must be within 4096..524288 for memory safety");
     }
     if (qef_crease_gauss_newton_iters > 12 or qef_surface_newton_iters > 24) {
         @compileError("opencad.config.json: Newton iteration budgets exceed fail-safe ceiling");
@@ -93,6 +99,7 @@ test "Pre-compile config invariants and fail-safe bounds" {
     try std.testing.expect(default_octree_depth >= min_octree_depth);
     try std.testing.expect(default_octree_depth <= max_octree_depth);
     try std.testing.expect(default_qef_reg > 0.0);
+    try std.testing.expect(max_anisotropic_grid_cells >= 4_096 and max_anisotropic_grid_cells <= 524_288);
     try std.testing.expect(qef_crease_trust_margin >= qef_smooth_trust_margin);
     try std.testing.expect(viewport_crease_normals_angle_deg >= 5.0 and viewport_crease_normals_angle_deg <= 85.0);
 }

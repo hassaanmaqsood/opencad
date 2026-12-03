@@ -191,6 +191,289 @@ pub const Dual = struct {
     }
 };
 
+pub const Dual3 = struct {
+    val: f64,
+    dx: f64,
+    dy: f64,
+    dz: f64,
+    depends_on_seed: bool = false,
+
+    pub inline fn constant(v: f64) Dual3 {
+        return .{ .val = v, .dx = 0.0, .dy = 0.0, .dz = 0.0, .depends_on_seed = false };
+    }
+
+    pub inline fn variable(v: f64, axis: usize) Dual3 {
+        return .{
+            .val = v,
+            .dx = if (axis == 0) 1.0 else 0.0,
+            .dy = if (axis == 1) 1.0 else 0.0,
+            .dz = if (axis == 2) 1.0 else 0.0,
+            .depends_on_seed = axis < 3,
+        };
+    }
+
+    pub inline fn add(a: Dual3, b: Dual3) Dual3 {
+        return .{
+            .val = a.val + b.val,
+            .dx = a.dx + b.dx,
+            .dy = a.dy + b.dy,
+            .dz = a.dz + b.dz,
+            .depends_on_seed = a.depends_on_seed or b.depends_on_seed,
+        };
+    }
+
+    pub inline fn sub(a: Dual3, b: Dual3) Dual3 {
+        return .{
+            .val = a.val - b.val,
+            .dx = a.dx - b.dx,
+            .dy = a.dy - b.dy,
+            .dz = a.dz - b.dz,
+            .depends_on_seed = a.depends_on_seed or b.depends_on_seed,
+        };
+    }
+
+    pub inline fn mul(a: Dual3, b: Dual3) Dual3 {
+        return .{
+            .val = a.val * b.val,
+            .dx = a.val * b.dx + a.dx * b.val,
+            .dy = a.val * b.dy + a.dy * b.val,
+            .dz = a.val * b.dz + a.dz * b.val,
+            .depends_on_seed = a.depends_on_seed or b.depends_on_seed,
+        };
+    }
+
+    pub inline fn div(a: Dual3, b: Dual3) Dual3 {
+        if (@abs(b.val) <= 1e-30) {
+            return .{
+                .val = std.math.nan(f64),
+                .dx = std.math.nan(f64),
+                .dy = std.math.nan(f64),
+                .dz = std.math.nan(f64),
+                .depends_on_seed = a.depends_on_seed or b.depends_on_seed,
+            };
+        }
+        const inv_b = 1.0 / b.val;
+        const inv_b2 = inv_b * inv_b;
+        return .{
+            .val = a.val * inv_b,
+            .dx = (a.dx * b.val - a.val * b.dx) * inv_b2,
+            .dy = (a.dy * b.val - a.val * b.dy) * inv_b2,
+            .dz = (a.dz * b.val - a.val * b.dz) * inv_b2,
+            .depends_on_seed = a.depends_on_seed or b.depends_on_seed,
+        };
+    }
+
+    pub inline fn neg(a: Dual3) Dual3 {
+        return .{ .val = -a.val, .dx = -a.dx, .dy = -a.dy, .dz = -a.dz, .depends_on_seed = a.depends_on_seed };
+    }
+
+    pub inline fn sqr(a: Dual3) Dual3 {
+        const two_val = 2.0 * a.val;
+        return .{
+            .val = a.val * a.val,
+            .dx = two_val * a.dx,
+            .dy = two_val * a.dy,
+            .dz = two_val * a.dz,
+            .depends_on_seed = a.depends_on_seed,
+        };
+    }
+
+    pub inline fn sqrt(a: Dual3) Dual3 {
+        if (a.val < 0.0) {
+            return .{
+                .val = std.math.nan(f64),
+                .dx = std.math.nan(f64),
+                .dy = std.math.nan(f64),
+                .dz = std.math.nan(f64),
+                .depends_on_seed = a.depends_on_seed,
+            };
+        }
+        const s = @sqrt(a.val);
+        if (s <= 1e-15) {
+            const nan_v = std.math.nan(f64);
+            return .{
+                .val = 0.0,
+                .dx = if (a.depends_on_seed or @abs(a.dx) > 0.0) nan_v else 0.0,
+                .dy = if (a.depends_on_seed or @abs(a.dy) > 0.0) nan_v else 0.0,
+                .dz = if (a.depends_on_seed or @abs(a.dz) > 0.0) nan_v else 0.0,
+                .depends_on_seed = a.depends_on_seed,
+            };
+        }
+        const inv = 0.5 / s;
+        return .{
+            .val = s,
+            .dx = a.dx * inv,
+            .dy = a.dy * inv,
+            .dz = a.dz * inv,
+            .depends_on_seed = a.depends_on_seed,
+        };
+    }
+
+    pub inline fn sin(a: Dual3) Dual3 {
+        const s = @sin(a.val);
+        const c = @cos(a.val);
+        return .{
+            .val = s,
+            .dx = a.dx * c,
+            .dy = a.dy * c,
+            .dz = a.dz * c,
+            .depends_on_seed = a.depends_on_seed,
+        };
+    }
+
+    pub inline fn cos(a: Dual3) Dual3 {
+        const c = @cos(a.val);
+        const ns = -@sin(a.val);
+        return .{
+            .val = c,
+            .dx = a.dx * ns,
+            .dy = a.dy * ns,
+            .dz = a.dz * ns,
+            .depends_on_seed = a.depends_on_seed,
+        };
+    }
+
+    pub inline fn exp(a: Dual3) Dual3 {
+        const v = @exp(a.val);
+        return .{
+            .val = v,
+            .dx = v * a.dx,
+            .dy = v * a.dy,
+            .dz = v * a.dz,
+            .depends_on_seed = a.depends_on_seed,
+        };
+    }
+
+    pub inline fn log(a: Dual3) Dual3 {
+        if (a.val <= 0.0) {
+            return .{
+                .val = std.math.nan(f64),
+                .dx = std.math.nan(f64),
+                .dy = std.math.nan(f64),
+                .dz = std.math.nan(f64),
+                .depends_on_seed = a.depends_on_seed,
+            };
+        }
+        const inv = 1.0 / a.val;
+        return .{
+            .val = @log(a.val),
+            .dx = a.dx * inv,
+            .dy = a.dy * inv,
+            .dz = a.dz * inv,
+            .depends_on_seed = a.depends_on_seed,
+        };
+    }
+
+    pub inline fn abs(a: Dual3) Dual3 {
+        const v = @abs(a.val);
+        if (a.val > 0.0) return .{ .val = v, .dx = a.dx, .dy = a.dy, .dz = a.dz, .depends_on_seed = a.depends_on_seed };
+        if (a.val < 0.0) return .{ .val = v, .dx = -a.dx, .dy = -a.dy, .dz = -a.dz, .depends_on_seed = a.depends_on_seed };
+        return .{ .val = v, .dx = 0.0, .dy = 0.0, .dz = 0.0, .depends_on_seed = a.depends_on_seed };
+    }
+
+    pub inline fn absSmooth(u: Dual3, eps: Dual3) Dual3 {
+        const s = @sqrt(u.val * u.val + eps.val * eps.val);
+        if (s > 1e-15) {
+            const inv_s = 1.0 / s;
+            return .{
+                .val = s,
+                .dx = (u.val * u.dx + eps.val * eps.dx) * inv_s,
+                .dy = (u.val * u.dy + eps.val * eps.dy) * inv_s,
+                .dz = (u.val * u.dz + eps.val * eps.dz) * inv_s,
+                .depends_on_seed = u.depends_on_seed or eps.depends_on_seed,
+            };
+        }
+        return .{ .val = s, .dx = 0.0, .dy = 0.0, .dz = 0.0, .depends_on_seed = u.depends_on_seed or eps.depends_on_seed };
+    }
+
+    pub inline fn rUnion(u: Dual3, v: Dual3) Dual3 {
+        const s = @sqrt(u.val * u.val + v.val * v.val);
+        const val = u.val + v.val - s;
+        if (s > 1e-15) {
+            const wu = 1.0 - u.val / s;
+            const wv = 1.0 - v.val / s;
+            return .{
+                .val = val,
+                .dx = u.dx * wu + v.dx * wv,
+                .dy = u.dy * wu + v.dy * wv,
+                .dz = u.dz * wu + v.dz * wv,
+                .depends_on_seed = u.depends_on_seed or v.depends_on_seed,
+            };
+        }
+        return .{
+            .val = val,
+            .dx = u.dx + v.dx,
+            .dy = u.dy + v.dy,
+            .dz = u.dz + v.dz,
+            .depends_on_seed = u.depends_on_seed or v.depends_on_seed,
+        };
+    }
+
+    pub inline fn rIntersect(u: Dual3, v: Dual3) Dual3 {
+        const s = @sqrt(u.val * u.val + v.val * v.val);
+        const val = u.val + v.val + s;
+        if (s > 1e-15) {
+            const wu = 1.0 + u.val / s;
+            const wv = 1.0 + v.val / s;
+            return .{
+                .val = val,
+                .dx = u.dx * wu + v.dx * wv,
+                .dy = u.dy * wu + v.dy * wv,
+                .dz = u.dz * wu + v.dz * wv,
+                .depends_on_seed = u.depends_on_seed or v.depends_on_seed,
+            };
+        }
+        return .{
+            .val = val,
+            .dx = u.dx + v.dx,
+            .dy = u.dy + v.dy,
+            .dz = u.dz + v.dz,
+            .depends_on_seed = u.depends_on_seed or v.depends_on_seed,
+        };
+    }
+
+    pub inline fn pow(a: Dual3, b: Dual3) Dual3 {
+        const p = b.val;
+        if (@abs(b.dx) <= 1e-16 and @abs(b.dy) <= 1e-16 and @abs(b.dz) <= 1e-16 and !b.depends_on_seed) {
+            if (p == 2.0) return a.sqr();
+            if (p == 0.5) return a.sqrt();
+            if (p == 0.0) return constant(1.0);
+            if (p == 1.0) return a;
+            const val = std.math.pow(f64, a.val, p);
+            const scale = if (std.math.approxEqAbs(f64, a.val, 0.0, 1e-15))
+                0.0
+            else
+                p * std.math.pow(f64, a.val, p - 1.0);
+            return .{
+                .val = val,
+                .dx = scale * a.dx,
+                .dy = scale * a.dy,
+                .dz = scale * a.dz,
+                .depends_on_seed = a.depends_on_seed,
+            };
+        }
+        if (a.val <= 0.0) {
+            return .{
+                .val = std.math.nan(f64),
+                .dx = std.math.nan(f64),
+                .dy = std.math.nan(f64),
+                .dz = std.math.nan(f64),
+                .depends_on_seed = true,
+            };
+        }
+        const val = std.math.pow(f64, a.val, p);
+        const pre = std.math.pow(f64, a.val, p - 1.0);
+        const lna = @log(a.val);
+        return .{
+            .val = val,
+            .dx = pre * (p * a.dx + a.val * lna * b.dx),
+            .dy = pre * (p * a.dy + a.val * lna * b.dy),
+            .dz = pre * (p * a.dz + a.val * lna * b.dz),
+            .depends_on_seed = a.depends_on_seed or b.depends_on_seed,
+        };
+    }
+};
+
 // ============================================================================
 // Interval Arithmetic for Range Bounding (§3.2)
 // ============================================================================
@@ -527,6 +810,79 @@ pub fn sampleFieldTrilinearDual(slot: u32, x: Dual, y: Dual, z: Dual, default_va
     };
 }
 
+pub fn sampleFieldTrilinearDual3(slot: u32, x: Dual3, y: Dual3, z: Dual3, default_val: Dual3) Dual3 {
+    const info = resolveFieldDomainAndCheckAllocated(slot) orelse {
+        return Dual3.constant(default_val.val);
+    };
+
+    const span_x = @max(1e-12, info.max_x - info.min_x);
+    const span_y = @max(1e-12, info.max_y - info.min_y);
+    const span_z = @max(1e-12, info.max_z - info.min_z);
+
+    const max_ix_f = @as(f64, @floatFromInt(info.gx - 1));
+    const max_iy_f = @as(f64, @floatFromInt(info.gy - 1));
+    const max_iz_f = @as(f64, @floatFromInt(info.gz - 1));
+
+    const raw_ux = ((x.val - info.min_x) / span_x) * max_ix_f;
+    const raw_uy = ((y.val - info.min_y) / span_y) * max_iy_f;
+    const raw_uz = ((z.val - info.min_z) / span_z) * max_iz_f;
+
+    const ux = std.math.clamp(raw_ux, 0.0, max_ix_f);
+    const uy = std.math.clamp(raw_uy, 0.0, max_iy_f);
+    const uz = std.math.clamp(raw_uz, 0.0, max_iz_f);
+
+    const dux_dx = if (raw_ux >= 0.0 and raw_ux <= max_ix_f) max_ix_f / span_x else 0.0;
+    const duy_dy = if (raw_uy >= 0.0 and raw_uy <= max_iy_f) max_iy_f / span_y else 0.0;
+    const duz_dz = if (raw_uz >= 0.0 and raw_uz <= max_iz_f) max_iz_f / span_z else 0.0;
+
+    const ix0: u32 = @min(@as(u32, @intFromFloat(@floor(ux))), info.gx - 2);
+    const iy0: u32 = @min(@as(u32, @intFromFloat(@floor(uy))), info.gy - 2);
+    const iz0: u32 = @min(@as(u32, @intFromFloat(@floor(uz))), info.gz - 2);
+    const ix1 = ix0 + 1;
+    const iy1 = iy0 + 1;
+    const iz1 = iz0 + 1;
+
+    const tx = ux - @as(f64, @floatFromInt(ix0));
+    const ty = uy - @as(f64, @floatFromInt(iy0));
+    const tz = uz - @as(f64, @floatFromInt(iz0));
+
+    const c000 = readVoxel(info.slice, info.gx, info.gy, ix0, iy0, iz0);
+    const c100 = readVoxel(info.slice, info.gx, info.gy, ix1, iy0, iz0);
+    const c010 = readVoxel(info.slice, info.gx, info.gy, ix0, iy1, iz0);
+    const c110 = readVoxel(info.slice, info.gx, info.gy, ix1, iy1, iz0);
+    const c001 = readVoxel(info.slice, info.gx, info.gy, ix0, iy0, iz1);
+    const c101 = readVoxel(info.slice, info.gx, info.gy, ix1, iy0, iz1);
+    const c011 = readVoxel(info.slice, info.gx, info.gy, ix0, iy1, iz1);
+    const c111 = readVoxel(info.slice, info.gx, info.gy, ix1, iy1, iz1);
+
+    const c00 = c000 * (1.0 - tx) + c100 * tx;
+    const c10 = c010 * (1.0 - tx) + c110 * tx;
+    const c01 = c001 * (1.0 - tx) + c101 * tx;
+    const c11 = c011 * (1.0 - tx) + c111 * tx;
+
+    const c0 = c00 * (1.0 - ty) + c10 * ty;
+    const c1 = c01 * (1.0 - ty) + c11 * ty;
+
+    const val = c0 * (1.0 - tz) + c1 * tz;
+
+    const d_dtx = ((c100 - c000) * (1.0 - ty) + (c110 - c010) * ty) * (1.0 - tz) +
+        ((c101 - c001) * (1.0 - ty) + (c111 - c011) * ty) * tz;
+    const d_dty = (c10 - c00) * (1.0 - tz) + (c11 - c01) * tz;
+    const d_dtz = c1 - c0;
+
+    const gx_f = d_dtx * dux_dx;
+    const gy_f = d_dty * duy_dy;
+    const gz_f = d_dtz * duz_dz;
+
+    return .{
+        .val = val,
+        .dx = gx_f * x.dx + gy_f * y.dx + gz_f * z.dx,
+        .dy = gx_f * x.dy + gy_f * y.dy + gz_f * z.dy,
+        .dz = gx_f * x.dz + gy_f * y.dz + gz_f * z.dz,
+        .depends_on_seed = x.depends_on_seed or y.depends_on_seed or z.depends_on_seed,
+    };
+}
+
 pub fn sampleFieldTrilinearScalar(slot: u32, x: f64, y: f64, z: f64, default_val: f64) f64 {
     const res = sampleFieldTrilinearDual(
         slot,
@@ -725,7 +1081,19 @@ pub const Expression = struct {
                 },
                 .Pow => {
                     sp -= 1;
-                    stack[sp - 1] = std.math.pow(f64, stack[sp - 1], stack[sp]);
+                    const p = stack[sp];
+                    const a = stack[sp - 1];
+                    if (p == 2.0) {
+                        stack[sp - 1] = a * a;
+                    } else if (p == 0.5) {
+                        stack[sp - 1] = if (a >= 0.0) @sqrt(a) else std.math.nan(f64);
+                    } else if (p == 1.0) {
+                        stack[sp - 1] = a;
+                    } else if (p == 0.0) {
+                        stack[sp - 1] = 1.0;
+                    } else {
+                        stack[sp - 1] = std.math.pow(f64, a, p);
+                    }
                 },
                 .Sin => {
                     stack[sp - 1] = @sin(stack[sp - 1]);
@@ -915,9 +1283,150 @@ pub const Expression = struct {
         return if (sp > 0) stack[sp - 1] else Dual.constant(0.0);
     }
 
+    pub fn evalGrad3(self: *const Expression, x: f64, y: f64, z: f64, out_grad: *[3]f64) f64 {
+        var stack: [256]Dual3 = undefined;
+        var sp: usize = 0;
+
+        for (self.instructions) |inst| {
+            switch (inst) {
+                .Const => |c| {
+                    stack[sp] = Dual3.constant(c);
+                    sp += 1;
+                },
+                .Var => |idx| {
+                    stack[sp] = switch (idx) {
+                        0 => Dual3.variable(x, 0),
+                        1 => Dual3.variable(y, 1),
+                        2 => Dual3.variable(z, 2),
+                        else => Dual3.constant(0.0),
+                    };
+                    sp += 1;
+                },
+                .Add => {
+                    sp -= 1;
+                    stack[sp - 1] = stack[sp - 1].add(stack[sp]);
+                },
+                .Sub => {
+                    sp -= 1;
+                    stack[sp - 1] = stack[sp - 1].sub(stack[sp]);
+                },
+                .Mul => {
+                    sp -= 1;
+                    stack[sp - 1] = stack[sp - 1].mul(stack[sp]);
+                },
+                .Div => {
+                    sp -= 1;
+                    stack[sp - 1] = stack[sp - 1].div(stack[sp]);
+                },
+                .Pow => {
+                    sp -= 1;
+                    stack[sp - 1] = stack[sp - 1].pow(stack[sp]);
+                },
+                .Sin => {
+                    stack[sp - 1] = stack[sp - 1].sin();
+                },
+                .Cos => {
+                    stack[sp - 1] = stack[sp - 1].cos();
+                },
+                .Exp => {
+                    stack[sp - 1] = stack[sp - 1].exp();
+                },
+                .Log => {
+                    stack[sp - 1] = stack[sp - 1].log();
+                },
+                .Sqrt => {
+                    stack[sp - 1] = stack[sp - 1].sqrt();
+                },
+                .AbsSmooth => {
+                    sp -= 1;
+                    stack[sp - 1] = stack[sp - 1].absSmooth(stack[sp]);
+                },
+                .Abs => {
+                    stack[sp - 1] = stack[sp - 1].abs();
+                },
+                .RUnion => {
+                    sp -= 1;
+                    stack[sp - 1] = stack[sp - 1].rUnion(stack[sp]);
+                },
+                .RIntersect => {
+                    sp -= 1;
+                    stack[sp - 1] = stack[sp - 1].rIntersect(stack[sp]);
+                },
+                .Lt => {
+                    sp -= 1;
+                    const v: f64 = if (stack[sp - 1].val < stack[sp].val) 1.0 else 0.0;
+                    stack[sp - 1] = Dual3.constant(v);
+                },
+                .Gt => {
+                    sp -= 1;
+                    const v: f64 = if (stack[sp - 1].val > stack[sp].val) 1.0 else 0.0;
+                    stack[sp - 1] = Dual3.constant(v);
+                },
+                .And => {
+                    sp -= 1;
+                    const v: f64 = if (stack[sp - 1].val != 0.0 and stack[sp].val != 0.0) 1.0 else 0.0;
+                    stack[sp - 1] = Dual3.constant(v);
+                },
+                .Or => {
+                    sp -= 1;
+                    const v: f64 = if (stack[sp - 1].val != 0.0 or stack[sp].val != 0.0) 1.0 else 0.0;
+                    stack[sp - 1] = Dual3.constant(v);
+                },
+                .FieldSample => {
+                    const def_d = stack[sp - 1];
+                    const z_d = stack[sp - 2];
+                    const y_d = stack[sp - 3];
+                    const x_d = stack[sp - 4];
+                    const slot_d = stack[sp - 5];
+                    sp -= 4;
+                    const slot_id: u32 = @intFromFloat(@max(0.0, slot_d.val));
+                    stack[sp - 1] = sampleFieldTrilinearDual3(slot_id, x_d, y_d, z_d, def_d);
+                },
+                .Probe => |id| {
+                    const v = getProbeValue(id) orelse 0.0;
+                    stack[sp] = Dual3.constant(v);
+                    sp += 1;
+                },
+                .FromId => |target_h64| {
+                    const match = current_topo_id.matchesId(target_h64);
+                    stack[sp] = Dual3.constant(if (match) 1.0 else 0.0);
+                    sp += 1;
+                },
+            }
+        }
+
+        if (sp == 0) {
+            out_grad.* = .{ 0.0, 0.0, 0.0 };
+            return 0.0;
+        }
+        const top = stack[sp - 1];
+        out_grad.* = .{ top.dx, top.dy, top.dz };
+        return top.val;
+    }
+
+    pub fn hasDivOp(self: *const Expression) bool {
+        for (self.instructions) |inst| {
+            if (inst == .Div) return true;
+        }
+        return false;
+    }
+
+    pub fn usesCurvatureVars(self: *const Expression) bool {
+        for (self.instructions) |inst| {
+            switch (inst) {
+                .Var => |idx| if (idx >= 9 and idx <= 12) return true,
+                else => {},
+            }
+        }
+        return false;
+    }
+
     pub fn evalGrad(self: *const Expression, vars: []const f64, out_grad: ?[]f64) f64 {
-        const val = self.evalScalar(vars);
         if (out_grad) |grad| {
+            if (vars.len == 3 and grad.len == 3) {
+                return self.evalGrad3(vars[0], vars[1], vars[2], grad[0..3]);
+            }
+            const val = self.evalScalar(vars);
             var dual_vars: [64]Dual = undefined;
             const n = @min(vars.len, 64);
 
@@ -928,8 +1437,9 @@ pub const Expression = struct {
                 const res = self.evalDual(dual_vars[0..n]);
                 grad[target_var] = res.der;
             }
+            return val;
         }
-        return val;
+        return self.evalScalar(vars);
     }
 
     /// Evaluates scalar value and gradient, returning error.ErrExprNanInf if any value or derivative is NaN/Inf (CDML §3.3.1, §13.1)
@@ -2008,6 +2518,10 @@ pub fn expr_compile_context(ptr: [*]const u8, len: usize, context: ExprContext) 
     return handle;
 }
 
+pub fn getExpressionPtr(expr_h: u64) ?*const Expression {
+    return expr_store.getPtr(expr_h);
+}
+
 pub fn expr_eval(expr_h: u64, vars_ptr: [*]const f64, var_count: u32, out_grad_ptr: ?[*]f64) f64 {
     const expr = expr_store.get(expr_h) orelse return 0.0;
     const vars = vars_ptr[0..var_count];
@@ -2097,4 +2611,65 @@ test "Autodiff R-functions, vector scalarisation, norm(0) NaN check, and triline
     try std.testing.expectApproxEqAbs(@as(f64, 120.0), val_alloc, 1e-3);
     try std.testing.expectApproxEqAbs(@as(f64, 2.0), grad_fs[0], 1e-3);
     @memset(field_bytes, 0);
+}
+
+test "Dual3 single-pass evalGrad3 matches reference evalDual across implicit ops" {
+    const alloc = std.testing.allocator;
+    const exprs = [_][]const u8{
+        "sin(0.5*x)*cos(0.5*y) + sin(0.5*y)*cos(0.5*z) + sin(0.5*z)*cos(0.5*x)",
+        "r_intersect(r_union(sqrt((x-1.2)^2 + (y+0.5)^2 + 1e-4) - 2.5, abs_smooth(z - 1.0, 1e-3) - 0.8), exp(-0.1*(x^2 + y^2)) - 0.5 + (x + 1.0) / (y^2 + 2.0))",
+    };
+    const pts = [_][3]f64{
+        .{ 1.7, -0.8, 2.3 },
+        .{ -0.4, 2.1, 0.9 },
+    };
+
+    for (exprs) |src| {
+        var expr = try compileExpressionWithContext(alloc, src, .field, null);
+        defer expr.deinit();
+
+        for (pts) |pt| {
+            var g3: [3]f64 = undefined;
+            const v3 = expr.evalGrad3(pt[0], pt[1], pt[2], &g3);
+            const v_ref = expr.evalScalar(&pt);
+            try std.testing.expectApproxEqAbs(v_ref, v3, 1e-12);
+
+            for (0..3) |axis| {
+                const dv = [3]Dual{
+                    Dual.variable(pt[0], axis == 0),
+                    Dual.variable(pt[1], axis == 1),
+                    Dual.variable(pt[2], axis == 2),
+                };
+                const d_ref = expr.evalDual(&dv);
+                try std.testing.expectApproxEqAbs(d_ref.val, v3, 1e-12);
+                try std.testing.expectApproxEqAbs(d_ref.der, g3[axis], 1e-12);
+            }
+        }
+    }
+
+    // Also verify field_scalar in evalGrad3
+    memory_map.initControlBlock();
+    const field_bytes = memory_map.getMemorySlice(memory_map.FIELD_BUFFER_OFFSET, 64 * 64 * 24 * 4);
+    configureFieldSlot(0, 64, 64, 24, -45.0, -45.0, 0.0, 45.0, 45.0, 16.0);
+    for (0..24) |iz| {
+        for (0..64) |iy| {
+            for (0..64) |ix| {
+                const wx = -45.0 + (@as(f64, @floatFromInt(ix)) / 63.0) * 90.0;
+                const wy = -45.0 + (@as(f64, @floatFromInt(iy)) / 63.0) * 90.0;
+                const fv: f32 = @floatCast(10.0 + 2.0 * wx - 3.0 * wy);
+                const off = (iz * 64 * 64 + iy * 64 + ix) * 4;
+                std.mem.writeInt(u32, field_bytes[off..][0..4], @bitCast(fv), .little);
+            }
+        }
+    }
+    defer @memset(field_bytes, 0);
+
+    var expr_fs = try compileExpressionWithContext(alloc, "field_scalar(0, x, y, z, 0.0)", .field, null);
+    defer expr_fs.deinit();
+    var g_fs: [3]f64 = undefined;
+    const v_fs = expr_fs.evalGrad3(5.0, -4.0, 8.0, &g_fs);
+    try std.testing.expectApproxEqAbs(@as(f64, 10.0 + 10.0 + 12.0), v_fs, 1e-3);
+    try std.testing.expectApproxEqAbs(@as(f64, 2.0), g_fs[0], 1e-3);
+    try std.testing.expectApproxEqAbs(@as(f64, -3.0), g_fs[1], 1e-3);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.0), g_fs[2], 1e-3);
 }

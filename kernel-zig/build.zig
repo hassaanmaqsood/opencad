@@ -6,6 +6,7 @@ const ImplicitConfig = struct {
     max_octree_depth: u5 = 6,
     anisotropic_aspect_threshold: f64 = 2.0,
     max_anisotropic_axis_multiplier: usize = 2,
+    max_anisotropic_grid_cells: usize = 131_072,
     default_qef_reg: f64 = 1e-4,
     qef_svd_tol: f64 = 0.05,
     qef_smooth_trust_margin: f64 = 0.08,
@@ -69,7 +70,8 @@ fn loadPrecompileConfig(b: *std.Build, config_rel_path: []const u8) PrecompileCo
     cfg.implicit.min_octree_depth = std.math.clamp(cfg.implicit.min_octree_depth, 2, 6);
     cfg.implicit.max_octree_depth = std.math.clamp(cfg.implicit.max_octree_depth, cfg.implicit.min_octree_depth, 7);
     cfg.implicit.default_octree_depth = std.math.clamp(cfg.implicit.default_octree_depth, cfg.implicit.min_octree_depth, cfg.implicit.max_octree_depth);
-    cfg.implicit.max_anisotropic_axis_multiplier = std.math.clamp(cfg.implicit.max_anisotropic_axis_multiplier, 1, 2);
+    cfg.implicit.max_anisotropic_axis_multiplier = std.math.clamp(cfg.implicit.max_anisotropic_axis_multiplier, 1, 4);
+    cfg.implicit.max_anisotropic_grid_cells = std.math.clamp(cfg.implicit.max_anisotropic_grid_cells, 4_096, 524_288);
     cfg.implicit.anisotropic_aspect_threshold = std.math.clamp(cfg.implicit.anisotropic_aspect_threshold, 1.25, 16.0);
     cfg.implicit.default_qef_reg = std.math.clamp(cfg.implicit.default_qef_reg, 1e-8, 1e-1);
     cfg.implicit.qef_svd_tol = std.math.clamp(cfg.implicit.qef_svd_tol, 1e-4, 0.5);
@@ -92,6 +94,7 @@ fn createBuildConfigOptions(b: *std.Build, cfg: PrecompileConfig) *std.Build.Ste
     opts.addOption(u5, "max_octree_depth", cfg.implicit.max_octree_depth);
     opts.addOption(f64, "anisotropic_aspect_threshold", cfg.implicit.anisotropic_aspect_threshold);
     opts.addOption(usize, "max_anisotropic_axis_multiplier", cfg.implicit.max_anisotropic_axis_multiplier);
+    opts.addOption(usize, "max_anisotropic_grid_cells", cfg.implicit.max_anisotropic_grid_cells);
     opts.addOption(f64, "default_qef_reg", cfg.implicit.default_qef_reg);
     opts.addOption(f64, "qef_svd_tol", cfg.implicit.qef_svd_tol);
     opts.addOption(f64, "qef_smooth_trust_margin", cfg.implicit.qef_smooth_trust_margin);

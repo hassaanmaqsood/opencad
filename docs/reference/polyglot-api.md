@@ -134,7 +134,7 @@ fn main() {
 ### 5.1 Iframe Studio Embed
 ```html
 <iframe
-  src="https://hassaanmaqsood.github.io/opencad/studio/?embed=true&src=/opencad/examples/flange_normative.cdml&gui=true"
+  src="https://hassaanmaqsood.github.io/opencad/studio/?embed=true&src=/opencad/examples/aerospace/tpms_rib_bracket.cdml&gui=true"
   width="100%"
   height="500"
   style="border: 0;"
@@ -148,7 +148,7 @@ fn main() {
 <script type="module" src="https://cdn.jsdelivr.net/gh/hassaanmaqsood/opencad@dist/opencad-element.mjs"></script>
 
 <opencad-viewer
-  src="https://raw.githubusercontent.com/hassaanmaqsood/opencad/main/examples/flange_normative.cdml"
+  src="https://raw.githubusercontent.com/hassaanmaqsood/opencad/main/examples/aerospace/tpms_rib_bracket.cdml"
   data-gui="true"
   data-gui-vars="flange_w,bore_r"
   data-gui-exports="step,stl"

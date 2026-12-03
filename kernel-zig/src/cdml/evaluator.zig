@@ -2201,6 +2201,13 @@ fn evaluateProbeNode(ev: *DocumentEvaluator, node: *const XmlNode) u32 {
         };
         defer quant_expr.deinit();
 
+        const needs_curv = quant_expr.usesCurvatureVars() or (if (maybe_pred) |p| p.usesCurvatureVars() else false);
+        if (needs_curv and (target_h >> 62) == 0b10) {
+            if (surface_brep.solid_brep_store.getPtr(target_h)) |mut_mesh| {
+                implicit_field.ensureImplicitCurvatures(target_h, mut_mesh);
+            }
+        }
+
         const tri_count = mesh.indices.items.len / 3;
         var match_count: usize = 0;
         var weighted_sum: f64 = 0.0;

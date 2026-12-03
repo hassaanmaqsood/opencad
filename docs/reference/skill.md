@@ -231,7 +231,7 @@ Embed the live GitHub Pages studio inside any page or documentation portal:
 
 ```html
 <iframe
-  src="https://hassaanmaqsood.github.io/opencad/studio/?embed=true&src=/opencad/examples/flange_normative.cdml&code=false&params=false"
+  src="https://hassaanmaqsood.github.io/opencad/studio/?embed=true&src=/opencad/examples/aerospace/tpms_rib_bracket.cdml&code=false&params=false"
   width="100%"
   height="500"
   style="border: 0; border-radius: 8px;"
@@ -259,7 +259,7 @@ Embed the live GitHub Pages studio inside any page or documentation portal:
 <script type="module" src="https://cdn.jsdelivr.net/gh/hassaanmaqsood/opencad@dist/opencad-element.mjs"></script>
 
 <opencad-viewer
-  src="https://raw.githubusercontent.com/hassaanmaqsood/opencad/main/examples/flange_normative.cdml"
+  src="https://raw.githubusercontent.com/hassaanmaqsood/opencad/main/examples/aerospace/tpms_rib_bracket.cdml"
   data-gui="true"
   data-gui-vars="flange_w,bore_r"
   data-gui-probes="housing_volume"
@@ -425,7 +425,7 @@ with open("part.stl", "wb") as f:
 ```python
 import opencad as cad
 
-with open("examples/lib/0001_hex_bolt_m3x10.cdml", "r", encoding="utf-8") as f:
+with open("examples/fabrication/iso_metric_bolt.cdml", "r", encoding="utf-8") as f:
     xml_source = f.read()
 
 res = cad.eval_cdml(xml_source)
