@@ -1,6 +1,11 @@
 # OpenCAD User Guide
 
-OpenCAD is an open-source parametric 3D CAD application and geometric kernel. It runs in web browsers through WebAssembly and WebGL.
+OpenCAD is an open-source parametric 3D CAD application and geometric kernel. It unifies **B-Rep (`0b00`)**, **CSG (`0b01`)**, and **Implicit Fields (`0b10`)** in a ~930 KB Zig/WebAssembly kernel that runs in web browsers, Node.js, and Python.
+
+> **New to OpenCAD?** Follow this quick learning path:
+> 1. **Tour the Studio** below (or <a href="/opencad/studio/" target="_self">launch it live ↗</a>).
+> 2. **Pick your platform** in [Getting Started by Platform](/guide/getting-started) (Browser, Offline HTML, TypeScript, Python, Embeds, or Zig source).
+> 3. **Learn by tweaking live models** in [CDML Tricks & Live Recipes](/guide/recipes) or browse all 22 models in the [Examples Catalog](/guide/examples).
 
 ## 1. Application Layout
 

@@ -20,13 +20,13 @@ hero:
 features:
   - title: "0b00 · Exact B-Rep & NURBS"
     details: "Rational B-spline curves, Householder QR rank-revealing 2D sketch solver, and kinematic SE(3) sweeps with analytical dual-number surface normals."
-    link: /papers/math-foundations
+    link: /guide/math-foundations
   - title: "0b01 · Topological CSG & Booleans"
     details: "Shewchuk adaptive exact geometric predicates and Euler–Poincaré manifold invariants (V − E + F = 2) with zero hardcoded primitive meshes."
     link: /guide/architecture
   - title: "0b10 · Implicit SDF & Rvachev C¹ Fields"
     details: "Dual-ring SSA bytecode tape evaluated over Dual Numbers (exact ∇F) and Interval Arithmetic (octree pruning) with 0x1F0000 voxel field injection."
-    link: /papers/unified-math-article
+    link: /guide/math-foundations
 ---
 
 <div class="collab-feature-banner">
@@ -38,7 +38,7 @@ features:
     </p>
     <div class="collab-actions vp-raw">
       <a class="collab-btn-primary" href="/opencad/feascript-demo.html" target="_self">Launch Live Thermal Demo ↗</a>
-      <a class="collab-btn-secondary" href="/opencad/collabs/feascript-thermal-loop">Drop-In ES Modules + Benchmark →</a>
+      <a class="collab-btn-secondary" href="/opencad/announcements/feascript-thermal-loop">Drop-In ES Modules + Benchmark →</a>
     </div>
   </div>
   <div class="collab-diagram">

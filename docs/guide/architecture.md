@@ -18,7 +18,7 @@ OpenCAD is an open-source computational engineering and parametric CAD platform.
                     (cdml_eval_document, cdml_set_var, cdml_get_probe_value)
                                             |
 +-------------------------------------------v-------------------------------------------+
-|                     Single Shared WebAssembly Memory (8 MiB–32 MiB)                   |
+|                     Single Shared WebAssembly Memory (8 MiB–128 MiB)                  |
 |   +-------------------------------------------------------------------------------+   |
 |   | 0x000000: ControlBlock (64B: Magic "OCAD" 0x4F434144, Version 2, GenCounter)  |   |
 |   | 0x001000: Solid Arena        (0x001000 .. 0x0F0000)                           |   |
@@ -58,7 +58,7 @@ OpenCAD is an open-source computational engineering and parametric CAD platform.
 
 ### 2.1 Deterministic Shared Memory Map (`kernel-zig/src/memory_map.zig`)
 
-All WASM modules share a single `WebAssembly.Memory({ initial: 128, maximum: 512, shared: true })` instance. The kernel pins fixed regions below `wasm.global_base = 0x600000`:
+All WASM modules share a single `WebAssembly.Memory({ initial: 128, maximum: 2048, shared: true })` instance (configurable via `opencad.config.json`). The kernel pins fixed regions below `wasm.global_base = 0x600000`:
 
 | Offset Range | Constant | Purpose |
 | :--- | :--- | :--- |
@@ -106,7 +106,7 @@ The Zero-Primitive Mathematical Kernel Law forbids hardcoded primitive exports s
 
 ### 3.1 Forward-Mode AD, Vector Scalarisation & Interval Arithmetic (`kernel-zig/src/autodiff.zig`)
 - **Compile-Time Vector Scalarisation:** The compiler expands `vec2`, `vec3`, `dot`, `cross`, and `norm` into scalar Static Single Assignment (SSA) bytecode.
-- **Exact Dual-Number Differentiation:** The evaluator computes exact first-order partial derivatives $\nabla F(\mathbf{x})$ for constraint solving, surface normals, and trilinear voxel interpolation.
+- **Exact Dual-Number Differentiation (`Dual` & Single-Pass `Dual3`):** The evaluator computes exact first-order partial derivatives $\nabla F(\mathbf{x})$ in a single bytecode pass for 3D fields (`evalGrad3`), constraint solving, surface normals, and trilinear voxel interpolation.
 - **Interval Arithmetic (`evalInterval`):** The evaluator propagates $[a, b]$ bounds through arithmetic, transcendental functions, R-functions, and 3D voxel lattices.
 
 ### 3.2 Rank-Revealing Householder QR Constraint Solver (`kernel-zig/src/constraint_sys.zig`)
@@ -130,15 +130,16 @@ The Zero-Primitive Mathematical Kernel Law forbids hardcoded primitive exports s
   - Offsets watertight or pierced shells by perpendicular wall thickness using plane miter vectors.
 
 ### 3.4 Interval-Pruned Octree QEF Dual Contouring (`kernel-zig/src/implicit_field.zig`)
-- Subdivides the domain box recursively up to `octree-depth="5"`, pruning empty or full octants via `expr.evalInterval(X, Y, Z)`.
-- Finds edge zero-crossings via secant and bisection root-finding and evaluates exact Dual-Number unit normals $\hat{\mathbf{n}}_k = \nabla F / \|\nabla F\|$.
-- Solves the regularized $3 \times 3$ Quadratic Error Function (QEF) and projects the dual vertex onto $F(\mathbf{x}) = 0$ via damped Newton-Gradient refinement.
+- Subdivides the domain box recursively up to `octree-depth="6"` with aspect-balanced root tiling (`max_anisotropic_axis_multiplier`, `max_anisotropic_grid_cells` in `opencad.config.json`), pruning empty or full octants via `expr.evalInterval(X, Y, Z)`.
+- Caches flat corner samples and shared sign-changing edge zero-crossings (`edge_cache`), and evaluates exact `Dual3` unit normals $\hat{\mathbf{n}}_k = \nabla F / \|\nabla F\|$.
+- Solves the regularized $3 \times 3$ Quadratic Error Function (QEF) per connected cell component and projects dual vertices onto $F(\mathbf{x}) = 0$ via active-crease Gauss–Newton and damped surface-Newton refinement.
 
-### 3.5 Straddling-Triangle CSG Subdivision & 192-Bit `TopoId`s (`kernel-zig/src/surface_brep.zig`)
-- **Sub-Triangle Zero-Crossing Clipping (`materializeCsgNode`):**
-  - Evaluates per-vertex signed distance against the opposing solid and subdivides straddling triangles along $F(\mathbf{x}) = 0$ using 6-step secant root-finding.
-  - Welds shared intersection vertices (`addWeldedCsgVertex`) to produce watertight boolean seams across cylindrical bores.
-- **Deterministic 192-Bit `TopoId` (`kernel-zig/src/cdml/topo_id.zig`):**
+### 3.5 Straddling-Triangle CSG Subdivision, `BrepBvh` & 192-Bit `TopoId`s (`kernel-zig/src/surface_brep.zig`)
+- **Lazy Flat AABB-BVH (`BrepBvh`):** Accelerates point-in-mesh signed-distance queries and CSG box-straddle tests from $O(N)$ to $O(\log N)$.
+- **Adaptive Sub-Triangle Zero-Crossing Clipping (`materializeCsgNode`):**
+  - Evaluates per-vertex signed distance against the opposing solid, adaptively bisects coarse straddling triangles via interval bounds, and clips along $F(\mathbf{x}) = 0$ using safeguarded secant/bisection root-finding.
+  - Welds shared intersection vertices (`addWeldedCsgVertex`) to produce clean boolean seams across cylindrical bores and periodic slots.
+- **Deterministic 192-Bit `TopoId` (`kernel-zig/src/topo/topo_id.zig`):**
   - Every triangle carries `[feature_hash: u64, branch_hash: u64, subshape_type: u16, topo_flags: u16, split_generation: u32]` across sweeps, fillets, shells, and booleans.
 
 ### 3.6 Welded Manifold AP214 STEP & STL Export (`kernel-zig/src/tess_export.zig`)
@@ -154,9 +155,9 @@ An automated 8-gate pipeline checks every commit:
 | **Gate 0** | `verify_gates.sh` | Enforces Zero-Primitive Law (`box`, `cylinder`, `sphere`, `cone`, `torus` forbidden in `kernel-zig/src/`). |
 | **Gate 0B** | `verify_gates.sh` | Scans `kernel-zig/src/` for hardcoded model variable names (`flange_w`, `bore_r`, `solid_flange`) and cheat signatures. |
 | **Gate 1** | `verify_gates.sh` | Checks for zero JS/TS fallback geometry generators (`THREE.BoxGeometry`) in `web-app/src/`. |
-| **Gate 2** | `zig build test` | Runs all 39 native Zig test steps (199 unit tests) with `std.testing.allocator` zero-leak checks. |
+| **Gate 2** | `zig build test` | Runs all 40 native Zig test steps (205 unit tests) with `std.testing.allocator` zero-leak checks. |
 | **Gate 3** | `test_wasm_blackbox.mjs` | Black-box test of the `ControlBlock` and 18-function pure-math WASM ABI. |
-| **Gate 3B** | `test_cdml_compiler.mjs` | Evaluates `flange_normative.cdml`, fault-tolerant error codes (`0x0102`–`0x0402`), and randomized Acid Tests A & B. |
+| **Gate 3B** | `test_cdml_compiler.mjs` | Evaluates `tpms_rib_bracket.cdml`, fault-tolerant error codes (`0x0102`–`0x0402`), and randomized Acid Tests A & B. |
 | **Gate 4** | `test_canary_extension.mjs` | Checks single `SharedArrayBuffer` memory and zero-copy 3D stress field modulation at `0x1F0000`. |
 | **Gate 5** | Python `opencad` SDK | Checks the 4-step Python CDML builder (`cad.cdml()...evaluate()`) via `wasmtime`. |
-| **Gate 6** | `npx playwright test` | Runs 6 E2E Chromium tests covering responsive layouts, fault-tolerant live CDML editing, URL embed modes, and reactive 3D updates. |
+| **Gate 6** | `npx playwright test` | Runs 9 E2E Chromium tests covering responsive layouts, fault-tolerant live CDML editing, URL embed modes, and reactive 3D updates. |

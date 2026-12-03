@@ -1,5 +1,36 @@
 import { defineConfig } from 'vitepress';
 
+const guideSidebar = [
+  {
+    text: 'Getting Started',
+    items: [
+      { text: 'Overview & Studio Guide', link: '/guide/' },
+      { text: 'Getting Started by Platform', link: '/guide/getting-started' },
+      { text: 'System Architecture', link: '/guide/architecture' },
+    ],
+  },
+  {
+    text: 'Examples & Techniques',
+    items: [
+      { text: 'CDML Tricks & Live Recipes', link: '/guide/recipes' },
+      { text: '22-Model Examples Catalog', link: '/guide/examples' },
+      { text: 'SDK & Multi-Body Workflows', link: '/guide/complex-examples' },
+    ],
+  },
+  {
+    text: 'Deep-Dives',
+    items: [
+      { text: 'Mathematical Foundations', link: '/guide/math-foundations' },
+    ],
+  },
+  {
+    text: 'Design System',
+    items: [
+      { text: 'OpenCAD Design System', link: '/guide/design-system' },
+    ],
+  },
+];
+
 export default defineConfig({
   title: 'OpenCAD',
   description: 'Merging B-Rep, CSG & Implicit Fields in One Math Core — CDML v1.0 & Zig/WASM CAD Kernel',
@@ -22,34 +53,11 @@ export default defineConfig({
     nav: [
       { text: 'Guide', link: '/guide/' },
       { text: 'Reference', link: '/reference/cdml-spec' },
-      { text: 'Papers', link: '/papers/math-foundations' },
-      { text: 'Collabs', link: '/collabs/feascript-thermal-loop' },
-      { text: 'Brand', link: '/brand/' },
+      { text: 'Announcements', link: '/announcements/' },
       { text: 'Studio ↗', link: '/studio/', target: '_self' },
     ],
     sidebar: {
-      '/guide/': [
-        {
-          text: 'Guide & Tutorials',
-          items: [
-            { text: 'User Guide & Quickstart', link: '/guide/' },
-            { text: 'System Architecture', link: '/guide/architecture' },
-            { text: 'CDML Examples Catalog', link: '/examples/' },
-            { text: 'Complex Examples', link: '/guide/complex-examples' },
-          ],
-        },
-      ],
-      '/examples/': [
-        {
-          text: 'Guide & Tutorials',
-          items: [
-            { text: 'User Guide & Quickstart', link: '/guide/' },
-            { text: 'System Architecture', link: '/guide/architecture' },
-            { text: 'CDML Examples Catalog', link: '/examples/' },
-            { text: 'Complex Examples', link: '/guide/complex-examples' },
-          ],
-        },
-      ],
+      '/guide/': guideSidebar,
       '/reference/': [
         {
           text: 'Specifications & API',
@@ -60,28 +68,13 @@ export default defineConfig({
           ],
         },
       ],
-      '/papers/': [
+      '/announcements/': [
         {
-          text: 'Mathematical Deep-Dives',
+          text: 'Announcements',
           items: [
-            { text: 'Mathematical Foundations', link: '/papers/math-foundations' },
-            { text: 'Merging B-Rep, CSG & Implicit Fields', link: '/papers/unified-math-article' },
-          ],
-        },
-      ],
-      '/collabs/': [
-        {
-          text: 'Multi-Physics Collaborations',
-          items: [
-            { text: 'FEAScript × OpenCAD Thermal Loop', link: '/collabs/feascript-thermal-loop' },
-          ],
-        },
-      ],
-      '/brand/': [
-        {
-          text: 'Design System & Brand',
-          items: [
-            { text: 'OpenCAD Design System', link: '/brand/' },
+            { text: 'Latest Releases & News', link: '/announcements/' },
+            { text: 'FEAScript × OpenCAD Thermal Loop', link: '/announcements/feascript-thermal-loop' },
+            { text: 'Changelog', link: '/announcements/changelog' },
           ],
         },
       ],

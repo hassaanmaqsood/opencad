@@ -7,7 +7,7 @@ OpenCAD ships a curated suite of **22 self-contained parametric `.cdml` models**
 | Model | Source | Geometry Formulations | Live Action |
 | :--- | :--- | :--- | :--- |
 | **Twisted Toroidal Ring (Default Studio)** | Built-in (`DEFAULT_TORUS_CDML`) | `0b10` Implicit SDF + Rvachev $C^1$ `r_intersect` + flat $z \ge 0$ print-bed base | <a href="/opencad/studio/" target="_self">Open in Studio ↗</a> |
-| **FEAScript × OpenCAD Cooling Plate & Disk** | [`examples/feascript-loop/`](/collabs/feascript-thermal-loop) | Closed-loop CDML `<sketch>` → 2D unstructured FEM thermal solve → `0x1F0000` field injection | [Launch Thermal Demo ↗](https://hassaanmaqsood.github.io/opencad/feascript-demo.html) |
+| **FEAScript × OpenCAD Cooling Plate & Disk** | [`examples/feascript-loop/`](/announcements/feascript-thermal-loop) | Closed-loop CDML `<sketch>` → 2D unstructured FEM thermal solve → `0x1F0000` field injection | [Launch Thermal Demo ↗](https://hassaanmaqsood.github.io/opencad/feascript-demo.html) |
 
 ## 2. Fabrication — Fasteners, Jigs, Fixtures & Mechanical Hardware (11)
 

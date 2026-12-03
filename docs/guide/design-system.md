@@ -80,7 +80,7 @@ All visual hierarchy is achieved within **`IBM Plex Mono`** through **font-weigh
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | **Cover / Hero Headline** | `700` (Bold) | `38px – 52px` | `-0.03em` | `--ink` (`#18181B`) | Primary title on covers and posters |
 | **Strategic Highlight** | `600` (SemiBold) | `14px – 18px` | `+0.08em` (Uppercase) | `--accent` (`#0C71E4`) | Key architectural differentiator (`ONE MATH CORE`) |
-| **Section / Dialog Header** | `600` (SemiBold) | `12px – 14px` | `+0.04em` (Uppercase) | `--ink` (`#18181B`) | `lil-gui` title, modal header, telemetry brand |
+| **Section / Dialog Header** | `600` (SemiBold) | `12px – 14px` | `+0.04em` (Uppercase) | `--ink` (`#18181B`) | `lil-gui` title, modal header, telemetry title |
 | **CDML Code & Values** | `500` (Medium) | `11.5px – 12.5px` | `0em` (`tabular-nums`) | `--ink` / `--accent-deep` | Code editor, numeric inputs, equation callouts |
 | **Body & Diagram Labels** | `400` (Regular) | `11px – 12px` | `0em` | `--ink-2` (`#52525B`) | Diagram node subtitles, documentation copy |
 | **Passive Telemetry** | `300` (Light) | `10.5px – 11px` | `+0.02em` (`tabular-nums`) | `--ink-2` / `--ink-3` | Bottom-right `#info` stats, colorbar ticks, hover probes |
@@ -88,7 +88,7 @@ All visual hierarchy is achieved within **`IBM Plex Mono`** through **font-weigh
 ## 4. Strategic Positioning & Simple Wording
 
 1. **Simple, Direct Verbs**: Always prefer direct engineering verbs—use **"Merging"** instead of `"Unifying"`, **"Zero-Copy"** instead of `"Harmonized"`, and **"Exact"** instead of `"Sophisticated"`.
-2. **Strategic Highlight (`ONE MATH CORE` / `B-REP · CSG · IMPLICIT`)**: Do not lead covers or brand graphics with file-size metrics (`925 KB`). Highlight OpenCAD's architectural moat:
+2. **Strategic Highlight (`ONE MATH CORE` / `B-REP · CSG · IMPLICIT`)**: Do not lead covers or design system graphics with file-size metrics (`925 KB`). Highlight OpenCAD's architectural moat:
    - **`ONE MATH CORE`**
    - **`B-REP · CSG · IMPLICIT · C-ABI`**
    - **Merging exact B-Rep topology, Rvachev $C^1$ CSG, and implicit TPMS fields in a single deterministic Zig/WASM kernel.**
@@ -107,6 +107,6 @@ All official OpenCAD social, press, and release announcement graphics follow the
 | Category | `4:3` Landscape (`1440×1080`) | `1:1` Square (`1080×1080`) | `3:4` Portrait (`1080×1440`) | Core Concept |
 | :--- | :--- | :--- | :--- | :--- |
 | **1. Collaboration (`collab`)** | [SVG](/brand/posts/collab-4x3.svg) · [PNG](/brand/posts/collab-4x3.png) | [SVG](/brand/posts/collab-1x1.svg) · [PNG](/brand/posts/collab-1x1.png) | [SVG](/brand/posts/collab-3x4.svg) · [PNG](/brand/posts/collab-3x4.png) | `FEAScript × OpenCAD` closed-loop CDML `<sketch>` $\rightleftarrows$ 2D `plasma` FEM & `0x1F0000` field |
-| **2. Achievement (`achievement`)** | [SVG](/brand/posts/achievement-4x3.svg) · [PNG](/brand/posts/achievement-4x3.png) | [SVG](/brand/posts/achievement-1x1.svg) · [PNG](/brand/posts/achievement-1x1.png) | [SVG](/brand/posts/achievement-3x4.svg) · [PNG](/brand/posts/achievement-3x4.png) | `199/199 Native Zig Tests` & adaptive Shewchuk $\Delta \le 10^{-7}\text{ mm}$ precision escalation |
+| **2. Achievement (`achievement`)** | [SVG](/brand/posts/achievement-4x3.svg) · [PNG](/brand/posts/achievement-4x3.png) | [SVG](/brand/posts/achievement-1x1.svg) · [PNG](/brand/posts/achievement-1x1.png) | [SVG](/brand/posts/achievement-3x4.svg) · [PNG](/brand/posts/achievement-3x4.png) | `205/205 Native Zig Tests` & adaptive Shewchuk $\Delta \le 10^{-7}\text{ mm}$ precision escalation |
 | **3. Feature (`feature`)** | [SVG](/brand/posts/feature-4x3.svg) · [PNG](/brand/posts/feature-4x3.png) | [SVG](/brand/posts/feature-1x1.svg) · [PNG](/brand/posts/feature-1x1.png) | [SVG](/brand/posts/feature-3x4.svg) · [PNG](/brand/posts/feature-3x4.png) | `One Bytecode Tape, Two Rings` — Dual-number exact $\nabla F$ & interval octree pruning |
 | **4. Press (`press`)** | [SVG](/brand/posts/press-4x3.svg) · [PNG](/brand/posts/press-4x3.png) | [SVG](/brand/posts/press-1x1.svg) · [PNG](/brand/posts/press-1x1.png) | [SVG](/brand/posts/press-3x4.svg) · [PNG](/brand/posts/press-3x4.png) | `Merging B-Rep, CSG & Implicit Fields in One Math Core` with 4-lobe solid & $\nabla F$ |

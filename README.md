@@ -7,7 +7,7 @@
 [![Docs Portal](https://img.shields.io/badge/Docs_Portal-hassaanmaqsood.github.io%2Fopencad-0A50A8?style=for-the-badge)](https://hassaanmaqsood.github.io/opencad/)
 [![FEAScript Loop Demo](https://img.shields.io/badge/FEAScript_FEM_Loop-Live_Demo-18181B?style=for-the-badge)](https://hassaanmaqsood.github.io/opencad/feascript-demo.html)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-green.svg)](https://opensource.org/licenses/Apache-2.0)
-[![Zig Tests](https://img.shields.io/badge/Zig_Unit_Tests-199%2F199_Passed-brightgreen.svg)](./kernel-zig)
+[![Zig Tests](https://img.shields.io/badge/Zig_Unit_Tests-205%2F205_Passed-brightgreen.svg)](./kernel-zig)
 [![Verification Gates](https://img.shields.io/badge/Verification_Gates-All_9_Passed-success.svg)](./scripts/verify_gates.sh)
 
 ---
@@ -76,7 +76,7 @@ Download precompiled archives from the [OpenCAD Releases](https://github.com/has
 | `feascript-demo.html` | HTML demo | Closed-loop parametric CAD and FEAScript 2D thermal FEM demo ([live page](https://hassaanmaqsood.github.io/opencad/feascript-demo.html), [guide](./examples/feascript-loop/README.md)). |
 | `opencad.mjs` | ES module | Standalone JavaScript module for browser and Node.js environments. |
 | `opencad-element.mjs` | ES module | Web Component defining the `<opencad-viewer>` custom element. |
-| `opencad-examples.zip` | ZIP archive | A collection of more than 1,000 verified CDML model files. |
+| `opencad-examples.zip` | ZIP archive | A curated suite of 22 parametric CDML v1.0 models across 6 engineering domains. |
 
 ### 2. JavaScript and TypeScript Usage
 
@@ -125,7 +125,7 @@ Embed the live studio in any web page or documentation site with an `<iframe>` t
 
 ```html
 <iframe
-  src="https://hassaanmaqsood.github.io/opencad/studio/?embed=true&src=/opencad/examples/flange_normative.cdml&code=false&params=false"
+  src="https://hassaanmaqsood.github.io/opencad/studio/?embed=true&src=/opencad/examples/aerospace/tpms_rib_bracket.cdml&code=false&params=false"
   width="100%"
   height="500"
   style="border: 0; border-radius: 8px;"
@@ -151,7 +151,7 @@ Add `gui=true` and `params-toggle=false` when you want fixed parameter sliders w
 
 ```html
 <iframe
-  src="https://hassaanmaqsood.github.io/opencad/studio/?embed=true&src=/opencad/examples/flange_normative.cdml&gui=true&code-toggle=false&params-toggle=false&vars=flange_w,bore_r&exports=stl"
+  src="https://hassaanmaqsood.github.io/opencad/studio/?embed=true&src=/opencad/examples/aerospace/tpms_rib_bracket.cdml&gui=true&code-toggle=false&params-toggle=false&vars=flange_w,bore_r&exports=stl"
   width="100%"
   height="500"
   style="border: 0;"
@@ -167,7 +167,7 @@ Load the custom element from the CDN:
 
 <!-- Embedded 3D viewer -->
 <opencad-viewer
-  src="https://raw.githubusercontent.com/hassaanmaqsood/opencad/main/examples/flange_normative.cdml"
+  src="https://raw.githubusercontent.com/hassaanmaqsood/opencad/main/examples/aerospace/tpms_rib_bracket.cdml"
   data-gui="true"
   data-gui-vars="flange_w,flange_h,bore_r"
   data-gui-exports="step,stl">
@@ -266,7 +266,7 @@ Compile the Zig kernel and run the unit tests:
 
 ```bash
 cd kernel-zig
-zig build test                        # Runs 198 unit tests with memory leak checks
+zig build test                        # Runs 205 unit tests with memory leak checks
 zig build -Doptimize=ReleaseFast      # Compiles cad_kernel.wasm
 ```
 
@@ -282,7 +282,7 @@ Execute all verification gates:
 | **Gate 0** | Zero-Primitive Law | Verifies zero hardcoded box or cylinder meshes in the kernel. |
 | **Gate 0B**| Anti-Cheat Scan | Scans AST and symbols to prevent hardcoded outputs. |
 | **Gate 1** | WebAssembly Geometry | Verifies geometry generation occurs in WASM without JS fallbacks. |
-| **Gate 2** | Native Zig Tests | Runs 198 native tests with zero memory leaks. |
+| **Gate 2** | Native Zig Tests | Runs 205 native tests with zero memory leaks. |
 | **Gate 3** | C-ABI Verification | Tests the 18 C-ABI functions in Node.js without a browser DOM. |
 | **Gate 3B**| CDML Compiler | Tests CDML normative models, assertions, and parameter updates. |
 | **Gate 4** | Shared Memory | Verifies data transfer across the single shared memory buffer. |
@@ -293,10 +293,11 @@ Execute all verification gates:
 
 ## Documentation Index
 
-- [**Architecture Guide (`docs/guide/architecture.md`)**](./docs/guide/architecture.md) — Technical description of linear memory, C-ABI functions, constraint solver, and contouring algorithms.
+- [**User Guide & Getting Started (`docs/guide/index.md`)**](./docs/guide/index.md) — Studio overview, [platform quickstarts](./docs/guide/getting-started.md), [interactive CDML recipes](./docs/guide/recipes.md), and the [22-model examples catalog](./docs/guide/examples.md).
+- [**Architecture Guide (`docs/guide/architecture.md`)**](./docs/guide/architecture.md) — Technical description of linear memory, C-ABI functions, constraint solver, `BrepBvh`, and contouring algorithms.
+- [**Mathematical Foundations (`docs/guide/math-foundations.md`)**](./docs/guide/math-foundations.md) — Dual-Ring SSA (`Dual`/`Dual3`), Rvachev $R_\alpha$ $C^1$ blends, and Shewchuk exact predicates.
+- [**OpenCAD Design System (`docs/guide/design-system.md`)**](./docs/guide/design-system.md) — Zero-Box layout, Cobalt Azure color system, and `IBM Plex Mono` typography.
 - [**CDML v1.0 Specification (`docs/reference/cdml-spec.md`)**](./docs/reference/cdml-spec.md) — Specification for the Computational Design Markup Language.
-- [**Mathematical Foundations (`docs/papers/math-foundations.md`)**](./docs/papers/math-foundations.md) — Dual-Ring SSA, Rvachev $R_\alpha$ $C^1$ blends, and Shewchuk exact predicates.
-- [**FEAScript × OpenCAD Thermal Loop (`docs/collabs/feascript-thermal-loop.md`)**](./docs/collabs/feascript-thermal-loop.md) — Closed-loop multi-physics thermal solve and drop-in ES modules.
 - [**Skill Guide (`docs/reference/skill.md` / public `skill.md`)**](https://hassaanmaqsood.github.io/opencad/skill.md) — Complete usage, troubleshooting, and code examples for all languages ([repo copy](./docs/reference/skill.md)).
-- [**Design System & Brand (`docs/brand/index.md`)**](./docs/brand/index.md) — Zero-Box layout, Cobalt Azure color system, and `IBM Plex Mono` typography.
+- [**Announcements & Changelog (`docs/announcements/index.md`)**](./docs/announcements/index.md) — Release news, [FEAScript × OpenCAD Thermal Loop](./docs/announcements/feascript-thermal-loop.md), and [Changelog](./docs/announcements/changelog.md).
 - [**API Header (`abi/cad_kernel.h`)**](./abi/cad_kernel.h) — C header file defining kernel functions and data structures.
