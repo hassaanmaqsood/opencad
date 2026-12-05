@@ -52,6 +52,19 @@ if (res.status === 0) {
 }
 ```
 
+#### Complete CDML v1.0 Builders (`@open-cad/core`)
+
+Both JS/TS (`camelCase` and `snake_case` aliases) and Python expose full CDML v1.0 coverage in declaration order:
+
+- **Header, Imports & Definitions**: `importDoc`, `var` (`min`, `max`, `step`, `unit`, `visibility`, `public`, `private`), `expr`, `assertRule` (`<assert>`), `material` (`.prop()`), `fieldSlot`.
+- **Charts & Sketches**: `chart` (`.vec3()`, `.residual()`, `.plane()`), `chartXY`, `sketch` (`.point2d()`, `.scalar()`, `.wire()`, `.rectWire()`, `.circleWire()`, `.nurbsCurve()`, `.paramCurve()`, `.line()`, `.residual()`).
+- **Equation Objects & Regions**: `surface`, `curve` (`curve3d`), `point`, `region` (`.andGroup()`, `.orGroup()`, `.ineq()`).
+- **B-Rep, Implicit & CSG**:
+  - `brep(id, { material, region })`: `.sweep()` (`.translate()`, `.rotate()`, `.scale()`, `.twist()`, `.section()`), `.sweepExtrude()`, `.loft()` (`.section()`), `.solidExtrude()` / `.extrude()`, `.solidRevolve()` / `.revolve()`, `.fillet()`.
+  - `implicit(id, { region })`: `.domain()`, `.define()`, `.field()`.
+  - `csg(id)`: `.boolean()`, `.union()`, `.subtract()`, `.intersect()`.
+- **Patterns, Composition, Probes & Escape Hatch**: `repeat` (`.transform()`, `.translate()`, `.rotate()`, `.scale()`), `compose` (`.layer()`), `transform`, `bodyAssert`, `probe` (`volume`, `point`, `face-mean`, `face-max`, `face-min`, `face-sum`, `edge-mean`), `raw` / `raw_elements`, `exportTessellate`, `exportStep`, `exportStl`.
+
 ### 2.3 Fluent `Part` (`FluentPart`) API
 
 ```typescript
