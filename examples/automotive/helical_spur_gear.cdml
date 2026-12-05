@@ -1,0 +1,67 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<cdml version="1.0" units="mm" linear_tol="1e-7" angular_tol="1e-11">
+  <!-- Parametric Spur & Helical Transmission Gear (helix_deg=0 -> Spur, >0 -> Helical) -->
+  <defs>
+    <var id="module"    value="2.5"  min="1.0" max="6.0"  unit="mm"/>
+    <var id="teeth"     value="18"   min="10"  max="36"   unit=""/>
+    <var id="face_w"    value="16.0" min="6.0" max="45.0" unit="mm"/>
+    <var id="helix_deg" value="18.0" min="0.0" max="35.0" unit="deg"/>
+    <var id="bore_d"    value="14.0" min="5.0" max="32.0" unit="mm"/>
+
+    <expr id="r_pitch"   expr="module * teeth * 0.5"/>
+    <expr id="r_bore"    expr="bore_d * 0.5"/>
+    <expr id="helix_rad" expr="(face_w * helix_deg * PI / 180.0) / r_pitch"/>
+
+    <assert id="bore_ok" expr="(r_pitch - 1.25 * module) - r_bore - 2.0" error="bore_d exceeds gear root rim"/>
+  </defs>
+
+  <body>
+    <chart id="ch_xy">
+      <vars>
+        <vec3 id="p0" x="0" y="0" z="0" fixed="true"/>
+        <vec3 id="e1" x="1" y="0" z="0" fixed="true"/>
+        <vec3 id="e2" x="0" y="1" z="0" fixed="true"/>
+      </vars>
+    </chart>
+
+    <!-- 4-quadrant high-resolution parametric tooth profile (128 profile stations) -->
+    <sketch id="sk_gear" chart="ch_xy">
+      <wire id="w_gear_outer" closed="true" role="outer">
+        <param-curve id="c_q1" param="t" domain="0 0.25"
+          u-expr="(ref(r_pitch) + ref(module) * (-0.125 + 1.125 * 0.5 * (1.0 + cos(ref(teeth) * 2 * PI * t) / sqrt(cos(ref(teeth) * 2 * PI * t)^2 + 0.12)))) * cos(2 * PI * t)"
+          v-expr="(ref(r_pitch) + ref(module) * (-0.125 + 1.125 * 0.5 * (1.0 + cos(ref(teeth) * 2 * PI * t) / sqrt(cos(ref(teeth) * 2 * PI * t)^2 + 0.12)))) * sin(2 * PI * t)"/>
+        <param-curve id="c_q2" param="t" domain="0.25 0.5"
+          u-expr="(ref(r_pitch) + ref(module) * (-0.125 + 1.125 * 0.5 * (1.0 + cos(ref(teeth) * 2 * PI * t) / sqrt(cos(ref(teeth) * 2 * PI * t)^2 + 0.12)))) * cos(2 * PI * t)"
+          v-expr="(ref(r_pitch) + ref(module) * (-0.125 + 1.125 * 0.5 * (1.0 + cos(ref(teeth) * 2 * PI * t) / sqrt(cos(ref(teeth) * 2 * PI * t)^2 + 0.12)))) * sin(2 * PI * t)"/>
+        <param-curve id="c_q3" param="t" domain="0.5 0.75"
+          u-expr="(ref(r_pitch) + ref(module) * (-0.125 + 1.125 * 0.5 * (1.0 + cos(ref(teeth) * 2 * PI * t) / sqrt(cos(ref(teeth) * 2 * PI * t)^2 + 0.12)))) * cos(2 * PI * t)"
+          v-expr="(ref(r_pitch) + ref(module) * (-0.125 + 1.125 * 0.5 * (1.0 + cos(ref(teeth) * 2 * PI * t) / sqrt(cos(ref(teeth) * 2 * PI * t)^2 + 0.12)))) * sin(2 * PI * t)"/>
+        <param-curve id="c_q4" param="t" domain="0.75 1"
+          u-expr="(ref(r_pitch) + ref(module) * (-0.125 + 1.125 * 0.5 * (1.0 + cos(ref(teeth) * 2 * PI * t) / sqrt(cos(ref(teeth) * 2 * PI * t)^2 + 0.12)))) * cos(2 * PI * t)"
+          v-expr="(ref(r_pitch) + ref(module) * (-0.125 + 1.125 * 0.5 * (1.0 + cos(ref(teeth) * 2 * PI * t) / sqrt(cos(ref(teeth) * 2 * PI * t)^2 + 0.12)))) * sin(2 * PI * t)"/>
+      </wire>
+      <wire id="w_bore" closed="true" role="hole">
+        <param-curve id="c_bore" param="t" domain="0 1"
+          u-expr="ref(r_bore) * cos(2 * PI * t)"
+          v-expr="ref(r_bore) * sin(2 * PI * t)"/>
+      </wire>
+    </sketch>
+
+    <brep id="gear_solid">
+      <sweep id="sw_gear" sketch="sk_gear" cap-ends="true">
+        <trajectory>
+          <translate x="0" y="0" z-expr="ref(face_w) * v"/>
+          <rotate axis="0 0 1" angle-expr="ref(helix_rad) * v"/>
+        </trajectory>
+      </sweep>
+    </brep>
+
+    <probe id="gear_volume" type="volume" target="gear_solid"/>
+  </body>
+
+  <exports>
+    <tessellate target="gear_solid" chord-tol="0.02" angle-tol="0.05"/>
+    <step target="gear_solid" schema="AP214"/>
+    <stl  target="gear_solid" binary="true"/>
+  </exports>
+</cdml>

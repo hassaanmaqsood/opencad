@@ -1,0 +1,123 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<cdml version="1.0" units="mm" linear_tol="1e-7" angular_tol="1e-11">
+  <!-- Slip-On Raised-Neck Pipe Flange with 4-Bolt Pattern (Class 150 Style) -->
+  <defs>
+    <var id="flange_od" value="110.0" min="92.0" max="180.0" unit="mm"/>
+    <var id="neck_od"   value="54.0"  min="46.0" max="80.0"  unit="mm"/>
+    <var id="pipe_bore" value="28.0"  min="14.0" max="40.0"  unit="mm"/>
+    <var id="flange_t"  value="12.0" min="6.0"  max="25.0"  unit="mm"/>
+    <var id="neck_h"    value="20.0" min="6.0"  max="45.0"  unit="mm"/>
+    <var id="bolt_d"    value="10.0" min="6.0"  max="18.0"  unit="mm"/>
+
+    <expr id="r_flange" expr="flange_od * 0.5"/>
+    <expr id="r_neck"   expr="neck_od * 0.5"/>
+    <expr id="r_bore"   expr="pipe_bore * 0.5"/>
+    <expr id="bolt_pcd" expr="0.5 * (flange_od + neck_od) * 0.5"/>
+    <expr id="bolt_r"   expr="bolt_d * 0.5"/>
+
+    <assert id="neck_gt_bore"   expr="neck_od - pipe_bore - 4.0"  error="neck_od must exceed pipe_bore + 4 mm"/>
+    <assert id="flange_gt_neck" expr="flange_od - neck_od - 16.0" error="flange_od must leave bolt ring width"/>
+  </defs>
+
+  <body>
+    <chart id="ch_0">
+      <vars>
+        <vec3 id="p0" x="0" y="0" z="0" fixed="true"/>
+        <vec3 id="e1" x="1" y="0" z="0" fixed="true"/>
+        <vec3 id="e2" x="0" y="1" z="0" fixed="true"/>
+      </vars>
+    </chart>
+    <chart id="ch_step">
+      <vars>
+        <vec3 id="p0" x="0" y="0" z="ref(flange_t)" fixed="true"/>
+        <vec3 id="e1" x="1" y="0" z="0" fixed="true"/>
+        <vec3 id="e2" x="0" y="1" z="0" fixed="true"/>
+      </vars>
+    </chart>
+    <chart id="ch_top">
+      <vars>
+        <vec3 id="p0" x="0" y="0" z="ref(flange_t) + ref(neck_h)" fixed="true"/>
+        <vec3 id="e1" x="1" y="0" z="0" fixed="true"/>
+        <vec3 id="e2" x="0" y="1" z="0" fixed="true"/>
+      </vars>
+    </chart>
+
+    <sketch id="sk_base" chart="ch_0">
+      <wire id="w_out0" closed="true" role="outer">
+        <param-curve id="c_out0" param="t" domain="0 1"
+          u-expr="ref(r_flange) * cos(2*PI*t)" v-expr="ref(r_flange) * sin(2*PI*t)"/>
+      </wire>
+      <wire id="w_in0" closed="true" role="hole">
+        <param-curve id="c_in0" param="t" domain="0 1"
+          u-expr="ref(r_bore) * cos(2*PI*t)" v-expr="ref(r_bore) * sin(2*PI*t)"/>
+      </wire>
+    </sketch>
+
+    <sketch id="sk_rim" chart="ch_step">
+      <wire id="w_out1" closed="true" role="outer">
+        <param-curve id="c_out1" param="t" domain="0 1"
+          u-expr="ref(r_flange) * cos(2*PI*t)" v-expr="ref(r_flange) * sin(2*PI*t)"/>
+      </wire>
+      <wire id="w_in1" closed="true" role="hole">
+        <param-curve id="c_in1" param="t" domain="0 1"
+          u-expr="ref(r_bore) * cos(2*PI*t)" v-expr="ref(r_bore) * sin(2*PI*t)"/>
+      </wire>
+    </sketch>
+
+    <sketch id="sk_hub" chart="ch_step">
+      <wire id="w_out2" closed="true" role="outer">
+        <param-curve id="c_out2" param="t" domain="0 1"
+          u-expr="(ref(r_neck) + 4.0) * cos(2*PI*t)" v-expr="(ref(r_neck) + 4.0) * sin(2*PI*t)"/>
+      </wire>
+      <wire id="w_in2" closed="true" role="hole">
+        <param-curve id="c_in2" param="t" domain="0 1"
+          u-expr="ref(r_bore) * cos(2*PI*t)" v-expr="ref(r_bore) * sin(2*PI*t)"/>
+      </wire>
+    </sketch>
+
+    <sketch id="sk_top" chart="ch_top">
+      <wire id="w_out3" closed="true" role="outer">
+        <param-curve id="c_out3" param="t" domain="0 1"
+          u-expr="ref(r_neck) * cos(2*PI*t)" v-expr="ref(r_neck) * sin(2*PI*t)"/>
+      </wire>
+      <wire id="w_in3" closed="true" role="hole">
+        <param-curve id="c_in3" param="t" domain="0 1"
+          u-expr="ref(r_bore) * cos(2*PI*t)" v-expr="ref(r_bore) * sin(2*PI*t)"/>
+      </wire>
+    </sketch>
+
+    <brep id="solid_flange">
+      <loft id="lf_flange" continuity="G0" cap-ends="true">
+        <section v="0.00" sketch="sk_base"/>
+        <section v="0.35" sketch="sk_rim"/>
+        <section v="0.36" sketch="sk_hub"/>
+        <section v="1.00" sketch="sk_top"/>
+      </loft>
+    </brep>
+
+    <!-- 4-Bolt Pattern on +X, -X, +Y, -Y -->
+    <implicit id="bolt_circle">
+      <domain xmin="-ref(r_flange) - 2" xmax="ref(r_flange) + 2"
+              ymin="-ref(r_flange) - 2" ymax="ref(r_flange) + 2"
+              zmin="-2" zmax="ref(flange_t) + 4"
+              octree-depth="5" qef-reg="1e-4"/>
+      <def name="d_xp" expr="sqrt((x - ref(bolt_pcd))^2 + y^2) - ref(bolt_r)"/>
+      <def name="d_xm" expr="sqrt((x + ref(bolt_pcd))^2 + y^2) - ref(bolt_r)"/>
+      <def name="d_yp" expr="sqrt(x^2 + (y - ref(bolt_pcd))^2) - ref(bolt_r)"/>
+      <def name="d_ym" expr="sqrt(x^2 + (y + ref(bolt_pcd))^2) - ref(bolt_r)"/>
+      <field expr="r_union(r_union(d_xp, d_xm), r_union(d_yp, d_ym))"/>
+    </implicit>
+
+    <csg id="pipe_flange">
+      <boolean id="cut_bolts" op="subtract" left="solid_flange" right="bolt_circle"/>
+    </csg>
+
+    <probe id="flange_volume" type="volume" target="pipe_flange"/>
+  </body>
+
+  <exports>
+    <tessellate target="pipe_flange" chord-tol="0.03" angle-tol="0.06"/>
+    <step target="solid_flange" schema="AP214"/>
+    <stl  target="pipe_flange" binary="true"/>
+  </exports>
+</cdml>

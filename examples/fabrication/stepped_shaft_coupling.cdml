@@ -1,0 +1,58 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<cdml version="1.0" units="mm" linear_tol="1e-7" angular_tol="1e-11">
+  <!-- Stepped Drive Shaft & Hollow Coupling Sleeve (Revolved XZ Profile) -->
+  <defs>
+    <var id="d_seat1"    value="14.0" min="8.0"  max="30.0"  unit="mm"/>
+    <var id="d_shoulder" value="24.0" min="14.0" max="50.0"  unit="mm"/>
+    <var id="d_seat2"    value="16.0" min="8.0"  max="34.0"  unit="mm"/>
+    <var id="bore_d"     value="6.0"  min="2.0"  max="12.0"  unit="mm"/>
+    <var id="total_l"    value="70.0" min="30.0" max="140.0" unit="mm"/>
+
+    <expr id="r_bore" expr="bore_d * 0.5"/>
+    <expr id="r1"     expr="d_seat1 * 0.5"/>
+    <expr id="rs"     expr="d_shoulder * 0.5"/>
+    <expr id="r2"     expr="d_seat2 * 0.5"/>
+
+    <assert id="shoulder_gt_seat1" expr="d_shoulder - d_seat1 - 2.0" error="d_shoulder must exceed d_seat1 + 2 mm"/>
+    <assert id="seat1_gt_bore"     expr="d_seat1 - bore_d - 2.0"     error="d_seat1 must exceed bore_d + 2 mm"/>
+  </defs>
+
+  <body>
+    <chart id="ch_xz">
+      <vars>
+        <vec3 id="p0" x="0" y="0" z="0" fixed="true"/>
+        <vec3 id="e1" x="1" y="0" z="0" fixed="true"/>
+        <vec3 id="e2" x="0" y="0" z="1" fixed="true"/>
+      </vars>
+    </chart>
+
+    <sketch id="sk_shaft" chart="ch_xz">
+      <vars>
+        <point2d id="p0" u="ref(r_bore)" v="0"                 fixed="true"/>
+        <point2d id="p1" u="ref(r1)"     v="0"                 fixed="true"/>
+        <point2d id="p2" u="ref(r1)"     v="ref(total_l)*0.28" fixed="true"/>
+        <point2d id="p3" u="ref(rs)"     v="ref(total_l)*0.28" fixed="true"/>
+        <point2d id="p4" u="ref(rs)"     v="ref(total_l)*0.68" fixed="true"/>
+        <point2d id="p5" u="ref(r2)"     v="ref(total_l)*0.68" fixed="true"/>
+        <point2d id="p6" u="ref(r2)"     v="ref(total_l)"      fixed="true"/>
+        <point2d id="p7" u="ref(r_bore)" v="ref(total_l)"      fixed="true"/>
+      </vars>
+      <wire id="w_profile" closed="true" role="outer">
+        <line p0="p0" p1="p1"/><line p0="p1" p1="p2"/><line p0="p2" p1="p3"/><line p0="p3" p1="p4"/>
+        <line p0="p4" p1="p5"/><line p0="p5" p1="p6"/><line p0="p6" p1="p7"/><line p0="p7" p1="p0"/>
+      </wire>
+    </sketch>
+
+    <brep id="shaft_solid">
+      <solid_revolve sketch="sk_shaft" axis_origin="vec3(0, 0, 0)" axis_direction="vec3(0, 0, 1)" angle="360.0"/>
+    </brep>
+
+    <probe id="shaft_volume" type="volume" target="shaft_solid"/>
+  </body>
+
+  <exports>
+    <tessellate target="shaft_solid" chord-tol="0.02" angle-tol="0.05"/>
+    <step target="shaft_solid" schema="AP214"/>
+    <stl  target="shaft_solid" binary="true"/>
+  </exports>
+</cdml>

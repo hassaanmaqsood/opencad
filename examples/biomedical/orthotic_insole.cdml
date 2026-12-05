@@ -1,0 +1,75 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<cdml version="1.0" units="mm" linear_tol="1e-7" angular_tol="1e-11">
+  <!-- Custom Parametric Solid Orthotic Insole: Right/Left foot_side + Sculpted Arch & Heel Cup -->
+  <defs>
+    <var id="foot_side"   value="1.0"   min="-1.0"  max="1.0"   unit=""/>
+    <var id="foot_len"    value="250.0" min="200.0" max="295.0" unit="mm"/>
+    <var id="forefoot_w"  value="88.0"  min="68.0"  max="112.0" unit="mm"/>
+    <var id="heel_w"      value="62.0"  min="46.0"  max="80.0"  unit="mm"/>
+    <var id="base_t"      value="8.0"   min="4.0"   max="16.0"  unit="mm"/>
+    <var id="toe_taper"   value="2.5"   min="0.0"   max="6.0"   unit="mm"/>
+    <var id="arch_h"      value="10.0"  min="2.0"   max="18.0"  unit="mm"/>
+    <var id="heel_cup_h"  value="8.0"   min="2.0"   max="14.0"  unit="mm"/>
+
+    <expr id="hl"      expr="foot_len * 0.5"/>
+    <expr id="hw_max"  expr="forefoot_w * 0.55"/>
+    <expr id="z_top"   expr="base_t + arch_h + heel_cup_h"/>
+
+    <assert id="width_ok" expr="forefoot_w - heel_w - 6.0" error="forefoot_w must exceed heel_w"/>
+    <assert id="toe_ok"   expr="base_t - toe_taper - 2.0" error="base_t must exceed toe_taper + 2 mm"/>
+  </defs>
+
+  <body>
+    <chart id="ch_xy">
+      <vars>
+        <vec3 id="p0" x="0" y="0" z="0" fixed="true"/>
+        <vec3 id="e1" x="1" y="0" z="0" fixed="true"/>
+        <vec3 id="e2" x="0" y="1" z="0" fixed="true"/>
+      </vars>
+    </chart>
+
+    <!-- Asymmetric anatomical foot silhouette with foot_side=+1 (Right) / -1 (Left) while preserving CCW winding -->
+    <sketch id="sk_foot" chart="ch_xy">
+      <wire id="w_foot" closed="true" role="outer">
+        <param-curve id="c_foot" param="t" domain="0 1"
+          u-expr="ref(hl) * cos(2 * PI * t)"
+          v-expr="(0.5*(ref(heel_w)*0.5 + ref(forefoot_w)*0.5) + 0.5*(ref(forefoot_w)*0.5 - ref(heel_w)*0.5)*cos(2*PI*t) - 0.12*ref(forefoot_w)*sin(2*PI*t)^2 - 0.08*ref(forefoot_w)*0.5*(1.0 + ref(foot_side)*sin(2*PI*t))*sin(2*PI*t)^2) * sin(2 * PI * t)"/>
+      </wire>
+    </sketch>
+
+    <brep id="solid_foot_blank">
+      <sweep id="sw_foot" sketch="sk_foot" cap-ends="true">
+        <trajectory><translate x="0" y="0" z-expr="(ref(z_top) + 2.0) * v"/></trajectory>
+      </sweep>
+    </brep>
+
+    <!-- 0b10 Sculpted anatomical footbed envelope (arch support + heel cup + toe drop) -->
+    <implicit id="insole_sculpture">
+      <domain xmin="-ref(hl) - 4" xmax="ref(hl) + 4"
+              ymin="-ref(hw_max) - 4" ymax="ref(hw_max) + 4"
+              zmin="-1" zmax="ref(z_top) + 2"
+              octree-depth="5" qef-reg="1e-4"/>
+
+      <!-- Normalized longitudinal axis (-1 heel .. +1 toe) and Right(+1)/Left(-1) medial coordinate -->
+      <def name="u_n"     expr="x / ref(hl)"/>
+      <def name="y_med"   expr="y * ref(foot_side)"/>
+      <def name="d_arch"  expr="ref(arch_h) * exp(-((u_n + 0.05) * 2.8)^2) * exp(-((y_med - ref(forefoot_w)*0.22) / (ref(forefoot_w)*0.32))^2)"/>
+      <def name="d_heel"  expr="ref(heel_cup_h) * exp(-((u_n + 0.78) * 3.5)^2) * (y / (ref(heel_w)*0.5))^2"/>
+      <def name="z_surf"  expr="ref(base_t) + d_arch + d_heel - ref(toe_taper) * (0.5 * (u_n + 1.0))"/>
+      <def name="d_env"   expr="r_intersect(0.0 - z, z - z_surf)"/>
+      <field expr="d_env"/>
+    </implicit>
+
+    <csg id="orthotic_insole">
+      <boolean id="insole_cut" op="intersect" left="solid_foot_blank" right="insole_sculpture"/>
+    </csg>
+
+    <probe id="insole_volume" type="volume" target="orthotic_insole"/>
+  </body>
+
+  <exports>
+    <tessellate target="orthotic_insole" chord-tol="0.04" angle-tol="0.08"/>
+    <step target="solid_foot_blank" schema="AP214"/>
+    <stl  target="orthotic_insole" binary="true"/>
+  </exports>
+</cdml>
