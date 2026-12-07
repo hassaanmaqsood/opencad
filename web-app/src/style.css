@@ -429,8 +429,14 @@ html, body {
 .cm-scroller {
   font-family: var(--font-mono);
   overflow: auto;
+  overflow-x: auto;
   line-height: 1.55;
   padding: 4px 6px;
+}
+
+.cm-content {
+  white-space: pre;
+  min-width: max-content;
 }
 
 .cm-focused {
@@ -442,6 +448,43 @@ html, body {
   border-right: none !important;
   color: var(--ink-3) !important;
   padding-right: 6px;
+}
+
+/* CDML Linter & Autocomplete Popups */
+.cm-tooltip {
+  background: var(--paper) !important;
+  color: var(--ink) !important;
+  border: 1px solid var(--line) !important;
+  border-radius: 6px !important;
+  box-shadow: var(--shadow-dock) !important;
+  font-family: var(--font-mono) !important;
+  font-size: 11.5px !important;
+}
+
+.cm-tooltip-autocomplete > ul > li[aria-selected] {
+  background: rgba(12, 113, 228, 0.14) !important;
+  color: var(--ink) !important;
+}
+
+.cm-diagnostic {
+  padding: 6px 10px !important;
+  line-height: 1.45 !important;
+}
+
+.cm-diagnosticAction {
+  background: var(--accent, #0C71E4) !important;
+  color: #ffffff !important;
+  border: none !important;
+  border-radius: 4px !important;
+  padding: 2px 8px !important;
+  margin-left: 8px !important;
+  font-family: var(--font-mono) !important;
+  font-size: 11px !important;
+  cursor: pointer !important;
+}
+
+.cm-diagnosticAction:hover {
+  filter: brightness(1.08);
 }
 
 /* Diagnostic Details Drawer (Collapsible & Expandable) */

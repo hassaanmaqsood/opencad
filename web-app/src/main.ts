@@ -7,6 +7,7 @@ import { CadViewer } from './renderer/viewer';
 import { CadWorkerBridge } from './worker/worker_bridge';
 import { LilController } from './ui/lil_controller';
 import { getAssetUrl } from './utils/assets';
+import { autoFixCdml, createCdmlEditorExtensions } from './cdml_editor';
 import '../../packages/core-sdk/src/element';
 
 declare global {
@@ -258,6 +259,7 @@ async function initApp() {
   const statusTiming = document.getElementById('status-timing');
   const btnCollapse = document.getElementById('btn-collapse-pane');
   const btnExpand = document.getElementById('btn-expand-pane');
+  const btnFix = document.getElementById('btn-fix-code');
   const btnReset = document.getElementById('btn-reset-code');
   const btnScreenshot = document.getElementById('btn-screenshot');
   const btnCameraFit = document.getElementById('btn-camera-fit');
@@ -883,8 +885,37 @@ async function initApp() {
     { tag: tags.processingInstruction, color: 'var(--ink-3, #71717A)' },
   ]);
 
-  // Mount CodeMirror 6 in #codemirror-mount
+  // Mount CodeMirror 6 in #codemirror-mount (horizontal scroll enabled, no line wrapping)
   let editorView: EditorView | null = null;
+
+  const runAutoFix = (view: EditorView | null) => {
+    const current = view ? view.state.doc.toString() : cdmlEditor?.value ?? '';
+    const { fixed, fixCount } = autoFixCdml(current);
+    if (fixed !== current) {
+      if (view) {
+        const cursor = Math.min(view.state.selection.main.head, fixed.length);
+        isInternalSync = true;
+        view.dispatch({
+          changes: { from: 0, to: view.state.doc.length, insert: fixed },
+          selection: { anchor: cursor },
+        });
+        isInternalSync = false;
+      }
+      if (cdmlEditor) {
+        isInternalSync = true;
+        cdmlEditor.value = fixed;
+        isInternalSync = false;
+      }
+      if (statusMessage) {
+        statusMessage.textContent =
+          fixCount > 0 ? `Auto-fixed ${fixCount} issue${fixCount === 1 ? '' : 's'}` : 'Formatted CDML';
+      }
+      handleCodeChange(fixed);
+    } else if (statusMessage) {
+      statusMessage.textContent = 'CDML is clean';
+    }
+  };
+
   if (codemirrorMount) {
     editorView = new EditorView({
       doc: initialCode,
@@ -893,7 +924,7 @@ async function initApp() {
         xml(),
         openCadLightTheme,
         syntaxHighlighting(openCadLightHighlight),
-        EditorView.lineWrapping,
+        ...createCdmlEditorExtensions((view) => runAutoFix(view)),
         EditorView.updateListener.of((update) => {
           if (update.docChanged && !isInternalSync) {
             const docStr = update.state.doc.toString();
@@ -909,6 +940,13 @@ async function initApp() {
       parent: codemirrorMount,
     });
     window.__cadEditorView = editorView;
+  }
+
+  // Auto-Fix & Format Button (also bound to Ctrl/Cmd+Shift+F inside CodeMirror)
+  if (btnFix) {
+    btnFix.addEventListener('click', () => {
+      runAutoFix(editorView);
+    });
   }
 
   if (cdmlEditor) {
