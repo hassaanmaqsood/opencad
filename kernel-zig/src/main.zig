@@ -1892,6 +1892,7 @@ test {
     _ = @import("io/mod.zig");
     _ = @import("hlr/mod.zig");
     _ = @import("import/mod.zig");
+    _ = @import("cdml/mod.zig");
     _ = @import("implicit/mod.zig");
     _ = @import("solver/sketch2d.zig");
     _ = @import("solver/sketch3d.zig");
@@ -2176,6 +2177,79 @@ test "Milestone 2: External DXF import + <variant-set> + sweep evaluation" {
     try std.testing.expectEqual(@as(u32, 0), cdml_get_probe_value("vol", 3, &vol));
     // 50*30*10 - pi*25*10 = 15000 - 785.4 = ~14214.6 mm^3
     try std.testing.expect(vol > 13500.0 and vol < 14800.0);
+}
+
+test "Milestone 3: Bijective CDML-C compact syntax evaluation + STEP AP214 import" {
+    _ = cad_kernel_init();
+    defer _ = cad_kernel_deinit();
+    _ = kernel_init();
+
+    // 1. Evaluate a pure CDML-C compact document directly through cdml_eval_document
+    const cdmlc_doc =
+        \\cdml(version="1.1", units="mm") {
+        \\  defs {
+        \\    var(id="W", value="30");
+        \\    var(id="H", value="10");
+        \\    assert(id="ok", expr="W > 10", error="W too small");
+        \\  }
+        \\  body {
+        \\    sketch(id="sk", chart="XY") {
+        \\      wire(id="w", closed="true", role="outer") {
+        \\        polyline(pts="-W/2 -W/2; W/2 -W/2; W/2 W/2; -W/2 W/2");
+        \\      }
+        \\    }
+        \\    brep(id="blk") {
+        \\      sweep(id="sw", sketch="sk", cap-ends="true") {
+        \\        trajectory { translate(x="0", y="0", z-expr="H * v"); }
+        \\      }
+        \\    }
+        \\    probe(id="vol", type="volume", target="blk");
+        \\  }
+        \\}
+    ;
+    try std.testing.expectEqual(@as(u32, 0), cdml_eval_document(cdmlc_doc.ptr, cdmlc_doc.len));
+    var vol: f64 = 0.0;
+    try std.testing.expectEqual(@as(u32, 0), cdml_get_probe_value("vol", 3, &vol));
+    try std.testing.expectApproxEqAbs(@as(f64, 9000.0), vol, 1.0);
+
+    // 2. Register and import a STEP AP214 asset via <import format="step"/>
+    const step_sample =
+        \\ISO-10303-21;
+        \\HEADER;
+        \\FILE_SCHEMA(('AUTOMOTIVE_DESIGN'));
+        \\ENDSEC;
+        \\DATA;
+        \\#1 = CARTESIAN_POINT('', (0.0, 0.0, 0.0));
+        \\#2 = CARTESIAN_POINT('', (10.0, 0.0, 0.0));
+        \\#3 = CARTESIAN_POINT('', (10.0, 20.0, 0.0));
+        \\#4 = CARTESIAN_POINT('', (0.0, 20.0, 0.0));
+        \\#11 = VERTEX_POINT('', #1);
+        \\#12 = VERTEX_POINT('', #2);
+        \\#13 = VERTEX_POINT('', #3);
+        \\#14 = VERTEX_POINT('', #4);
+        \\#21 = EDGE_CURVE('', #11, #12, #99, .T.);
+        \\#22 = EDGE_CURVE('', #12, #13, #99, .T.);
+        \\#23 = EDGE_CURVE('', #13, #14, #99, .T.);
+        \\#24 = EDGE_CURVE('', #14, #11, #99, .T.);
+        \\#31 = ORIENTED_EDGE('', *, *, #21, .T.);
+        \\#32 = ORIENTED_EDGE('', *, *, #22, .T.);
+        \\#33 = ORIENTED_EDGE('', *, *, #23, .T.);
+        \\#34 = ORIENTED_EDGE('', *, *, #24, .T.);
+        \\#40 = EDGE_LOOP('', (#31, #32, #33, #34));
+        \\#41 = FACE_OUTER_BOUND('', #40, .T.);
+        \\#50 = ADVANCED_FACE('', (#41), #98, .T.);
+        \\ENDSEC;
+        \\END-ISO-10303-21;
+    ;
+    try std.testing.expectEqual(@as(u32, 0), cdml_register_asset("plate.step", 10, step_sample.ptr, step_sample.len));
+    const step_doc =
+        \\<cdml version="1.1" units="mm">
+        \\  <imports><import src="plate.step" format="step" as="s_step"/></imports>
+        \\  <body/>
+        \\</cdml>
+    ;
+    try std.testing.expectEqual(@as(u32, 0), cdml_eval_document(step_doc.ptr, step_doc.len));
+    try std.testing.expect(cdml_get_active_solid() != 0);
 }
 
 test "Wave 13 C ABI: 2D/3D sketch, datums, threads, holes, and assembly motion" {

@@ -9,6 +9,7 @@ const surface_brep = @import("../surface_brep.zig");
 const implicit_field = @import("../implicit_field.zig");
 const tess_export = @import("../tess_export.zig");
 const import_mod = @import("../import/mod.zig");
+const compact = @import("compact.zig");
 const topo_id = @import("../topo/topo_id.zig");
 const types = @import("types.zig");
 const xml = @import("xml.zig");
@@ -130,6 +131,7 @@ pub const DocumentEvaluator = struct {
 
     active_solid_h: u64 = 0,
     last_tess_solid_h: u64 = 0,
+    owned_compact_xml: ?[]u8 = null,
 
     pub fn init(allocator: std.mem.Allocator) DocumentEvaluator {
         return .{
@@ -153,6 +155,7 @@ pub const DocumentEvaluator = struct {
 
     pub fn deinit(self: *DocumentEvaluator) void {
         if (self.root_node) |r| r.deinit();
+        if (self.owned_compact_xml) |buf| self.allocator.free(buf);
         var it_sk = self.sketches.valueIterator();
         while (it_sk.next()) |sk| sk.deinit(self.allocator);
         self.sketches.deinit();
@@ -345,13 +348,26 @@ pub fn clearRegisteredImports() void {
 
 pub fn cdml_eval_document(xml_ptr: [*]const u8, xml_len: usize) u32 {
     const alloc = memory.getAllocator();
-    const xml_src = xml_ptr[0..xml_len];
+    const raw_src = xml_ptr[0..xml_len];
 
     active_diagnostic = .{ .code = types.CDML_OK };
+
+    // Transparently lower CDML-C compact syntax into canonical XML before XmlParser
+    var owned_compact: ?[]u8 = null;
+    const xml_src: []const u8 = if (compact.isCompactCdml(raw_src)) blk: {
+        const lowered = compact.compactToXml(alloc, raw_src) catch {
+            setDiagnostic(types.ERR_XML_SYNTAX, "root", "Malformed CDML-C compact syntax", 1);
+            return types.ERR_XML_SYNTAX;
+        };
+        owned_compact = lowered;
+        break :blk lowered;
+    } else raw_src;
+    errdefer if (owned_compact) |b| alloc.free(b);
 
     // 1. Parse XML syntax
     var parser = XmlParser.init(alloc, xml_src);
     const root = parser.parse() catch {
+        if (owned_compact) |b| alloc.free(b);
         setDiagnostic(types.ERR_XML_SYNTAX, "root", "Malformed XML document syntax", parser.line);
         return types.ERR_XML_SYNTAX;
     };
@@ -361,16 +377,19 @@ pub fn cdml_eval_document(xml_ptr: [*]const u8, xml_len: usize) u32 {
     if (!std.mem.eql(u8, root.tag, "cdml")) {
         setDiagnostic(types.ERR_SCHEMA_VERSION, root.tag, "Expected root element <cdml>", root.line);
         root.deinit();
+        if (owned_compact) |b| alloc.free(b);
         return types.ERR_SCHEMA_VERSION;
     }
     const ver = root.getAttr("version") orelse {
         setDiagnostic(types.ERR_SCHEMA_VERSION, "cdml", "Missing version attribute", root.line);
         root.deinit();
+        if (owned_compact) |b| alloc.free(b);
         return types.ERR_SCHEMA_VERSION;
     };
-    if (!std.mem.eql(u8, ver, "1.0")) {
-        setDiagnostic(types.ERR_SCHEMA_VERSION, "cdml", "Unsupported CDML version; expected 1.0", root.line);
+    if (!std.mem.eql(u8, ver, "1.0") and !std.mem.eql(u8, ver, "1.1")) {
+        setDiagnostic(types.ERR_SCHEMA_VERSION, "cdml", "Unsupported CDML version; expected 1.0 or 1.1", root.line);
         root.deinit();
+        if (owned_compact) |b| alloc.free(b);
         return types.ERR_SCHEMA_VERSION;
     }
 
@@ -391,6 +410,7 @@ pub fn cdml_eval_document(xml_ptr: [*]const u8, xml_len: usize) u32 {
     active_evaluator = DocumentEvaluator.init(alloc);
     var ev = &active_evaluator.?;
     ev.root_node = root;
+    ev.owned_compact_xml = owned_compact;
 
     // 4. Process <imports> (§2a)
     if (root.findChild("imports")) |imports_node| {
@@ -414,12 +434,14 @@ pub fn cdml_eval_document(xml_ptr: [*]const u8, xml_len: usize) u32 {
                 else
                     1.0;
 
-                if (std.mem.eql(u8, fmt, "stl") or std.mem.eql(u8, fmt, "obj")) {
+                if (std.mem.eql(u8, fmt, "stl") or std.mem.eql(u8, fmt, "obj") or std.mem.eql(u8, fmt, "step") or std.mem.eql(u8, fmt, "stp")) {
                     const brep_solid = (if (std.mem.eql(u8, fmt, "stl"))
                         import_mod.mesh_import.importStl(memory.persistent_allocator, 0, as_id, content.?, unit_scale)
+                    else if (std.mem.eql(u8, fmt, "obj"))
+                        import_mod.mesh_import.importObj(memory.persistent_allocator, 0, as_id, content.?, unit_scale)
                     else
-                        import_mod.mesh_import.importObj(memory.persistent_allocator, 0, as_id, content.?, unit_scale)) catch {
-                        setDiagnostic(types.ERR_XML_SYNTAX, src, "Failed to parse imported mesh asset", imp.line);
+                        import_mod.step_import.importStep(memory.persistent_allocator, 0, as_id, content.?, unit_scale)) catch {
+                        setDiagnostic(types.ERR_XML_SYNTAX, src, "Failed to parse imported 3D asset", imp.line);
                         return types.ERR_XML_SYNTAX;
                     };
                     const h = surface_brep.registerImportedBrep(brep_solid) catch {
