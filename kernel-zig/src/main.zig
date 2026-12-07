@@ -2627,17 +2627,19 @@ pub export fn hlr_project_active_svg(view_preset: u32, edge_mask: u32, include_h
         alloc.free(old);
         wasm_hlr_buf = null;
     }
-    var part_mesh = (buildActivePartEdgeMesh(alloc) catch return 1) orelse return 1;
-    defer part_mesh.deinit();
+    var segs = blk: {
+        var part_mesh = (buildActivePartEdgeMesh(alloc) catch return 1) orelse return 1;
+        defer part_mesh.deinit();
 
-    const preset: HlrMod.HlrViewPreset = switch (view_preset) {
-        0 => .front,
-        1 => .top,
-        2 => .right,
-        else => .iso,
+        const preset: HlrMod.HlrViewPreset = switch (view_preset) {
+            0 => .front,
+            1 => .top,
+            2 => .right,
+            else => .iso,
+        };
+        const mask: u8 = if (edge_mask == 0) HlrMod.EDGE_ALL_PART else @truncate(edge_mask);
+        break :blk HlrMod.computeHlr(alloc, &part_mesh, HlrMod.ViewBasis.fromPreset(preset), mask, include_hidden != 0) catch return 2;
     };
-    const mask: u8 = if (edge_mask == 0) HlrMod.EDGE_ALL_PART else @truncate(edge_mask);
-    var segs = HlrMod.computeHlr(alloc, &part_mesh, HlrMod.ViewBasis.fromPreset(preset), mask, include_hidden != 0) catch return 2;
     defer segs.deinit(alloc);
 
     wasm_hlr_buf = HlrMod.exportSvg(alloc, segs.items, 1.0) catch return 3;
@@ -2650,17 +2652,19 @@ pub export fn hlr_project_active_dxf(view_preset: u32, edge_mask: u32, include_h
         alloc.free(old);
         wasm_hlr_buf = null;
     }
-    var part_mesh = (buildActivePartEdgeMesh(alloc) catch return 1) orelse return 1;
-    defer part_mesh.deinit();
+    var segs = blk: {
+        var part_mesh = (buildActivePartEdgeMesh(alloc) catch return 1) orelse return 1;
+        defer part_mesh.deinit();
 
-    const preset: HlrMod.HlrViewPreset = switch (view_preset) {
-        0 => .front,
-        1 => .top,
-        2 => .right,
-        else => .iso,
+        const preset: HlrMod.HlrViewPreset = switch (view_preset) {
+            0 => .front,
+            1 => .top,
+            2 => .right,
+            else => .iso,
+        };
+        const mask: u8 = if (edge_mask == 0) HlrMod.EDGE_ALL_PART else @truncate(edge_mask);
+        break :blk HlrMod.computeHlr(alloc, &part_mesh, HlrMod.ViewBasis.fromPreset(preset), mask, include_hidden != 0) catch return 2;
     };
-    const mask: u8 = if (edge_mask == 0) HlrMod.EDGE_ALL_PART else @truncate(edge_mask);
-    var segs = HlrMod.computeHlr(alloc, &part_mesh, HlrMod.ViewBasis.fromPreset(preset), mask, include_hidden != 0) catch return 2;
     defer segs.deinit(alloc);
 
     wasm_hlr_buf = HlrMod.exportDxf(alloc, segs.items, 1.0) catch return 3;

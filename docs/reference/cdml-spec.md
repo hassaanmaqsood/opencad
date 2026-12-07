@@ -1455,14 +1455,15 @@ This document exercises all sections of CDML v1.0: symbolic parameters, design a
 | Section | Element | Key Attributes / Children | Purpose |
 | :--- | :--- | :--- | :--- |
 | Root | `<cdml>` | `version="1.0"`, `units`, `linear_tol`, `angular_tol` | Document root and global tolerances. |
-| `<imports>` | `<import>` | `src`, `prefix`, `select` | Parse-time namespace merge from another `.cdml` file. |
+| `<imports>` | `<import>` | `src`, `prefix`, `select`, `format`, `as`, `units`, `dpi`, `layer` | Parse-time merge from `.cdml` or external geometry (`stl`, `obj`, `svg`, `dxf`, `step`). |
 | `<defs>` | `<var>` | `id`, `value`, `min`, `max`, `step`, `unit` | User-tunable parameter (exposed as a Studio slider when `min`/`max` are set). |
+| `<defs>` | `<variant-set>` | `id`, `select`, `<variant name="..."><var .../></variant>` | Declarative discrete configuration overrides (replaces imperative `<if>`). |
 | `<defs>` | `<expr>` | `id`, `expr` | Derived scalar formula evaluated in dependency order. |
-| `<defs>` / `<body>` | `<assert>` | `id`, `expr`, `error` | Design invariant; **passes when `expr > 0`**, aborts with `ERR_ASSERT_FAILED` when `expr ≤ 0`. |
+| `<defs>` / `<body>` | `<assert>` | `id`, `expr`, `error` | Design invariant; accepts positive-definite `expr > 0` **or** natural comparisons (`W/2 gt R + 4`, `R + 4 &lt; W/2`). |
 | `<defs>` | `<material>` | `id`, `<prop name value unit/>` | Material properties referenced by `<brep material="...">`. |
 | `<defs>` | `<field-slot>` | `id`, `slot`, `semantic`, `grid-x/y/z`, `default` | External 3D scalar/vector voxel field channel (e.g., FEA stress or temperature). |
-| `<body>` | `<chart>` | `id`, `<vars><vec3/></vars>`, `<constraints><residual/></constraints>` | 3D workplane frame (`p0` origin, `e1`/`e2` basis axes). |
-| `<body>` | `<sketch>` | `id`, `chart`, `<vars>`, `<wire>`, `<constraints>` | 2D constrained profile (`<point2d>`, `<scalar>`, `<line>`, `<curve>`, `<param-curve>`). |
+| `<body>` | `<chart>` | `id`, `base="XY\|XZ\|YZ"`, `offset="ox oy oz"`, or `<vars><vec3/></vars>` | 3D workplane frame (`XY`, `XZ`, `YZ` are pre-bound globally with zero boilerplate). |
+| `<body>` | `<sketch>` | `id`, `chart`, `<vars>`, `<wire>` (`<polyline pts="..."/>`, `<line>`, `<curve>`, `<param-curve>`), `<constraints>` | 2D constrained or fixed-polygon profile. |
 | `<body>` | `<surface>`, `<curve>`, `<point>`, `<region>` | `id`, `param`, `domain`, `x/y/z-expr`, `<eq>`, `<and>`/`<or>`/`<ineq>` | Standalone analytic geometry objects and algebraic domain qualifiers. |
 | `<body>` | `<brep>` | `id`, `material`, `region`, `<sweep>`, `<loft>`, `<solid_extrude>`, `<solid_revolve>`, `<fillet>` | Exact manifold B-Rep solid constructed from sketches and trajectories. |
 | `<body>` | `<implicit>` | `id`, `region`, `<domain>`, `<def>`, `<field>` | Signed-distance / scalar-field solid ($F(x, y, z) \le 0$ is inside). |
@@ -1477,12 +1478,12 @@ All expressions compile to SSA bytecode evaluated over exact forward-mode dual n
 
 | Category | Symbols / Functions | Notes |
 | :--- | :--- | :--- |
-| **Arithmetic & Constants** | `+`, `-`, `*`, `/`, `^`, `PI` | `^` is exponentiation (`x^2`, `r^0.5`). |
-| **Elementary Math** | `sin(a)`, `cos(a)`, `exp(a)`, `log(a)`, `ln(a)`, `sqrt(a)`, `abs(a)` | Exact derivatives propagate automatically; guard `sqrt(r2 + 1e-6)` near zero to avoid singular gradients. |
-| **Smooth R-Functions (SDF)** | `abs_smooth(a, eps)`, `r_union(a, b)`, `r_intersect(a, b)` | $C^1$-smooth Rvachev booleans: `r_union(a,b) = a + b - sqrt(a² + b²)` (union for $F \le 0$); `r_intersect(a,b) = a + b + sqrt(a² + b²)` (intersection for $F \le 0$); subtract $B$ from $A$ via `r_intersect(a, -b)`. |
+| **Arithmetic & Constants** | `+`, `-`, `*`, `/`, `^`, `PI`/`pi`, `TAU`/`tau`, `E`/`e` | `^` is exponentiation (`x^2`, `r^0.5`). |
+| **Elementary Math** | `sin(a)`, `cos(a)`, `tan(a)`, `atan2(y, x)`, `exp(a)`, `log(a)`, `ln(a)`, `sqrt(a)`, `abs(a)`, `min(...)`, `max(...)`, `clamp(x, lo, hi)`, `mix(a, b, t)`/`lerp`, `smoothstep(e0, e1, x)` | Exact `Dual3` derivatives and `Interval` bounds propagate automatically; guard `sqrt(r2 + 1e-6)` near zero. |
+| **Smooth R-Functions & Folding (SDF)** | `abs_smooth(a[, eps])`, `r_union(a, b, ...)`, `r_intersect(a, b, ...)`, `r_subtract(a, b)`, `r_smooth_union(a, b, k)`, `r_smooth_intersect(a, b, k)`, `fold_tri(x, period)` | Variadic atomic `r_union`/`r_intersect` preserve monotonic octree culling; `r_smooth_union` uses strictly associative $C^\infty$ Log-Sum-Exp; `fold_tri` gives continuous unit-slope periodic folding with zero phantom walls; `abs_smooth(x)` defaults `eps = 1e-4` without bias subtraction. |
 | **Vectors** | `vec2(u, v)`, `vec3(x, y, z)`, `dot(a, b)`, `cross(a, b)`, `norm(a)` | Component access via `.x/.y/.z` or `.u/.v`. |
-| **Document & Field Refs** | `ref(id)`, `probe('id')`, `field_scalar(slot, x, y, z, default)` | `ref(id)` is optional for bare `<var>`/`<expr>` names in `<defs>`/`<implicit>`, and required when referencing prefixed imports (`ref(fs.bolt_d)`). |
-| **Predicate Variables** | `nx`, `ny`, `nz`, `tx`, `ty`, `tz`, `k_min`, `k_max`, `k_gauss`, `k_mean`, `area`, `length`, `from_id('id')` | Valid inside `edge-predicate` and `face-predicate` alongside boolean operators (`and`, `or`, `not`, `<`, `>`, `<=`, `>=`, `==`). |
+| **Document & Field Refs** | `ref(id)`, `probe('id')`, `field_scalar(slot, x, y, z, default)` | Bare `<var>`/`<expr>` names resolve directly; `ref(ns.id)` is used for prefixed imports or disambiguation. |
+| **Predicate Variables & XML-Safe Ops** | `nx`, `ny`, `nz`, `tx`, `ty`, `tz`, `k_min`, `k_max`, `k_gauss`, `k_mean`, `area`, `length`, `from_id('id')`; operators `lt`, `le`, `gt`, `ge`, `<`, `<=`, `>`, `>=`, `and`, `or` | Use `lt`/`le`/`gt`/`ge` (or `&lt;`/`&gt;` XML entities) inside XML attributes for strict W3C XML 1.0 compliance. |
 
 ### 15.3 Common Authoring Pitfalls & Best Practices
 
@@ -1492,4 +1493,5 @@ All expressions compile to SSA bytecode evaluated over exact forward-mode dual n
 4. **Declaration Order Matters in `<body>`:** Elements in `<body>` execute sequentially. If an `<implicit>` uses `probe('mean_bore_stress')`, place that `<probe>` **before** the `<implicit>` element.
 5. **Regularize `sqrt()` Near Zero:** Always write `sqrt(x^2 + y^2 + 1e-6)` instead of `sqrt(x^2 + y^2)` in implicit fields so dual-number gradients remain finite along the axis $x = y = 0$.
 6. **Balance `octree-depth` vs. Feature Size:** Depth `4` is fast for smooth organic shapes; depth `5` captures fine slots, thin walls, and TPMS lattices. Keep `<domain>` tight around the active solid (with ~1–2 mm padding) rather than oversized, because Dual Contouring resolution scales directly with domain bounds.
-7. **Why CDML Has No `<if>` / `<while>` Tags:** CDML is intentionally non-Turing-complete so every document forms a static, finite DAG that can be differentiated analytically, verified statically, and edited safely by both humans and LLMs. For algorithmic generation or conditional families, use the [Python or TypeScript CDML builders](/reference/polyglot-api) to emit clean declarative `.cdml`.
+7. **Why CDML Has No `<if>` / `<while>` Tags:** CDML is intentionally non-Turing-complete so every document forms a static, finite DAG that can be differentiated analytically, verified statically, and edited safely by both humans and LLMs. Use `<variant-set>` for discrete configurations, `<repeat>` for finite arrays, or the [Python / TypeScript CDML builders](/reference/polyglot-api) for procedural generation.
+8. **Bijective Compact Syntax (CDML-C):** OpenCAD also accepts lossless brace-delimited CDML-C (`cdml(version="1.1", units="mm") { defs { var(id="W", value="40"); } body { ... } }`), which lowers deterministically into canonical CDML XML inside `cad_core.wasm` with zero semantic drift.

@@ -328,6 +328,11 @@ pub fn computeHlr(
     const ptri = try allocator.alloc(ProjTri, mesh.tris.items.len);
     defer allocator.free(ptri);
 
+    var g_minx: f64 = 1e300;
+    var g_maxx: f64 = -1e300;
+    var g_miny: f64 = 1e300;
+    var g_maxy: f64 = -1e300;
+
     for (mesh.tris.items, 0..) |tri, t| {
         const idx = [3]u32{ tri.i0, tri.i1, tri.i2 };
         var minx: f64 = 1e300;
@@ -351,7 +356,71 @@ pub fn computeHlr(
         pt.maxy = maxy;
         pt.front = mesh.normals.items[t].dot(view.dir) > 0.0;
         ptri[t] = pt;
+        if (pt.front) {
+            if (minx < g_minx) g_minx = minx;
+            if (maxx > g_maxx) g_maxx = maxx;
+            if (miny < g_miny) g_miny = miny;
+            if (maxy > g_maxy) g_maxy = maxy;
+        }
     }
+
+    // 32x32 2D screen-space uniform grid over front-facing triangles for O(1) occlusion lookup
+    const GRID_N: usize = 32;
+    const GRID_CELLS: usize = GRID_N * GRID_N;
+    var cell_counts: [GRID_CELLS]u32 = @splat(0);
+    const span_x = @max(1e-6, g_maxx - g_minx);
+    const span_y = @max(1e-6, g_maxy - g_miny);
+    const inv_dx = @as(f64, @floatFromInt(GRID_N)) / span_x;
+    const inv_dy = @as(f64, @floatFromInt(GRID_N)) / span_y;
+
+    for (ptri) |pt| {
+        if (!pt.front) continue;
+        const cx0: usize = @intFromFloat(std.math.clamp(@floor((pt.minx - g_minx) * inv_dx), 0.0, @as(f64, @floatFromInt(GRID_N - 1))));
+        const cx1: usize = @intFromFloat(std.math.clamp(@floor((pt.maxx - g_minx) * inv_dx), 0.0, @as(f64, @floatFromInt(GRID_N - 1))));
+        const cy0: usize = @intFromFloat(std.math.clamp(@floor((pt.miny - g_miny) * inv_dy), 0.0, @as(f64, @floatFromInt(GRID_N - 1))));
+        const cy1: usize = @intFromFloat(std.math.clamp(@floor((pt.maxy - g_miny) * inv_dy), 0.0, @as(f64, @floatFromInt(GRID_N - 1))));
+        var cy = cy0;
+        while (cy <= cy1) : (cy += 1) {
+            var cx = cx0;
+            while (cx <= cx1) : (cx += 1) {
+                cell_counts[cy * GRID_N + cx] += 1;
+            }
+        }
+    }
+
+    var cell_offsets: [GRID_CELLS + 1]u32 = undefined;
+    var total_refs: u32 = 0;
+    for (0..GRID_CELLS) |c| {
+        cell_offsets[c] = total_refs;
+        total_refs += cell_counts[c];
+        cell_counts[c] = 0;
+    }
+    cell_offsets[GRID_CELLS] = total_refs;
+
+    const grid_tris = try allocator.alloc(u32, total_refs);
+    defer allocator.free(grid_tris);
+
+    for (ptri, 0..) |pt, ti| {
+        if (!pt.front) continue;
+        const cx0: usize = @intFromFloat(std.math.clamp(@floor((pt.minx - g_minx) * inv_dx), 0.0, @as(f64, @floatFromInt(GRID_N - 1))));
+        const cx1: usize = @intFromFloat(std.math.clamp(@floor((pt.maxx - g_minx) * inv_dx), 0.0, @as(f64, @floatFromInt(GRID_N - 1))));
+        const cy0: usize = @intFromFloat(std.math.clamp(@floor((pt.miny - g_miny) * inv_dy), 0.0, @as(f64, @floatFromInt(GRID_N - 1))));
+        const cy1: usize = @intFromFloat(std.math.clamp(@floor((pt.maxy - g_miny) * inv_dy), 0.0, @as(f64, @floatFromInt(GRID_N - 1))));
+        var cy = cy0;
+        while (cy <= cy1) : (cy += 1) {
+            var cx = cx0;
+            while (cx <= cx1) : (cx += 1) {
+                const cell = cy * GRID_N + cx;
+                grid_tris[cell_offsets[cell] + cell_counts[cell]] = @intCast(ti);
+                cell_counts[cell] += 1;
+            }
+        }
+    }
+
+    const tri_stamp = try allocator.alloc(u32, ptri.len);
+    defer allocator.free(tri_stamp);
+    @memset(tri_stamp, 0);
+    var cur_stamp: u32 = 0;
 
     var out: std.ArrayList(HlrSeg) = .empty;
     errdefer out.deinit(allocator);
@@ -374,26 +443,49 @@ pub fn computeHlr(
         var occ_hi: [128]f64 = undefined;
         var n_occ: usize = 0;
 
-        for (ptri, 0..) |pt, ti| {
-            const t_idx: u32 = @intCast(ti);
-            if (t_idx == edg.tri_a or t_idx == edg.tri_b) continue;
-            if (!pt.front) continue;
-            if (pt.maxx < ebminx - 1e-9 or pt.minx > ebmaxx + 1e-9) continue;
-            if (pt.maxy < ebminy - 1e-9 or pt.miny > ebmaxy + 1e-9) continue;
+        cur_stamp +%= 1;
+        if (cur_stamp == 0) {
+            @memset(tri_stamp, 0);
+            cur_stamp = 1;
+        }
 
-            var tlo: f64 = 0;
-            var thi: f64 = 0;
-            if (!clipSegmentToTri(pa.x, pa.y, pb.x, pb.y, pt, &tlo, &thi)) continue;
+        if (total_refs > 0 and ebmaxx >= g_minx - 1e-9 and ebminx <= g_maxx + 1e-9 and ebmaxy >= g_miny - 1e-9 and ebminy <= g_maxy + 1e-9) {
+            const cx0: usize = @intFromFloat(std.math.clamp(@floor((ebminx - g_minx) * inv_dx), 0.0, @as(f64, @floatFromInt(GRID_N - 1))));
+            const cx1: usize = @intFromFloat(std.math.clamp(@floor((ebmaxx - g_minx) * inv_dx), 0.0, @as(f64, @floatFromInt(GRID_N - 1))));
+            const cy0: usize = @intFromFloat(std.math.clamp(@floor((ebminy - g_miny) * inv_dy), 0.0, @as(f64, @floatFromInt(GRID_N - 1))));
+            const cy1: usize = @intFromFloat(std.math.clamp(@floor((ebmaxy - g_miny) * inv_dy), 0.0, @as(f64, @floatFromInt(GRID_N - 1))));
 
-            const tmid = 0.5 * (tlo + thi);
-            const mx = pa.x + tmid * (pb.x - pa.x);
-            const my = pa.y + tmid * (pb.y - pa.y);
-            const edge_z = pa.z + tmid * (pb.z - pa.z);
-            const tri_z = triDepthAt(pt, mx, my);
-            if (edge_z > tri_z + depth_eps and n_occ < 128) {
-                occ_lo[n_occ] = tlo;
-                occ_hi[n_occ] = thi;
-                n_occ += 1;
+            var cy = cy0;
+            while (cy <= cy1) : (cy += 1) {
+                var cx = cx0;
+                while (cx <= cx1) : (cx += 1) {
+                    const cell = cy * GRID_N + cx;
+                    const start = cell_offsets[cell];
+                    const end = cell_offsets[cell + 1];
+                    for (grid_tris[start..end]) |t_idx| {
+                        if (tri_stamp[t_idx] == cur_stamp) continue;
+                        tri_stamp[t_idx] = cur_stamp;
+                        if (t_idx == edg.tri_a or t_idx == edg.tri_b) continue;
+                        const pt = ptri[t_idx];
+                        if (pt.maxx < ebminx - 1e-9 or pt.minx > ebmaxx + 1e-9) continue;
+                        if (pt.maxy < ebminy - 1e-9 or pt.miny > ebmaxy + 1e-9) continue;
+
+                        var tlo: f64 = 0;
+                        var thi: f64 = 0;
+                        if (!clipSegmentToTri(pa.x, pa.y, pb.x, pb.y, pt, &tlo, &thi)) continue;
+
+                        const tmid = 0.5 * (tlo + thi);
+                        const mx = pa.x + tmid * (pb.x - pa.x);
+                        const my = pa.y + tmid * (pb.y - pa.y);
+                        const edge_z = pa.z + tmid * (pb.z - pa.z);
+                        const tri_z = triDepthAt(pt, mx, my);
+                        if (edge_z > tri_z + depth_eps and n_occ < 128) {
+                            occ_lo[n_occ] = tlo;
+                            occ_hi[n_occ] = thi;
+                            n_occ += 1;
+                        }
+                    }
+                }
             }
         }
 
@@ -469,6 +561,7 @@ pub fn computeHlr(
 pub fn exportSvg(allocator: std.mem.Allocator, segs: []const HlrSeg, scale: f64) ![]u8 {
     var buf: std.ArrayList(u8) = .empty;
     errdefer buf.deinit(allocator);
+    try buf.ensureTotalCapacity(allocator, 512 + segs.len * 76);
 
     var minx: f64 = 1e300;
     var maxx: f64 = -1e300;
@@ -519,6 +612,7 @@ pub fn exportSvg(allocator: std.mem.Allocator, segs: []const HlrSeg, scale: f64)
 pub fn exportDxf(allocator: std.mem.Allocator, segs: []const HlrSeg, scale: f64) ![]u8 {
     var buf: std.ArrayList(u8) = .empty;
     errdefer buf.deinit(allocator);
+    try buf.ensureTotalCapacity(allocator, 128 + segs.len * 96);
 
     try buf.appendSlice(allocator,
         \\0

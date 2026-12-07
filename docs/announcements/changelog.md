@@ -5,6 +5,10 @@ All notable changes to OpenCAD, the Zig/WASM kernel, CDML v1.0, Studio, and docu
 ## Unreleased / December 2026
 
 ### Added
+- **In-Kernel Analytical HLR, SVG/DXF Vector Export & 3D Part-Edge Extraction (`kernel-zig/src/hlr/mod.zig`):** Pure-Zig arena-backed port of `a3drlib` with $O(1)$ edge hashing, 192-bit `TopoId` $\to$ `EDGE_BREP_EXPLICIT` seam tagging (eliminating 66–80% of interior mesh diagonals while recovering $G^1$ tangent fillet seams), and explicit `edge_mask` + `include_hidden` toggles (`hlr_project_active_svg`, `hlr_project_active_dxf`, `hlr_extract_part_edges`).
+- **CDML v1.1 Ergonomics & Bijective Compact Syntax (`CDML-C`):** Pre-bound `XY`/`XZ`/`YZ` datum frames, shorthand `<chart base="..." offset="..."/>`, inline `<polyline pts="..."/>`, natural comparison `<assert>` + XML-safe `lt`/`le`/`gt`/`ge` operators, XML 1.0 entity decoding, `<variant-set>`, hardened `autodiff.zig` intrinsics (`r_subtract`, variadic `r_union`/`r_intersect`, associative $C^\infty$ `r_smooth_union`/`r_smooth_intersect`, continuous `fold_tri`, `min`/`max`/`clamp`/`mix`/`smoothstep`/`tan`/`atan2`, `pi`/`tau`/`e`, 1-arg `abs_smooth`), and transparent `CDML-C` lowering (`kernel-zig/src/cdml/compact.zig`).
+- **External Geometry Importers (`kernel-zig/src/import/`):** Unified binary asset bridge (`cdml_register_asset`) + `<import format="stl|obj|svg|dxf|step" as="..."/>` covering Binary/ASCII STL, Wavefront OBJ (with Generalized Winding Numbers & Meyer discrete curvature), SVG/DXF 2D profiles (with explicit `units`/`dpi`/`layer`), and ISO 10303-21 STEP AP214 B-Rep ingestion.
+- **Core Hygiene:** Archived non-core Wave 7/8 prototypes (`fea_flexure`, `sheetmetal`, legacy `cam_hlr` stubs) into `archive/zig-modules/` and moved `stl_io`/`threemf`/`section` into `kernel-zig/src/io/`.
 - **22-Model Parametric CDML Examples Suite** across 6 domains (`fabrication`, `biomedical`, `aerospace`, `automotive`, `materials`, `textile`), replacing the legacy static example archive.
 - **Single-pass `Dual3` forward-mode AD** (`evalGrad3`) and `.Pow` fast-paths in `kernel-zig/src/autodiff.zig`.
 - **Lazy `BrepBvh` AABB tree** on `BRepSolid` in `kernel-zig/src/surface_brep.zig` for $O(\log N)$ CSG point-in-mesh and box-straddle queries.
@@ -21,6 +25,9 @@ All notable changes to OpenCAD, the Zig/WASM kernel, CDML v1.0, Studio, and docu
 - **Curved-Hole Wedge Flaps:** Guarded `recoverSubVoxelSharpEdges` with unpolished 2-plane error and local normal-discontinuity checks so smooth cylindrical bores no longer split into inward flaps.
 - **Comb Thin-Slot Sampling:** 4× anisotropic tiling ensures all 11 warp dent slots in `loom_heddle_comb_jig.cdml` generate complete vertical walls.
 - **Documentation Image Links:** Fixed malformed Markdown image links in [Mathematical Foundations](/guide/math-foundations).
+
+### Known Issues
+- **Hybrid CSG Hairline & Needle Artifacts:** Subtracting `<implicit>` holes/slots from coarse `<brep>` faces still leaves non-conformal T-junction boundary edges and occasional needle/sliver triangles around cut collars (visible when zoomed in inside Studio WebGL and as hairline spikes in `a3drlib` HLR SVG/PNG renders). Pure `<brep>` models are unaffected; tracked in Roadmap Track 1.
 
 ---
 
