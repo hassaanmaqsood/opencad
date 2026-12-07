@@ -7,7 +7,7 @@ Release highlights, kernel milestones, and ecosystem updates for OpenCAD. For a 
 ## 22-Model Parametric CDML Suite & 5–15× Implicit/CSG Speedup
 *December 2026*
 
-We replaced the legacy 1,000-file static example dump with **22 concise, self-contained parametric `.cdml` models** spanning Fabrication, Biomedical, Aerospace, Automotive, Materials (TPMS), and Textile domains—every model has live `<var>` sliders, `<probe>` telemetry, and zero baked meshes.
+We curated **22 concise, self-contained parametric `.cdml` models** spanning Fabrication, Biomedical, Aerospace, Automotive, Materials (TPMS), and Textile domains—every model has live `<var>` sliders, `<probe>` telemetry, and zero baked meshes.
 
 Alongside the catalog rewrite, we shipped major kernel improvements:
 - **Single-pass `Dual3` automatic differentiation** and `.Pow` fast-paths in `autodiff.zig`.

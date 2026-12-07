@@ -221,36 +221,31 @@ Download `opencad-portable.html` from the release page. Double-click the file to
 ```
 ┌─────────────────────────────────────────────────────────────────────────────┐
 │                             OpenCAD Roadmap                                 │
-├─────────────────────┬─────────────────────┬─────────────────────────────────┤
-│ Track 1: Scripting  │ Track 2: 2D Vector  │ Track 3: Section Views          │
-│ • Control structures│ • Software renderer │ • CDML section plane tag        │
-│ • Loops & functions │ • SVG & DXF export  │ • 3D viewport clipping gizmo    │
-├─────────────────────┴─────────────────────┼─────────────────────────────────┤
-│ Track 4: Interactive Documentation        │ Track 5: Software Integration   │
-│ • Live code examples with WebGL preview   │ • Blender addon                 │
-│ • Step-by-step CAD tutorials              │ • FreeCAD and KiCad workflows   │
-└───────────────────────────────────────────┴─────────────────────────────────┘
+├─────────────────────────────────────┬───────────────────────────────────────┤
+│ Track 1: 2D Vector & HLR            │ Track 2: Section Views                │
+│ • Software renderer                 │ • CDML section plane tag              │
+│ • SVG & DXF export                  │ • 3D viewport clipping gizmo          │
+├─────────────────────────────────────┼───────────────────────────────────────┤
+│ Track 3: Interactive Documentation  │ Track 4: Software Integration         │
+│ • Live code examples with WebGL     │ • Blender addon                       │
+│ • Step-by-step CAD tutorials        │ • FreeCAD and KiCad workflows         │
+└─────────────────────────────────────┴───────────────────────────────────────┘
 ```
 
-### Track 1: Procedural CDML Scripting
-- Add procedural elements to CDML: `<for>`, `<while>`, `<if>`, and `<else>`.
-- Support user-defined functions and reusable macros.
-- Generate repeating mechanical patterns such as gear teeth, heat sinks, and lattices.
-
-### Track 2: 2D Software Renderer and Vector Export
+### Track 1: 2D Software Renderer and Vector Export
 - Build an in-kernel 2D software rasterizer for test snapshot generation without a GPU.
 - Export SVG files with semantic line classes for visible edges, hidden edges, and centerlines.
 - Export DXF files for manufacturing with separate layers for geometry, dimensions, and annotations.
 
-### Track 3: Dynamic Section Views
+### Track 2: Dynamic Section Views
 - Add a `<section-view>` element to CDML to define cutting planes in technical drawings.
 - Add an interactive 3D clipping tool in the web studio to inspect interior geometry.
 
-### Track 4: Interactive Documentation
+### Track 3: Interactive Documentation
 - Build a documentation website with live code blocks and interactive WebGL viewports.
 - Publish guides on constraint optimization, kinematic sweeps, and export formats.
 
-### Track 5: 3D Software Integration
+### Track 4: 3D Software Integration
 - Develop a Blender addon to import CDML models into Geometry Nodes.
 - Develop a FreeCAD workbench to import CDML models into standard feature trees.
 - Build an exchange tool for KiCad to generate 3D enclosures from circuit board outline files.

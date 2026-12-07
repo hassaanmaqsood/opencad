@@ -5,7 +5,7 @@ All notable changes to OpenCAD, the Zig/WASM kernel, CDML v1.0, Studio, and docu
 ## Unreleased / December 2026
 
 ### Added
-- **22-Model Parametric CDML Examples Suite** across 6 domains (`fabrication`, `biomedical`, `aerospace`, `automotive`, `materials`, `textile`), replacing the legacy 1,000-file static library.
+- **22-Model Parametric CDML Examples Suite** across 6 domains (`fabrication`, `biomedical`, `aerospace`, `automotive`, `materials`, `textile`), replacing the legacy static example archive.
 - **Single-pass `Dual3` forward-mode AD** (`evalGrad3`) and `.Pow` fast-paths in `kernel-zig/src/autodiff.zig`.
 - **Lazy `BrepBvh` AABB tree** on `BRepSolid` in `kernel-zig/src/surface_brep.zig` for $O(\log N)$ CSG point-in-mesh and box-straddle queries.
 - **Pre-compile kernel configuration** via `opencad.config.json` (`default_octree_depth`, `max_anisotropic_axis_multiplier`, `max_anisotropic_grid_cells`, QEF/sliver/STEP tolerances, viewport crease angle, WASM memory pages) with compile-time fail-safe bounds.

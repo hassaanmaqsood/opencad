@@ -336,7 +336,7 @@ In [test_canary_extension.mjs](https://github.com/hassaanmaqsood/opencad/blob/ma
 
 ## 7. Where It Still Hurts (Current Experimental Limits)
 
-The 9 verification gates in [verify_gates.sh](https://github.com/hassaanmaqsood/opencad/blob/main/scripts/verify_gates.sh) and 199 native Zig unit tests pass with zero memory leaks. In addition, [test_1000_models.mjs](https://github.com/hassaanmaqsood/opencad/blob/main/scripts/test_1000_models.mjs) tests over 1,000 CDML models. Even so, five areas remain experimental in the current codebase:
+The 9 verification gates in [verify_gates.sh](https://github.com/hassaanmaqsood/opencad/blob/main/scripts/verify_gates.sh), 199 native Zig unit tests, and the curated 22-model parametric CDML examples suite pass with zero memory leaks. Even so, five areas remain experimental in the current codebase:
 
 1. **Nonlinear Constraint Solver Sensitivity:** The Householder QR and Levenberg-Marquardt solver in [constraint_sys.zig](https://github.com/hassaanmaqsood/opencad/blob/main/kernel-zig/src/constraint_sys.zig) handles orthogonal profiles and convex shapes well. However, sketches with over-constrained dimensions or near-collinear tangent lines can still fail to converge.
 2. **Coplanar CSG Booleans and Hybrid Collar Seams:** The kernel subdivides straddling triangles with a signed collar (`collar_tol = 1e-6` in [surface_brep.zig](https://github.com/hassaanmaqsood/opencad/blob/main/kernel-zig/src/surface_brep.zig)). This step cleans up transverse intersections such as cylindrical bores through lattices. However, coplanar faces and grazing tangent contacts can still produce sliver triangles or mesh seam errors.
@@ -346,13 +346,12 @@ The 9 verification gates in [verify_gates.sh](https://github.com/hassaanmaqsood/
 
 ## 8. What Is Next
 
-The current roadmap in [README.md](https://github.com/hassaanmaqsood/opencad/blob/main/README.md) focuses on five engineering tracks:
+The current roadmap in [README.md](https://github.com/hassaanmaqsood/opencad/blob/main/README.md) focuses on four engineering tracks:
 
-1. **Procedural CDML Scripting:** Add `<for>`, `<while>`, `<if>`, `<else>`, and reusable macros so CDML becomes Turing-complete for gear teeth, heat sinks, and parametric arrays.
-2. **In-Kernel 2D Software Renderer and Vector Export:** Finish the 2D hidden-line projection pipeline in [kernel-zig/src/cam_hlr](https://github.com/hassaanmaqsood/opencad/tree/main/kernel-zig/src/cam_hlr) to render headless test snapshots. This pipeline will also export SVG and DXF drawings with visible, hidden, and centerline layers.
-3. **Dynamic Section Views:** Add a `<section-view>` tag in CDML and an interactive 3D section-clipping plane in [web-app](https://github.com/hassaanmaqsood/opencad/tree/main/web-app).
-4. **Interactive Documentation:** Build an MDN-style reference guide where every CDML element and mathematical operator runs live inside an embedded `<opencad-viewer>` component ([element.ts](https://github.com/hassaanmaqsood/opencad/blob/main/packages/core-sdk/src/element.ts)).
-5. **Desktop 3D Software Integration:** Build plugins to bring CDML models directly into Blender Geometry Nodes, FreeCAD feature trees, and KiCad enclosure workflows.
+1. **In-Kernel 2D Software Renderer and Vector Export:** Finish the 2D hidden-line projection pipeline in [kernel-zig/src/cam_hlr](https://github.com/hassaanmaqsood/opencad/tree/main/kernel-zig/src/cam_hlr) to render headless test snapshots. This pipeline will also export SVG and DXF drawings with visible, hidden, and centerline layers.
+2. **Dynamic Section Views:** Add a `<section-view>` tag in CDML and an interactive 3D section-clipping plane in [web-app](https://github.com/hassaanmaqsood/opencad/tree/main/web-app).
+3. **Interactive Documentation:** Build an MDN-style reference guide where every CDML element and mathematical operator runs live inside an embedded `<opencad-viewer>` component ([element.ts](https://github.com/hassaanmaqsood/opencad/blob/main/packages/core-sdk/src/element.ts)).
+4. **Desktop 3D Software Integration:** Build plugins to bring CDML models directly into Blender Geometry Nodes, FreeCAD feature trees, and KiCad enclosure workflows.
 
 You can inspect the code, run the verification gates, or test the studio in your browser:
 

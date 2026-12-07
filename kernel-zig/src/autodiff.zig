@@ -164,6 +164,48 @@ pub const Dual = struct {
         };
     }
 
+    /// Shifted Log-Sum-Exp smooth union: C-infinity, strictly associative, strictly monotonic.
+    pub fn rSmoothUnion(u: Dual, v: Dual, k: Dual) Dual {
+        if (k.val <= 1e-15) {
+            return if (u.val <= v.val) u else v;
+        }
+        const m = @min(u.val, v.val);
+        const du = u.val - m;
+        const dv = v.val - m;
+        const ea = @exp(-du / k.val);
+        const eb = @exp(-dv / k.val);
+        const sum = ea + eb;
+        const lse = @log(sum);
+        const val = m - k.val * lse;
+        const wa = ea / sum;
+        const wb = eb / sum;
+        const dk = -lse - (du * wa + dv * wb) / k.val;
+        return .{
+            .val = val,
+            .der = wa * u.der + wb * v.der + dk * k.der,
+            .depends_on_seed = u.depends_on_seed or v.depends_on_seed or k.depends_on_seed,
+        };
+    }
+
+    pub fn rSmoothIntersect(u: Dual, v: Dual, k: Dual) Dual {
+        return u.neg().rSmoothUnion(v.neg(), k).neg();
+    }
+
+    /// Continuous C0 triangle-wave spatial folding with period p > 0 and unit slope |df/dx| = 1.
+    pub fn foldTri(u: Dual, p: Dual) Dual {
+        const pv = @abs(p.val);
+        if (pv <= 1e-15) return Dual.constant(0.0);
+        const q = (u.val + 0.5 * pv) / pv;
+        const r = (q - @floor(q)) * pv - 0.5 * pv;
+        const val = @abs(r);
+        const sgn: f64 = if (r > 0.0) 1.0 else if (r < 0.0) -1.0 else 0.0;
+        return .{
+            .val = val,
+            .der = sgn * u.der,
+            .depends_on_seed = u.depends_on_seed or p.depends_on_seed,
+        };
+    }
+
     pub fn pow(a: Dual, b: Dual) Dual {
         const p = b.val;
         if (@abs(b.der) <= 1e-16 and !b.depends_on_seed) {
@@ -432,6 +474,52 @@ pub const Dual3 = struct {
         };
     }
 
+    /// Shifted Log-Sum-Exp smooth union: C-infinity, strictly associative, strictly monotonic.
+    pub inline fn rSmoothUnion(u: Dual3, v: Dual3, k: Dual3) Dual3 {
+        if (k.val <= 1e-15) {
+            return if (u.val <= v.val) u else v;
+        }
+        const m = @min(u.val, v.val);
+        const du = u.val - m;
+        const dv = v.val - m;
+        const ea = @exp(-du / k.val);
+        const eb = @exp(-dv / k.val);
+        const sum = ea + eb;
+        const lse = @log(sum);
+        const val = m - k.val * lse;
+        const wa = ea / sum;
+        const wb = eb / sum;
+        const dk = -lse - (du * wa + dv * wb) / k.val;
+        return .{
+            .val = val,
+            .dx = wa * u.dx + wb * v.dx + dk * k.dx,
+            .dy = wa * u.dy + wb * v.dy + dk * k.dy,
+            .dz = wa * u.dz + wb * v.dz + dk * k.dz,
+            .depends_on_seed = u.depends_on_seed or v.depends_on_seed or k.depends_on_seed,
+        };
+    }
+
+    pub inline fn rSmoothIntersect(u: Dual3, v: Dual3, k: Dual3) Dual3 {
+        return u.neg().rSmoothUnion(v.neg(), k).neg();
+    }
+
+    /// Continuous C0 triangle-wave spatial folding with period p > 0 and unit slope |df/dx| = 1.
+    pub inline fn foldTri(u: Dual3, p: Dual3) Dual3 {
+        const pv = @abs(p.val);
+        if (pv <= 1e-15) return Dual3.constant(0.0);
+        const q = (u.val + 0.5 * pv) / pv;
+        const r = (q - @floor(q)) * pv - 0.5 * pv;
+        const val = @abs(r);
+        const sgn: f64 = if (r > 0.0) 1.0 else if (r < 0.0) -1.0 else 0.0;
+        return .{
+            .val = val,
+            .dx = sgn * u.dx,
+            .dy = sgn * u.dy,
+            .dz = sgn * u.dz,
+            .depends_on_seed = u.depends_on_seed or p.depends_on_seed,
+        };
+    }
+
     pub inline fn pow(a: Dual3, b: Dual3) Dual3 {
         const p = b.val;
         if (@abs(b.dx) <= 1e-16 and @abs(b.dy) <= 1e-16 and @abs(b.dz) <= 1e-16 and !b.depends_on_seed) {
@@ -557,6 +645,53 @@ pub const Interval = struct {
         // r_intersect(u, v) = u + v + sqrt(u^2 + v^2) is monotonically non-decreasing in u and v
         const lo = u.min + v.min + @sqrt(u.min * u.min + v.min * v.min);
         const hi = u.max + v.max + @sqrt(u.max * u.max + v.max * v.max);
+        return init(lo, hi);
+    }
+
+    fn sminScalar(a: f64, b: f64, k: f64) f64 {
+        if (k <= 1e-15) return @min(a, b);
+        const m = @min(a, b);
+        return m - k * @log(@exp(-(a - m) / k) + @exp(-(b - m) / k));
+    }
+
+    pub fn rSmoothUnion(u: Interval, v: Interval, k: Interval) Interval {
+        // Strictly increasing in (u, v), non-increasing in k >= 0
+        const k_lo = @max(0.0, k.min);
+        const k_hi = @max(0.0, k.max);
+        return init(sminScalar(u.min, v.min, k_hi), sminScalar(u.max, v.max, k_lo));
+    }
+
+    pub fn neg(a: Interval) Interval {
+        return .{ .min = -a.max, .max = -a.min };
+    }
+
+    pub fn rSmoothIntersect(u: Interval, v: Interval, k: Interval) Interval {
+        return u.neg().rSmoothUnion(v.neg(), k).neg();
+    }
+
+    fn foldTriScalar(x: f64, p: f64) f64 {
+        const q = (x + 0.5 * p) / p;
+        const r = (q - @floor(q)) * p - 0.5 * p;
+        return @abs(r);
+    }
+
+    pub fn foldTri(u: Interval, p: Interval) Interval {
+        const p_hi = @max(@abs(p.min), @abs(p.max));
+        if (p_hi <= 1e-15) return init(0.0, 0.0);
+        if (p.min <= 1e-15 or p.max - p.min > 1e-12 or u.max - u.min >= p.min) {
+            return init(0.0, 0.5 * p_hi);
+        }
+        const pv = p.min;
+        const f0 = foldTriScalar(u.min, pv);
+        const f1 = foldTriScalar(u.max, pv);
+        var lo = @min(f0, f1);
+        var hi = @max(f0, f1);
+        // Check if an integer multiple k*pv (minimum 0) lies in [u.min, u.max]
+        const k_zero = @ceil(u.min / pv);
+        if (k_zero * pv <= u.max) lo = 0.0;
+        // Check if a half-integer (k + 0.5)*pv (maximum pv/2) lies in [u.min, u.max]
+        const k_peak = @ceil((u.min - 0.5 * pv) / pv);
+        if ((k_peak + 0.5) * pv <= u.max) hi = 0.5 * pv;
         return init(lo, hi);
     }
 
@@ -982,6 +1117,11 @@ pub const OpCode = enum(u8) {
     Gt = 0x33,
     And = 0x34,
     Or = 0x35,
+    Le = 0x36,
+    Ge = 0x37,
+    RSmoothUnion = 0x38,
+    RSmoothIntersect = 0x39,
+    FoldTri = 0x3A,
     FieldSample = 0x40,
     Probe = 0x41,
     FromId = 0x42,
@@ -1008,6 +1148,11 @@ pub const Instruction = union(OpCode) {
     Gt: void,
     And: void,
     Or: void,
+    Le: void,
+    Ge: void,
+    RSmoothUnion: void,
+    RSmoothIntersect: void,
+    FoldTri: void,
     FieldSample: u32,
     Probe: []const u8,
     FromId: u64,
@@ -1139,6 +1284,34 @@ pub const Expression = struct {
                     sp -= 1;
                     stack[sp - 1] = if (stack[sp - 1] > stack[sp]) 1.0 else 0.0;
                 },
+                .Le => {
+                    sp -= 1;
+                    stack[sp - 1] = if (stack[sp - 1] <= stack[sp]) 1.0 else 0.0;
+                },
+                .Ge => {
+                    sp -= 1;
+                    stack[sp - 1] = if (stack[sp - 1] >= stack[sp]) 1.0 else 0.0;
+                },
+                .RSmoothUnion => {
+                    const k = stack[sp - 1];
+                    const v = stack[sp - 2];
+                    const u = stack[sp - 3];
+                    sp -= 2;
+                    stack[sp - 1] = Interval.sminScalar(u, v, k);
+                },
+                .RSmoothIntersect => {
+                    const k = stack[sp - 1];
+                    const v = stack[sp - 2];
+                    const u = stack[sp - 3];
+                    sp -= 2;
+                    stack[sp - 1] = -Interval.sminScalar(-u, -v, k);
+                },
+                .FoldTri => {
+                    sp -= 1;
+                    const p = @abs(stack[sp]);
+                    const u = stack[sp - 1];
+                    stack[sp - 1] = if (p > 1e-15) Interval.foldTriScalar(u, p) else 0.0;
+                },
                 .And => {
                     sp -= 1;
                     stack[sp - 1] = if (stack[sp - 1] != 0.0 and stack[sp] != 0.0) 1.0 else 0.0;
@@ -1246,6 +1419,34 @@ pub const Expression = struct {
                     sp -= 1;
                     const v: f64 = if (stack[sp - 1].val > stack[sp].val) 1.0 else 0.0;
                     stack[sp - 1] = Dual.constant(v);
+                },
+                .Le => {
+                    sp -= 1;
+                    const v: f64 = if (stack[sp - 1].val <= stack[sp].val) 1.0 else 0.0;
+                    stack[sp - 1] = Dual.constant(v);
+                },
+                .Ge => {
+                    sp -= 1;
+                    const v: f64 = if (stack[sp - 1].val >= stack[sp].val) 1.0 else 0.0;
+                    stack[sp - 1] = Dual.constant(v);
+                },
+                .RSmoothUnion => {
+                    const k = stack[sp - 1];
+                    const v = stack[sp - 2];
+                    const u = stack[sp - 3];
+                    sp -= 2;
+                    stack[sp - 1] = u.rSmoothUnion(v, k);
+                },
+                .RSmoothIntersect => {
+                    const k = stack[sp - 1];
+                    const v = stack[sp - 2];
+                    const u = stack[sp - 3];
+                    sp -= 2;
+                    stack[sp - 1] = u.rSmoothIntersect(v, k);
+                },
+                .FoldTri => {
+                    sp -= 1;
+                    stack[sp - 1] = stack[sp - 1].foldTri(stack[sp]);
                 },
                 .And => {
                     sp -= 1;
@@ -1361,6 +1562,34 @@ pub const Expression = struct {
                     sp -= 1;
                     const v: f64 = if (stack[sp - 1].val > stack[sp].val) 1.0 else 0.0;
                     stack[sp - 1] = Dual3.constant(v);
+                },
+                .Le => {
+                    sp -= 1;
+                    const v: f64 = if (stack[sp - 1].val <= stack[sp].val) 1.0 else 0.0;
+                    stack[sp - 1] = Dual3.constant(v);
+                },
+                .Ge => {
+                    sp -= 1;
+                    const v: f64 = if (stack[sp - 1].val >= stack[sp].val) 1.0 else 0.0;
+                    stack[sp - 1] = Dual3.constant(v);
+                },
+                .RSmoothUnion => {
+                    const k = stack[sp - 1];
+                    const v = stack[sp - 2];
+                    const u = stack[sp - 3];
+                    sp -= 2;
+                    stack[sp - 1] = u.rSmoothUnion(v, k);
+                },
+                .RSmoothIntersect => {
+                    const k = stack[sp - 1];
+                    const v = stack[sp - 2];
+                    const u = stack[sp - 3];
+                    sp -= 2;
+                    stack[sp - 1] = u.rSmoothIntersect(v, k);
+                },
+                .FoldTri => {
+                    sp -= 1;
+                    stack[sp - 1] = stack[sp - 1].foldTri(stack[sp]);
                 },
                 .And => {
                     sp -= 1;
@@ -1522,7 +1751,25 @@ pub const Expression = struct {
                     sp -= 1;
                     stack[sp - 1] = stack[sp - 1].rIntersect(stack[sp]);
                 },
-                .Lt, .Gt, .And, .Or => {
+                .RSmoothUnion => {
+                    const k = stack[sp - 1];
+                    const v = stack[sp - 2];
+                    const u = stack[sp - 3];
+                    sp -= 2;
+                    stack[sp - 1] = u.rSmoothUnion(v, k);
+                },
+                .RSmoothIntersect => {
+                    const k = stack[sp - 1];
+                    const v = stack[sp - 2];
+                    const u = stack[sp - 3];
+                    sp -= 2;
+                    stack[sp - 1] = u.rSmoothIntersect(v, k);
+                },
+                .FoldTri => {
+                    sp -= 1;
+                    stack[sp - 1] = stack[sp - 1].foldTri(stack[sp]);
+                },
+                .Lt, .Gt, .Le, .Ge, .And, .Or => {
                     sp -= 1;
                     stack[sp - 1] = Interval.init(0.0, 1.0);
                 },
@@ -1721,14 +1968,35 @@ const Parser = struct {
         errdefer left.deinit(self.allocator);
 
         while (true) {
-            const c = self.peekChar() orelse break;
-            if (c == '<' or c == '>') {
-                if (self.context != .predicate) return error.ErrExprContext;
+            self.skipWhitespace();
+            var op_opt: ?Instruction = null;
+            if (self.pos + 1 < self.text.len and self.text[self.pos] == '<' and self.text[self.pos + 1] == '=') {
+                self.pos += 2;
+                op_opt = .Le;
+            } else if (self.pos + 1 < self.text.len and self.text[self.pos] == '>' and self.text[self.pos + 1] == '=') {
+                self.pos += 2;
+                op_opt = .Ge;
+            } else if (self.pos < self.text.len and self.text[self.pos] == '<') {
                 self.pos += 1;
+                op_opt = .Lt;
+            } else if (self.pos < self.text.len and self.text[self.pos] == '>') {
+                self.pos += 1;
+                op_opt = .Gt;
+            } else if (self.matchKeyword("le")) {
+                op_opt = .Le;
+            } else if (self.matchKeyword("ge")) {
+                op_opt = .Ge;
+            } else if (self.matchKeyword("lt")) {
+                op_opt = .Lt;
+            } else if (self.matchKeyword("gt")) {
+                op_opt = .Gt;
+            }
+
+            if (op_opt) |op| {
+                if (self.context != .predicate) return error.ErrExprContext;
                 var right = try self.parseAdd();
                 defer right.deinit(self.allocator);
                 if (left != .scalar or right != .scalar) return error.SyntaxError;
-                const op: Instruction = if (c == '<') .Lt else .Gt;
                 const combined = try combineBinaryScalar(&left.scalar, &right.scalar, op, self.allocator);
                 left.deinit(self.allocator);
                 left = .{ .scalar = combined };
@@ -2404,16 +2672,80 @@ const Parser = struct {
                     return .{ .scalar = out };
                 }
 
-                // 2-argument scalar functions
-                if (std.mem.eql(u8, name, "abs_smooth") or std.mem.eql(u8, name, "r_union") or std.mem.eql(u8, name, "r_intersect")) {
+                // abs_smooth(x) [default eps=1e-4] or abs_smooth(x, eps) — preserves sqrt(x^2 + eps^2)
+                if (std.mem.eql(u8, name, "abs_smooth")) {
+                    if (args.items.len == 1 and args.items[0] == .scalar) {
+                        var out = try cloneInstList(&args.items[0].scalar, self.allocator);
+                        errdefer freeInstList(&out, self.allocator);
+                        try out.append(self.allocator, .{ .Const = 1e-4 });
+                        try out.append(self.allocator, .AbsSmooth);
+                        return .{ .scalar = out };
+                    }
+                    if (args.items.len == 2 and args.items[0] == .scalar and args.items[1] == .scalar) {
+                        const out = try combineBinaryScalar(&args.items[0].scalar, &args.items[1].scalar, .AbsSmooth, self.allocator);
+                        return .{ .scalar = out };
+                    }
+                    return error.SyntaxError;
+                }
+
+                // Variadic atomic R-functions (never expanded into primitive SSA ops -> preserves monotonic Interval culling)
+                if (std.mem.eql(u8, name, "r_union") or std.mem.eql(u8, name, "r_intersect")) {
+                    if (args.items.len < 2) return error.SyntaxError;
+                    for (args.items) |arg| {
+                        if (arg != .scalar) return error.SyntaxError;
+                    }
+                    const op: Instruction = if (std.mem.eql(u8, name, "r_union")) .RUnion else .RIntersect;
+                    var out = try cloneInstList(&args.items[0].scalar, self.allocator);
+                    errdefer freeInstList(&out, self.allocator);
+                    for (args.items[1..]) |arg| {
+                        var rhs = try cloneInstList(&arg.scalar, self.allocator);
+                        errdefer freeInstList(&rhs, self.allocator);
+                        try out.appendSlice(self.allocator, rhs.items);
+                        rhs.deinit(self.allocator);
+                        try out.append(self.allocator, op);
+                    }
+                    return .{ .scalar = out };
+                }
+
+                // r_subtract(a, b) == r_intersect(a, -b) using atomic .RIntersect
+                if (std.mem.eql(u8, name, "r_subtract")) {
                     if (args.items.len != 2 or args.items[0] != .scalar or args.items[1] != .scalar) return error.SyntaxError;
-                    const op: Instruction = if (std.mem.eql(u8, name, "abs_smooth"))
-                        .AbsSmooth
-                    else if (std.mem.eql(u8, name, "r_union"))
-                        .RUnion
-                    else
-                        .RIntersect;
-                    const out = try combineBinaryScalar(&args.items[0].scalar, &args.items[1].scalar, op, self.allocator);
+                    var out = try cloneInstList(&args.items[0].scalar, self.allocator);
+                    errdefer freeInstList(&out, self.allocator);
+                    var rhs = try cloneInstList(&args.items[1].scalar, self.allocator);
+                    errdefer freeInstList(&rhs, self.allocator);
+                    try out.appendSlice(self.allocator, rhs.items);
+                    rhs.deinit(self.allocator);
+                    try out.append(self.allocator, .{ .Const = -1.0 });
+                    try out.append(self.allocator, .Mul);
+                    try out.append(self.allocator, .RIntersect);
+                    return .{ .scalar = out };
+                }
+
+                // Associative C-infinity Log-Sum-Exp smooth union / intersect: r_smooth_union(a, b, k)
+                if (std.mem.eql(u8, name, "r_smooth_union") or std.mem.eql(u8, name, "r_smooth_intersect")) {
+                    if (args.items.len != 3 or args.items[0] != .scalar or args.items[1] != .scalar or args.items[2] != .scalar) {
+                        return error.SyntaxError;
+                    }
+                    const op: Instruction = if (std.mem.eql(u8, name, "r_smooth_union")) .RSmoothUnion else .RSmoothIntersect;
+                    var out = try cloneInstList(&args.items[0].scalar, self.allocator);
+                    errdefer freeInstList(&out, self.allocator);
+                    var rhs = try cloneInstList(&args.items[1].scalar, self.allocator);
+                    errdefer freeInstList(&rhs, self.allocator);
+                    var kv = try cloneInstList(&args.items[2].scalar, self.allocator);
+                    errdefer freeInstList(&kv, self.allocator);
+                    try out.appendSlice(self.allocator, rhs.items);
+                    rhs.deinit(self.allocator);
+                    try out.appendSlice(self.allocator, kv.items);
+                    kv.deinit(self.allocator);
+                    try out.append(self.allocator, op);
+                    return .{ .scalar = out };
+                }
+
+                // Continuous triangle-wave periodic folding: fold_tri(x, period) -> [0, period/2]
+                if (std.mem.eql(u8, name, "fold_tri")) {
+                    if (args.items.len != 2 or args.items[0] != .scalar or args.items[1] != .scalar) return error.SyntaxError;
+                    const out = try combineBinaryScalar(&args.items[0].scalar, &args.items[1].scalar, .FoldTri, self.allocator);
                     return .{ .scalar = out };
                 }
 
@@ -2672,4 +3004,70 @@ test "Dual3 single-pass evalGrad3 matches reference evalDual across implicit ops
     try std.testing.expectApproxEqAbs(@as(f64, 2.0), g_fs[0], 1e-3);
     try std.testing.expectApproxEqAbs(@as(f64, -3.0), g_fs[1], 1e-3);
     try std.testing.expectApproxEqAbs(@as(f64, 0.0), g_fs[2], 1e-3);
+}
+
+test "CDML Hazards 1-5: XML-safe predicates, atomic variadic R-ops, associative LSE smooth union, fold_tri, abs_smooth accuracy" {
+    const alloc = std.testing.allocator;
+
+    // Hazard 1: XML-safe alphabetic comparison operators (lt, le, gt, ge)
+    var p_lt = try compileExpressionWithContext(alloc, "x lt 5 and y ge 2 and z le 10 and x gt 0", .predicate, null);
+    defer p_lt.deinit();
+    try std.testing.expectEqual(@as(f64, 1.0), p_lt.evalScalar(&[_]f64{ 3.0, 2.0, 10.0 }));
+    try std.testing.expectEqual(@as(f64, 0.0), p_lt.evalScalar(&[_]f64{ 5.0, 2.0, 10.0 }));
+    try std.testing.expectEqual(@as(f64, 0.0), p_lt.evalScalar(&[_]f64{ 3.0, 1.9, 10.0 }));
+
+    // Hazard 2: Variadic r_union / r_intersect / r_subtract preserve monotonic exterior culling & non-NaN crease gradients
+    var ru3 = try compileExpressionWithContext(alloc, "r_union(x, y, z)", .field, null);
+    defer ru3.deinit();
+    const ext_iv = ru3.evalInterval(&[_]Interval{ Interval.init(1.0, 2.0), Interval.init(1.0, 2.0), Interval.init(1.0, 2.0) });
+    try std.testing.expect(ext_iv.min > 0.0); // Exterior cell strictly > 0 -> pruned cleanly
+
+    var g_crease: [3]f64 = undefined;
+    const v_crease = ru3.evalGrad3(0.0, 0.0, 0.0, &g_crease);
+    try std.testing.expect(!std.math.isNan(v_crease));
+    try std.testing.expect(!std.math.isNan(g_crease[0]) and !std.math.isNan(g_crease[1]) and !std.math.isNan(g_crease[2]));
+
+    var rsub = try compileExpressionWithContext(alloc, "r_subtract(x - 10, x - 4)", .field, null);
+    defer rsub.deinit();
+    try std.testing.expect(rsub.evalScalar(&[_]f64{6.0}) < 0.0); // Inside A (x<10) and outside B (x>4)
+    try std.testing.expect(rsub.evalScalar(&[_]f64{2.0}) > 0.0); // Inside B -> subtracted out
+
+    // Hazard 3: Log-Sum-Exp r_smooth_union is strictly 3-way associative, C-infinity, and monotonic in Interval
+    var lse_l = try compileExpressionWithContext(alloc, "r_smooth_union(r_smooth_union(x, y, 0.5), z, 0.5)", .field, null);
+    defer lse_l.deinit();
+    var lse_r = try compileExpressionWithContext(alloc, "r_smooth_union(x, r_smooth_union(y, z, 0.5), 0.5)", .field, null);
+    defer lse_r.deinit();
+    var gl: [3]f64 = undefined;
+    var gr: [3]f64 = undefined;
+    const vl = lse_l.evalGrad3(0.7, -0.3, 0.2, &gl);
+    const vr = lse_r.evalGrad3(0.7, -0.3, 0.2, &gr);
+    try std.testing.expectApproxEqAbs(vl, vr, 1e-12);
+    for (0..3) |axis| {
+        try std.testing.expectApproxEqAbs(gl[axis], gr[axis], 1e-12);
+    }
+    const lse_iv = lse_l.evalInterval(&[_]Interval{ Interval.init(2.0, 3.0), Interval.init(2.0, 3.0), Interval.init(2.0, 3.0) });
+    try std.testing.expect(lse_iv.min > 0.0);
+
+    // Hazard 4: Continuous fold_tri(x, period) has zero jump discontinuities, unit slope, and tight intervals
+    var ft = try compileExpressionWithContext(alloc, "fold_tri(x, 6.0) - 1.0", .field, null);
+    defer ft.deinit();
+    try std.testing.expectApproxEqAbs(@as(f64, -1.0), ft.evalScalar(&[_]f64{0.0}), 1e-12);
+    try std.testing.expectApproxEqAbs(@as(f64, 2.0), ft.evalScalar(&[_]f64{3.0}), 1e-12);
+    try std.testing.expectApproxEqAbs(@as(f64, -1.0), ft.evalScalar(&[_]f64{6.0}), 1e-12);
+    // Check continuity across seam x = 3.0 +/- 1e-9
+    try std.testing.expectApproxEqAbs(ft.evalScalar(&[_]f64{2.999999999}), ft.evalScalar(&[_]f64{3.000000001}), 1e-7);
+    var g_ft: [3]f64 = undefined;
+    _ = ft.evalGrad3(1.25, 0.0, 0.0, &g_ft);
+    try std.testing.expectApproxEqAbs(@as(f64, 1.0), @abs(g_ft[0]), 1e-12);
+    const ft_iv = ft.evalInterval(&[_]Interval{ Interval.init(1.5, 2.5), Interval.init(0.0, 0.0), Interval.init(0.0, 0.0) });
+    try std.testing.expectApproxEqAbs(@as(f64, 0.5), ft_iv.min, 1e-12);
+    try std.testing.expectApproxEqAbs(@as(f64, 1.5), ft_iv.max, 1e-12);
+
+    // Hazard 5: abs_smooth(x) preserves sqrt(x^2 + eps^2) sub-nanometer accuracy on 20 mm feature
+    var as1 = try compileExpressionWithContext(alloc, "abs_smooth(x) - 10.0", .field, null);
+    defer as1.deinit();
+    const root_x = @sqrt(10.0 * 10.0 - 1e-4 * 1e-4);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.0), as1.evalScalar(&[_]f64{root_x}), 1e-12);
+    const width_err = 2.0 * root_x - 20.0;
+    try std.testing.expect(@abs(width_err) < 2e-9);
 }

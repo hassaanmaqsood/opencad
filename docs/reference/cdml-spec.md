@@ -2,6 +2,119 @@
 
 Oct 30, 2026 · @Hassaan Maqsood
 
+## 0. Quick-Start Guide & Mental Model
+
+Before diving into the normative specification (§1–§14), this overview explains how to think in CDML and build your first part in under five minutes.
+
+### 0.1 How a CDML Document Flows
+
+Every `.cdml` file is a **top-to-bottom declarative pipeline** divided into four sections. There are no loops (`<while>`) or imperative branches (`<if>`); instead, geometry is expressed as pure mathematical equations, algebraic fields, and constrained sketches so the kernel can differentiate, validate, and re-evaluate every parameter deterministically.
+
+```text
+<imports>   →  Merge external parameter/material libraries at parse time (optional)
+<defs>      →  Declare sliders (<var>), derived formulas (<expr>), checks (<assert>), <material>, <field-slot>
+<body>      →  Build geometry in declaration order:
+                 • B-Rep (<chart> → <sketch> → <brep>: sweep, loft, solid_extrude, solid_revolve, fillet)
+                 • Implicit (<implicit>: <domain>, <def>, <field> where F(x,y,z) ≤ 0 is solid)
+                 • Hybrid CSG (<csg>: union, subtract, intersect across B-Rep and Implicit solids)
+                 • Queries & Assembly (<probe>, <repeat>, <compose>, <assert>)
+<exports>   →  Request mesh (<tessellate>), AP214 CAD (<step>), or 3D-print mesh (<stl>)
+```
+
+### 0.2 Choosing the Right Representation Tier
+
+| Goal | Use This Tag | Why |
+| :--- | :--- | :--- |
+| Prismatic plates, brackets, shafts, wings, nozzles, exact fillets, AP214 STEP | `<brep>` (`<sweep>`, `<loft>`, `<solid_revolve>`, `<fillet>`) | Produces exact analytic/NURBS faces and edges with stable `TopoId` tags. |
+| Organic shapes, TPMS lattices (Gyroid, Schwarz-P/D), periodic fin arrays, sculpted beds | `<implicit>` (`<domain>`, `<def>`, `<field>`) | Defines solid volume directly as $F(x, y, z) \le 0$ with $C^1$ smooth blends (`r_union`, `r_intersect`, `abs_smooth`). |
+| Combining crisp B-Rep flanges with implicit holes, vents, slots, or lattice cores | `<csg>` (`<boolean op="union\|subtract\|intersect">`) | Merges any `<brep>` and `<implicit>` solid via adaptive collar clipping while preserving B-Rep tags. |
+
+### 0.3 Three Minimal Working Examples
+
+#### A. Pure B-Rep: Parametric Plate with Through-Hole
+```xml
+<?xml version="1.0" encoding="UTF-8"?>
+<cdml version="1.0" units="mm">
+  <defs>
+    <var id="W" value="60" min="30" max="120" unit="mm"/>
+    <var id="H" value="10" min="4"  max="30"  unit="mm"/>
+    <var id="R" value="8"  min="3"  max="20"  unit="mm"/>
+    <assert id="fit" expr="W*0.5 - R - 4" error="Hole too large for plate"/>
+  </defs>
+  <body>
+    <chart id="c_xy">
+      <vars>
+        <vec3 id="p0" x="0" y="0" z="0" fixed="true"/>
+        <vec3 id="e1" x="1" y="0" z="0" fixed="true"/>
+        <vec3 id="e2" x="0" y="1" z="0" fixed="true"/>
+      </vars>
+    </chart>
+    <sketch id="sk" chart="c_xy">
+      <vars>
+        <point2d id="p0" u="-W/2" v="-W/2" fixed="true"/>
+        <point2d id="p1" u="W/2"  v="-W/2" fixed="true"/>
+        <point2d id="p2" u="W/2"  v="W/2"  fixed="true"/>
+        <point2d id="p3" u="-W/2" v="W/2"  fixed="true"/>
+      </vars>
+      <wire id="outer" closed="true" role="outer">
+        <line p0="p0"/><line p0="p1"/><line p0="p2"/><line p0="p3"/>
+      </wire>
+      <wire id="bore" closed="true" role="hole">
+        <param-curve id="c_bore" param="t" domain="0 1"
+          u-expr="R * cos(2*PI*t)" v-expr="R * sin(2*PI*t)"/>
+      </wire>
+    </sketch>
+    <brep id="plate">
+      <sweep id="sw" sketch="sk" cap-ends="true">
+        <trajectory><translate x="0" y="0" z-expr="H * v"/></trajectory>
+      </sweep>
+    </brep>
+    <probe id="vol" type="volume" target="plate"/>
+  </body>
+  <exports>
+    <tessellate target="plate" chord-tol="0.02" angle-tol="0.05"/>
+    <step target="plate" schema="AP214"/>
+  </exports>
+</cdml>
+```
+
+#### B. Pure Implicit: Gyroid Lattice Cube ($F(x,y,z) \le 0$ is solid)
+```xml
+<?xml version="1.0" encoding="UTF-8"?>
+<cdml version="1.0" units="mm">
+  <defs>
+    <var id="size"   value="24" min="12" max="40" unit="mm"/>
+    <var id="period" value="10" min="5"  max="20" unit="mm"/>
+    <var id="wall"   value="1.4" min="0.6" max="3.0" unit="mm"/>
+  </defs>
+  <body>
+    <implicit id="gyroid_cube">
+      <domain xmin="-size/2" xmax="size/2" ymin="-size/2" ymax="size/2"
+              zmin="0" zmax="size" octree-depth="5" qef-reg="1e-4"/>
+      <def name="w"   expr="2 * PI / period"/>
+      <def name="g"   expr="sin(w*x)*cos(w*y) + sin(w*y)*cos(w*z) + sin(w*z)*cos(w*x)"/>
+      <def name="lat" expr="abs_smooth(g, 1e-4) - 0.5 * w * wall"/>
+      <def name="box" expr="r_intersect(r_intersect(abs_smooth(x,1e-3)-size/2, abs_smooth(y,1e-3)-size/2), abs_smooth(z-size/2,1e-3)-size/2)"/>
+      <field expr="r_intersect(lat, box)"/>
+    </implicit>
+  </body>
+  <exports>
+    <tessellate target="gyroid_cube"/>
+    <stl target="gyroid_cube" binary="true"/>
+  </exports>
+</cdml>
+```
+
+#### C. Hybrid CSG: B-Rep Block Subtracting an Implicit Cross-Bore
+```xml
+<csg id="final_block">
+  <boolean id="cut_bore" op="subtract" left="plate" right="implicit_cross_bore"
+           preserve-brep-tags="true" collar-tol="0.02"/>
+</csg>
+```
+
+> **Tip:** Both the [TypeScript/JavaScript SDK](/reference/polyglot-api) (`cdml()`) and the Python SDK (`opencad.cdml()`) generate this exact XML programmatically if you prefer building models in code.
+
 ## 1. Scope and Design Laws
 
 CDML is a human-readable, machine-executable XML format for parametric geometry. It covers three representation tiers — Boundary Representation (B-Rep), Constructive Solid Geometry (CSG), and Implicit/Field geometry — unified by a single math kernel.
@@ -1332,3 +1445,51 @@ This document exercises all sections of CDML v1.0: symbolic parameters, design a
 | §12 | `<probe>` × 3, `<assert>` referencing `probe()` | Geometric and field queries, post-FEA assertion, lazy probe evaluation |
 | §13 | `<assert>` × 3 total, error code paths | Pre-geometry and post-probe validation, deterministic failure payloads |
 | §14.1 | `<step>`, `<stl>`, `<tessellate>` | Multi-target export from a single hybrid solid |
+
+---
+
+## 15. Quick Reference: Elements, Built-in Math & Authoring Pitfalls
+
+### 15.1 Element Cheat-Sheet
+
+| Section | Element | Key Attributes / Children | Purpose |
+| :--- | :--- | :--- | :--- |
+| Root | `<cdml>` | `version="1.0"`, `units`, `linear_tol`, `angular_tol` | Document root and global tolerances. |
+| `<imports>` | `<import>` | `src`, `prefix`, `select` | Parse-time namespace merge from another `.cdml` file. |
+| `<defs>` | `<var>` | `id`, `value`, `min`, `max`, `step`, `unit` | User-tunable parameter (exposed as a Studio slider when `min`/`max` are set). |
+| `<defs>` | `<expr>` | `id`, `expr` | Derived scalar formula evaluated in dependency order. |
+| `<defs>` / `<body>` | `<assert>` | `id`, `expr`, `error` | Design invariant; **passes when `expr > 0`**, aborts with `ERR_ASSERT_FAILED` when `expr ≤ 0`. |
+| `<defs>` | `<material>` | `id`, `<prop name value unit/>` | Material properties referenced by `<brep material="...">`. |
+| `<defs>` | `<field-slot>` | `id`, `slot`, `semantic`, `grid-x/y/z`, `default` | External 3D scalar/vector voxel field channel (e.g., FEA stress or temperature). |
+| `<body>` | `<chart>` | `id`, `<vars><vec3/></vars>`, `<constraints><residual/></constraints>` | 3D workplane frame (`p0` origin, `e1`/`e2` basis axes). |
+| `<body>` | `<sketch>` | `id`, `chart`, `<vars>`, `<wire>`, `<constraints>` | 2D constrained profile (`<point2d>`, `<scalar>`, `<line>`, `<curve>`, `<param-curve>`). |
+| `<body>` | `<surface>`, `<curve>`, `<point>`, `<region>` | `id`, `param`, `domain`, `x/y/z-expr`, `<eq>`, `<and>`/`<or>`/`<ineq>` | Standalone analytic geometry objects and algebraic domain qualifiers. |
+| `<body>` | `<brep>` | `id`, `material`, `region`, `<sweep>`, `<loft>`, `<solid_extrude>`, `<solid_revolve>`, `<fillet>` | Exact manifold B-Rep solid constructed from sketches and trajectories. |
+| `<body>` | `<implicit>` | `id`, `region`, `<domain>`, `<def>`, `<field>` | Signed-distance / scalar-field solid ($F(x, y, z) \le 0$ is inside). |
+| `<body>` | `<csg>` | `id`, `<boolean op left right preserve-brep-tags collar-tol/>` | Exact boolean (`union`, `subtract`, `intersect`) across B-Rep and Implicit solids. |
+| `<body>` | `<repeat>`, `<compose>`, `<transform>` | `id`, `count`, `ref`, `<layer role inside outside/>` | Pattern instancing, spatial transforms, and semantic multi-body assembly. |
+| `<body>` | `<probe>` | `id`, `type`, `target`, `face-predicate`, `edge-predicate`, `quantity`, `x/y/z` | Evaluates `volume`, `point`, `face-mean/max/min/sum`, or `edge-mean` for telemetry or downstream expressions (`probe('id')`). |
+| `<exports>` | `<tessellate>`, `<step>`, `<stl>` | `target`, `chord-tol`, `angle-tol`, `schema="AP214"`, `binary="true"` | Output mesh, AP214 STEP B-Rep, and binary/ASCII STL targets. |
+
+### 15.2 Built-in Expression Operators & Functions
+
+All expressions compile to SSA bytecode evaluated over exact forward-mode dual numbers:
+
+| Category | Symbols / Functions | Notes |
+| :--- | :--- | :--- |
+| **Arithmetic & Constants** | `+`, `-`, `*`, `/`, `^`, `PI` | `^` is exponentiation (`x^2`, `r^0.5`). |
+| **Elementary Math** | `sin(a)`, `cos(a)`, `exp(a)`, `log(a)`, `ln(a)`, `sqrt(a)`, `abs(a)` | Exact derivatives propagate automatically; guard `sqrt(r2 + 1e-6)` near zero to avoid singular gradients. |
+| **Smooth R-Functions (SDF)** | `abs_smooth(a, eps)`, `r_union(a, b)`, `r_intersect(a, b)` | $C^1$-smooth Rvachev booleans: `r_union(a,b) = a + b - sqrt(a² + b²)` (union for $F \le 0$); `r_intersect(a,b) = a + b + sqrt(a² + b²)` (intersection for $F \le 0$); subtract $B$ from $A$ via `r_intersect(a, -b)`. |
+| **Vectors** | `vec2(u, v)`, `vec3(x, y, z)`, `dot(a, b)`, `cross(a, b)`, `norm(a)` | Component access via `.x/.y/.z` or `.u/.v`. |
+| **Document & Field Refs** | `ref(id)`, `probe('id')`, `field_scalar(slot, x, y, z, default)` | `ref(id)` is optional for bare `<var>`/`<expr>` names in `<defs>`/`<implicit>`, and required when referencing prefixed imports (`ref(fs.bolt_d)`). |
+| **Predicate Variables** | `nx`, `ny`, `nz`, `tx`, `ty`, `tz`, `k_min`, `k_max`, `k_gauss`, `k_mean`, `area`, `length`, `from_id('id')` | Valid inside `edge-predicate` and `face-predicate` alongside boolean operators (`and`, `or`, `not`, `<`, `>`, `<=`, `>=`, `==`). |
+
+### 15.3 Common Authoring Pitfalls & Best Practices
+
+1. **Implicit Sign Convention ($F \le 0$ is Solid):** Inside an `<implicit>` `<field>`, negative values are **inside** the solid and positive values are **outside**. For example, a sphere of radius $R$ is `sqrt(x^2 + y^2 + z^2 + 1e-6) - R`, **not** `R - sqrt(...)`.
+2. **Positive-Definite `<assert>` Expressions:** `<assert expr="..."/>` passes strictly when `expr > 0`. Write `expr="outer_r - inner_r - 2.0"` rather than boolean comparison syntax.
+3. **Space-Separated `<param-curve>` Domains:** Write `domain="0 1"` (two space-separated expressions), not `domain="[0, 1]"`.
+4. **Declaration Order Matters in `<body>`:** Elements in `<body>` execute sequentially. If an `<implicit>` uses `probe('mean_bore_stress')`, place that `<probe>` **before** the `<implicit>` element.
+5. **Regularize `sqrt()` Near Zero:** Always write `sqrt(x^2 + y^2 + 1e-6)` instead of `sqrt(x^2 + y^2)` in implicit fields so dual-number gradients remain finite along the axis $x = y = 0$.
+6. **Balance `octree-depth` vs. Feature Size:** Depth `4` is fast for smooth organic shapes; depth `5` captures fine slots, thin walls, and TPMS lattices. Keep `<domain>` tight around the active solid (with ~1–2 mm padding) rather than oversized, because Dual Contouring resolution scales directly with domain bounds.
+7. **Why CDML Has No `<if>` / `<while>` Tags:** CDML is intentionally non-Turing-complete so every document forms a static, finite DAG that can be differentiated analytically, verified statically, and edited safely by both humans and LLMs. For algorithmic generation or conditional families, use the [Python or TypeScript CDML builders](/reference/polyglot-api) to emit clean declarative `.cdml`.

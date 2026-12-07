@@ -9,6 +9,7 @@ pub const XmlNode = struct {
     tag: []const u8,
     attrs: std.ArrayList(Attribute) = .empty,
     children: std.ArrayList(*XmlNode) = .empty,
+    owned_strings: std.ArrayList([]u8) = .empty,
     text: []const u8 = "",
     line: u32 = 1,
     allocator: std.mem.Allocator,
@@ -29,7 +30,53 @@ pub const XmlNode = struct {
         }
         self.children.deinit(self.allocator);
         self.attrs.deinit(self.allocator);
+        for (self.owned_strings.items) |s| {
+            self.allocator.free(s);
+        }
+        self.owned_strings.deinit(self.allocator);
         self.allocator.destroy(self);
+    }
+
+    /// Decode standard XML 1.0 character entities (&lt;, &gt;, &amp;, &quot;, &apos;).
+    /// Zero-copy fast-path when `&` is not present; owned buffer freed on `deinit()`.
+    fn decodeEntities(self: *XmlNode, raw: []const u8) ![]const u8 {
+        if (std.mem.indexOfScalar(u8, raw, '&') == null) return raw;
+        var out: std.ArrayList(u8) = .empty;
+        errdefer out.deinit(self.allocator);
+        try out.ensureTotalCapacity(self.allocator, raw.len);
+
+        var i: usize = 0;
+        while (i < raw.len) {
+            if (raw[i] == '&') {
+                if (std.mem.startsWith(u8, raw[i..], "&lt;")) {
+                    try out.append(self.allocator, '<');
+                    i += 4;
+                    continue;
+                } else if (std.mem.startsWith(u8, raw[i..], "&gt;")) {
+                    try out.append(self.allocator, '>');
+                    i += 4;
+                    continue;
+                } else if (std.mem.startsWith(u8, raw[i..], "&amp;")) {
+                    try out.append(self.allocator, '&');
+                    i += 5;
+                    continue;
+                } else if (std.mem.startsWith(u8, raw[i..], "&quot;")) {
+                    try out.append(self.allocator, '"');
+                    i += 6;
+                    continue;
+                } else if (std.mem.startsWith(u8, raw[i..], "&apos;")) {
+                    try out.append(self.allocator, '\'');
+                    i += 6;
+                    continue;
+                }
+            }
+            try out.append(self.allocator, raw[i]);
+            i += 1;
+        }
+        const owned = try out.toOwnedSlice(self.allocator);
+        errdefer self.allocator.free(owned);
+        try self.owned_strings.append(self.allocator, owned);
+        return owned;
     }
 
     pub fn getAttr(self: *const XmlNode, key: []const u8) ?[]const u8 {
@@ -152,7 +199,7 @@ pub const XmlParser = struct {
                 self.cursor += 1;
             }
             if (self.cursor >= self.src.len) return error.UnexpectedEof;
-            const val = self.src[val_start..self.cursor];
+            const val = try node.decodeEntities(self.src[val_start..self.cursor]);
             self.cursor += 1; // skip closing quote
 
             try node.attrs.append(self.allocator, .{ .key = key, .val = val });
@@ -216,8 +263,8 @@ pub const XmlParser = struct {
 
         if (text_start) |ts| {
             if (text_end) |te| {
-                const raw = self.src[ts..te];
-                node.text = std.mem.trim(u8, raw, " \t\r\n");
+                const raw = std.mem.trim(u8, self.src[ts..te], " \t\r\n");
+                node.text = try node.decodeEntities(raw);
             }
         }
 
@@ -250,4 +297,29 @@ test "XmlParser basic" {
     try std.testing.expectEqual(@as(usize, 2), defs.children.items.len);
     try std.testing.expectEqualStrings("rad_param", defs.children.items[0].getAttr("id").?);
     try std.testing.expectEqualStrings("25.0", defs.children.items[0].getAttr("value").?);
+}
+
+test "XmlParser decodes standard XML 1.0 entities without leaks" {
+    const xml =
+        \\<cdml version="1.0">
+        \\  <defs>
+        \\    <assert id="a1" expr="R + 4 &lt; W/2 &amp;&amp; H &gt; 2" error="quote: &quot;ok&quot; &apos;x&apos;"/>
+        \\  </defs>
+        \\  <body>
+        \\    <ineq id="i1">x &lt; 10 &amp; y &gt; 0</ineq>
+        \\  </body>
+        \\</cdml>
+    ;
+    var parser = XmlParser.init(std.testing.allocator, xml);
+    const root = try parser.parse();
+    defer root.deinit();
+
+    const defs = root.findChild("defs").?;
+    const a1 = defs.children.items[0];
+    try std.testing.expectEqualStrings("R + 4 < W/2 && H > 2", a1.getAttr("expr").?);
+    try std.testing.expectEqualStrings("quote: \"ok\" 'x'", a1.getAttr("error").?);
+
+    const body = root.findChild("body").?;
+    const ineq1 = body.children.items[0];
+    try std.testing.expectEqualStrings("x < 10 & y > 0", ineq1.text);
 }
