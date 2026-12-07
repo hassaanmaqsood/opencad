@@ -54,9 +54,8 @@ pub const NurbsMod = @import("geom/nurbs.zig");
 pub const SsiMod = @import("geom/ssi.zig");
 pub const assembly_solver = @import("solver/assembly_solver.zig");
 pub const se3 = @import("solver/se3.zig");
-pub const SheetMetalMod = @import("sheetmetal/mod.zig");
-pub const CamHlrMod = @import("cam_hlr/mod.zig");
-pub const FeaFlexureMod = @import("fea_flexure/mod.zig");
+pub const IoMod = @import("io/mod.zig");
+pub const HlrMod = @import("hlr/mod.zig");
 pub const ImplicitMod = @import("implicit/mod.zig");
 pub const memory_map = @import("memory_map.zig");
 pub const autodiff = @import("autodiff.zig");
@@ -134,6 +133,16 @@ pub export fn cad_kernel_deinit() CadStatus {
     wasm_step_export_buf = .empty;
     wasm_stl_export_buf.deinit(alloc);
     wasm_stl_export_buf = .empty;
+    if (wasm_hlr_buf) |old| {
+        memory.persistent_allocator.free(old);
+        wasm_hlr_buf = null;
+    }
+    wasm_part_edges_buf.deinit(memory.persistent_allocator);
+    wasm_part_edges_buf = .empty;
+    cached_hlr_segs.deinit(alloc);
+    cached_hlr_segs = .empty;
+    cached_hlr_pts.deinit(alloc);
+    cached_hlr_pts = .empty;
     tess_export.freeDynamicTessBuffer();
     if (cdml.evaluator.active_evaluator) |*ev| {
         ev.deinit();
@@ -715,9 +724,9 @@ pub export fn cad_export_stl(
     const indices = if (slice.indices) |i| i[0 .. slice.triangle_count * 3] else return .InvalidArguments;
 
     const stl_bytes = if (binary)
-        CamHlrMod.stl_io.exportStlBinary(alloc, positions, indices, "OpenCAD Watertight STL Model") catch return .OutOfMemory
+        IoMod.stl_io.exportStlBinary(alloc, positions, indices, "OpenCAD Watertight STL Model") catch return .OutOfMemory
     else
-        CamHlrMod.stl_io.exportStlAscii(alloc, positions, indices, "OpenCAD_Part") catch return .OutOfMemory;
+        IoMod.stl_io.exportStlAscii(alloc, positions, indices, "OpenCAD_Part") catch return .OutOfMemory;
 
     out_bytes.* = stl_bytes.ptr;
     out_len.* = stl_bytes.len;
@@ -1361,26 +1370,21 @@ pub export fn cad_optimize_parameters(
     tolerance: f64,
     out_result: ?*c_abi.CadOptimizationResult,
 ) CadStatus {
-    const alloc = memory.getAllocator();
-    const st = FeaFlexureMod.optimizer.cad_optimize_parameters(
-        alloc,
-        @ptrCast(nodes),
-        node_count,
-        @ptrCast(bounds),
-        param_count,
-        @ptrCast(goals),
-        goal_count,
-        max_iterations,
-        tolerance,
-        @ptrCast(out_result),
-    );
-    return @enumFromInt(@intFromEnum(st));
+    _ = nodes;
+    _ = node_count;
+    _ = bounds;
+    _ = param_count;
+    _ = goals;
+    _ = goal_count;
+    _ = max_iterations;
+    _ = tolerance;
+    _ = out_result;
+    return .NotImplemented;
 }
 
 pub export fn cad_optimization_result_free(result: ?*c_abi.CadOptimizationResult) CadStatus {
-    const alloc = memory.getAllocator();
-    const st = FeaFlexureMod.optimizer.cad_optimization_result_free(alloc, @ptrCast(result));
-    return @enumFromInt(@intFromEnum(st));
+    _ = result;
+    return .Ok;
 }
 
 // ---------------------------------------------------------------------------
@@ -1640,7 +1644,8 @@ pub export fn cad_assembly_exploded_view(
     return .Ok;
 }
 
-var cached_drawing_view: ?CamHlrMod.HlrDrawingView = null;
+var cached_hlr_segs: std.ArrayList(HlrMod.HlrSeg) = .empty;
+var cached_hlr_pts: std.ArrayList(f32) = .empty;
 var cached_c_drawing_curves: ?[]c_abi.CadDrawingCurve = null;
 
 pub export fn cad_hlr_project_view(
@@ -1653,36 +1658,75 @@ pub export fn cad_hlr_project_view(
     const out = out_view orelse return .InvalidArguments;
     const alloc = memory.getAllocator();
 
-    if (cached_drawing_view) |*v| {
-        v.deinit();
-        cached_drawing_view = null;
-    }
+    cached_hlr_segs.clearRetainingCapacity();
+    cached_hlr_pts.clearRetainingCapacity();
     if (cached_c_drawing_curves) |curves| {
         alloc.free(curves);
         cached_c_drawing_curves = null;
     }
 
-    var proj = CamHlrMod.HlrProjector.init(alloc);
-    const view_mode: CamHlrMod.HlrViewPlane = @enumFromInt(@intFromEnum(p.proj_type));
+    const pos_ptr = get_positions_ptr() orelse {
+        out.curves = null;
+        out.curve_count = 0;
+        return .Ok;
+    };
+    const pos_len = get_positions_len();
+    const idx_ptr = get_indices_ptr() orelse {
+        out.curves = null;
+        out.curve_count = 0;
+        return .Ok;
+    };
+    const idx_len = get_indices_len();
+    const fids_slice: ?[]const @import("topo/topo_id.zig").TopoId = if (get_face_ids_ptr()) |fp| blk: {
+        const fl = get_face_ids_len();
+        if (fl > 0) {
+            const aligned: [*]const @import("topo/topo_id.zig").TopoId = @ptrCast(@alignCast(fp));
+            break :blk aligned[0..fl];
+        }
+        break :blk null;
+    } else null;
 
-    const dv = proj.projectBox(
-        [_]f64{ 0.0, 0.0, 0.0 },
-        [_]f64{ 50.0, 30.0, 20.0 },
-        view_mode,
-        p.include_hidden_lines,
+    var part_mesh = HlrMod.PartEdgeMesh.buildFromTessellation(
+        alloc,
+        pos_ptr[0..pos_len],
+        idx_ptr[0..idx_len],
+        fids_slice,
+        25.0,
     ) catch return .OutOfMemory;
-    cached_drawing_view = dv;
+    defer part_mesh.deinit();
 
-    const v_ptr = &cached_drawing_view.?;
-    const n_curves = v_ptr.curves.items.len;
+    const preset: HlrMod.HlrViewPreset = switch (@intFromEnum(p.proj_type)) {
+        0 => .front,
+        1 => .top,
+        2 => .right,
+        else => .iso,
+    };
+    var segs = HlrMod.computeHlr(alloc, &part_mesh, HlrMod.ViewBasis.fromPreset(preset), HlrMod.EDGE_ALL_PART, p.include_hidden_lines) catch return .OutOfMemory;
+    defer segs.deinit(alloc);
+
+    var minx: f64 = 1e300;
+    var maxx: f64 = -1e300;
+    var miny: f64 = 1e300;
+    var maxy: f64 = -1e300;
+
+    const n_curves = segs.items.len;
     if (n_curves > 0) {
+        cached_hlr_pts.ensureTotalCapacity(alloc, n_curves * 4) catch return .OutOfMemory;
         const c_curves = alloc.alloc(c_abi.CadDrawingCurve, n_curves) catch return .OutOfMemory;
-        for (v_ptr.curves.items, 0..) |c, i| {
+        for (segs.items, 0..) |s, i| {
+            const base_idx = cached_hlr_pts.items.len;
+            cached_hlr_pts.appendSlice(alloc, &[_]f32{
+                @floatCast(s.ax), @floatCast(s.ay), @floatCast(s.bx), @floatCast(s.by),
+            }) catch return .OutOfMemory;
+            minx = @min(minx, @min(s.ax, s.bx));
+            maxx = @max(maxx, @max(s.ax, s.bx));
+            miny = @min(miny, @min(s.ay, s.by));
+            maxy = @max(maxy, @max(s.ay, s.by));
             c_curves[i] = .{
-                .visibility = @enumFromInt(@intFromEnum(c.visibility)),
-                .points_2d = if (c.points_2d.items.len > 0) c.points_2d.items.ptr else null,
-                .point_count = @intCast(c.points_2d.items.len / 2),
-                .source_topo_id = .{ .raw = c.source_topo_id },
+                .visibility = if (s.visible) .Visible else .Hidden,
+                .points_2d = cached_hlr_pts.items.ptr + base_idx,
+                .point_count = 2,
+                .source_topo_id = .{ .raw = 0 },
             };
         }
         cached_c_drawing_curves = c_curves;
@@ -1691,10 +1735,14 @@ pub export fn cad_hlr_project_view(
     } else {
         out.curves = null;
         out.curve_count = 0;
+        minx = 0;
+        maxx = 0;
+        miny = 0;
+        maxy = 0;
     }
 
-    out.view_bbox = v_ptr.bbox;
-    out.section_cut_area = v_ptr.section_cut_area;
+    out.view_bbox = .{ minx, miny, maxx, maxy };
+    out.section_cut_area = 0.0;
 
     return .Ok;
 }
@@ -1704,10 +1752,8 @@ pub export fn cad_drawing_view_free(view: ?*c_abi.CadDrawingView) callconv(.c) c
         v.curves = null;
         v.curve_count = 0;
     }
-    if (cached_drawing_view) |*v| {
-        v.deinit();
-        cached_drawing_view = null;
-    }
+    cached_hlr_segs.clearRetainingCapacity();
+    cached_hlr_pts.clearRetainingCapacity();
     if (cached_c_drawing_curves) |curves| {
         memory.getAllocator().free(curves);
         cached_c_drawing_curves = null;
@@ -1841,10 +1887,9 @@ test {
     _ = @import("geom/nurbs.zig");
     _ = @import("geom/ssi.zig");
     _ = @import("ast/mod.zig");
-    _ = @import("sheetmetal/mod.zig");
-    _ = @import("fea_flexure/mod.zig");
+    _ = @import("io/mod.zig");
+    _ = @import("hlr/mod.zig");
     _ = @import("implicit/mod.zig");
-    _ = @import("cam_hlr/mod.zig");
     _ = @import("solver/sketch2d.zig");
     _ = @import("solver/sketch3d.zig");
     _ = @import("autodiff.zig");
@@ -1995,10 +2040,64 @@ test "Wave 12 C ABI Apex CAD features: curve ops, topology query, mate connector
     };
     const goals = [1]c_abi.CadOptGoal{goal};
     var opt_res: c_abi.CadOptimizationResult = undefined;
-    try std.testing.expectEqual(c_abi.CadStatus.Ok, cad_optimize_parameters(null, 0, &bounds, 1, &goals, 1, 20, 1e-3, &opt_res));
-    try std.testing.expectEqual(c_abi.CadStatus.Ok, opt_res.status);
-    try std.testing.expect(opt_res.optimal_values != null);
+    // FeaFlexureMod was archived in Milestone 1A (replaced by external <field-slot> solvers)
+    try std.testing.expectEqual(c_abi.CadStatus.NotImplemented, cad_optimize_parameters(null, 0, &bounds, 1, &goals, 1, 20, 1e-3, &opt_res));
     try std.testing.expectEqual(c_abi.CadStatus.Ok, cad_optimization_result_free(&opt_res));
+}
+
+test "Milestone 1B+1C: CDML v1.1 ergonomics (XY chart, polyline, gt assert) + a3drlib HLR SVG/DXF/part-edges" {
+    _ = cad_kernel_init();
+    defer _ = cad_kernel_deinit();
+    _ = kernel_init();
+    const doc =
+        \\<?xml version="1.0" encoding="UTF-8"?>
+        \\<cdml version="1.0" units="mm">
+        \\  <defs>
+        \\    <var id="W" value="40"/>
+        \\    <var id="H" value="12"/>
+        \\    <var id="R" value="6"/>
+        \\    <assert id="fit" expr="W/2 gt R + 4" error="Hole too large"/>
+        \\    <assert id="fit_lt" expr="R + 4 &lt; W/2" error="Hole too large"/>
+        \\  </defs>
+        \\  <body>
+        \\    <chart id="ch_top" base="XY" offset="0 0 H"/>
+        \\    <sketch id="sk" chart="XY">
+        \\      <wire id="outer" closed="true" role="outer">
+        \\        <polyline pts="-W/2 -W/2; W/2 -W/2; W/2 W/2; -W/2 W/2"/>
+        \\      </wire>
+        \\      <wire id="bore" closed="true" role="hole">
+        \\        <param-curve id="cb" param="t" domain="0 1" u-expr="R*cos(2*pi*t)" v-expr="R*sin(2*pi*t)"/>
+        \\      </wire>
+        \\    </sketch>
+        \\    <brep id="plate">
+        \\      <sweep id="sw" sketch="sk" cap-ends="true"><trajectory><translate x="0" y="0" z-expr="H * v"/></trajectory></sweep>
+        \\    </brep>
+        \\    <probe id="vol" type="volume" target="plate"/>
+        \\  </body>
+        \\  <exports><tessellate target="plate" chord-tol="0.05" angle-tol="0.08"/></exports>
+        \\</cdml>
+    ;
+    const st = cdml_eval_document(doc.ptr, doc.len);
+    try std.testing.expectEqual(@as(u32, 0), st);
+
+    var vol: f64 = 0.0;
+    try std.testing.expectEqual(@as(u32, 0), cdml_get_probe_value("vol", 3, &vol));
+    try std.testing.expect(vol > 17000.0 and vol < 18500.0);
+
+    // Verify a3drlib analytical HLR SVG & DXF export on active tessellated solid
+    try std.testing.expectEqual(@as(u32, 0), hlr_project_active_svg(3, HlrMod.EDGE_ALL_PART, 1));
+    try std.testing.expect(get_hlr_len() > 200);
+    const svg_ptr = get_hlr_ptr().?;
+    try std.testing.expect(std.mem.indexOf(u8, svg_ptr[0..get_hlr_len()], "<svg") != null);
+
+    try std.testing.expectEqual(@as(u32, 0), hlr_project_active_dxf(3, HlrMod.EDGE_ALL_PART, 1));
+    try std.testing.expect(get_hlr_len() > 200);
+    const dxf_ptr = get_hlr_ptr().?;
+    try std.testing.expect(std.mem.indexOf(u8, dxf_ptr[0..get_hlr_len()], "ENTITIES") != null);
+
+    // Verify 3D part-edge extraction (skips interior mesh diagonals)
+    const edge_floats = hlr_extract_part_edges(HlrMod.EDGE_ALL_PART, 1.0, 1.0, 1.0);
+    try std.testing.expect(edge_floats > 0 and edge_floats % 6 == 0);
 }
 
 test "Wave 13 C ABI: 2D/3D sketch, datums, threads, holes, and assembly motion" {
@@ -2334,4 +2433,122 @@ pub export fn cdml_set_var(id_ptr: [*]const u8, id_len: usize, value_f64: f64) u
 
 pub export fn cdml_get_probe_value(id_ptr: [*]const u8, id_len: usize, out_f64_ptr: *f64) u32 {
     return cdml.cdml_get_probe_value(id_ptr, id_len, out_f64_ptr);
+}
+
+// ============================================================================
+// a3drlib Analytical HLR, SVG/DXF Vector Export & 3D Part-Edge Exports
+// ============================================================================
+
+var wasm_hlr_buf: ?[]u8 = null;
+var wasm_part_edges_buf: std.ArrayList(f32) = .empty;
+
+fn buildActivePartEdgeMesh(alloc: std.mem.Allocator) !?HlrMod.PartEdgeMesh {
+    const pos_ptr = get_positions_ptr() orelse return null;
+    const pos_len = get_positions_len();
+    const idx_ptr = get_indices_ptr() orelse return null;
+    const idx_len = get_indices_len();
+    if (pos_len == 0 or idx_len == 0) return null;
+    const fids_slice: ?[]const @import("topo/topo_id.zig").TopoId = if (get_face_ids_ptr()) |fp| blk: {
+        const fl = get_face_ids_len();
+        if (fl > 0) {
+            const aligned: [*]const @import("topo/topo_id.zig").TopoId = @ptrCast(@alignCast(fp));
+            break :blk aligned[0..fl];
+        }
+        break :blk null;
+    } else null;
+    return try HlrMod.PartEdgeMesh.buildFromTessellation(
+        alloc,
+        pos_ptr[0..pos_len],
+        idx_ptr[0..idx_len],
+        fids_slice,
+        25.0,
+    );
+}
+
+pub export fn hlr_project_active_svg(view_preset: u32, edge_mask: u32, include_hidden: u32) u32 {
+    const alloc = memory.persistent_allocator;
+    if (wasm_hlr_buf) |old| {
+        alloc.free(old);
+        wasm_hlr_buf = null;
+    }
+    var part_mesh = (buildActivePartEdgeMesh(alloc) catch return 1) orelse return 1;
+    defer part_mesh.deinit();
+
+    const preset: HlrMod.HlrViewPreset = switch (view_preset) {
+        0 => .front,
+        1 => .top,
+        2 => .right,
+        else => .iso,
+    };
+    const mask: u8 = if (edge_mask == 0) HlrMod.EDGE_ALL_PART else @truncate(edge_mask);
+    var segs = HlrMod.computeHlr(alloc, &part_mesh, HlrMod.ViewBasis.fromPreset(preset), mask, include_hidden != 0) catch return 2;
+    defer segs.deinit(alloc);
+
+    wasm_hlr_buf = HlrMod.exportSvg(alloc, segs.items, 1.0) catch return 3;
+    return 0;
+}
+
+pub export fn hlr_project_active_dxf(view_preset: u32, edge_mask: u32, include_hidden: u32) u32 {
+    const alloc = memory.persistent_allocator;
+    if (wasm_hlr_buf) |old| {
+        alloc.free(old);
+        wasm_hlr_buf = null;
+    }
+    var part_mesh = (buildActivePartEdgeMesh(alloc) catch return 1) orelse return 1;
+    defer part_mesh.deinit();
+
+    const preset: HlrMod.HlrViewPreset = switch (view_preset) {
+        0 => .front,
+        1 => .top,
+        2 => .right,
+        else => .iso,
+    };
+    const mask: u8 = if (edge_mask == 0) HlrMod.EDGE_ALL_PART else @truncate(edge_mask);
+    var segs = HlrMod.computeHlr(alloc, &part_mesh, HlrMod.ViewBasis.fromPreset(preset), mask, include_hidden != 0) catch return 2;
+    defer segs.deinit(alloc);
+
+    wasm_hlr_buf = HlrMod.exportDxf(alloc, segs.items, 1.0) catch return 3;
+    return 0;
+}
+
+pub export fn get_hlr_ptr() ?[*]const u8 {
+    if (wasm_hlr_buf) |b| return b.ptr;
+    return null;
+}
+
+pub export fn get_hlr_len() usize {
+    if (wasm_hlr_buf) |b| return b.len;
+    return 0;
+}
+
+pub export fn hlr_extract_part_edges(edge_mask: u32, vx: f32, vy: f32, vz: f32) u32 {
+    const alloc = memory.persistent_allocator;
+    wasm_part_edges_buf.clearRetainingCapacity();
+    var part_mesh = (buildActivePartEdgeMesh(alloc) catch return 0) orelse return 0;
+    defer part_mesh.deinit();
+
+    const mask: u8 = if (edge_mask == 0) HlrMod.EDGE_ALL_PART else @truncate(edge_mask);
+    if ((mask & HlrMod.EDGE_SILHOUETTE) != 0) {
+        part_mesh.classifySilhouettes((HlrMod.Vec3{ .x = vx, .y = vy, .z = vz }).normalize());
+    }
+
+    for (part_mesh.edges.items) |e| {
+        if ((e.flags & mask) == 0) continue;
+        const a = part_mesh.verts.items[e.v0];
+        const b = part_mesh.verts.items[e.v1];
+        wasm_part_edges_buf.appendSlice(alloc, &[_]f32{
+            @floatCast(a.x), @floatCast(a.y), @floatCast(a.z),
+            @floatCast(b.x), @floatCast(b.y), @floatCast(b.z),
+        }) catch break;
+    }
+    return @intCast(wasm_part_edges_buf.items.len);
+}
+
+pub export fn get_part_edges_ptr() ?[*]const f32 {
+    if (wasm_part_edges_buf.items.len > 0) return wasm_part_edges_buf.items.ptr;
+    return null;
+}
+
+pub export fn get_part_edges_len() u32 {
+    return @intCast(wasm_part_edges_buf.items.len);
 }

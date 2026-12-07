@@ -206,6 +206,33 @@ pub const Dual = struct {
         };
     }
 
+    pub fn minOp(u: Dual, v: Dual) Dual {
+        return if (u.val <= v.val) u else v;
+    }
+
+    pub fn maxOp(u: Dual, v: Dual) Dual {
+        return if (u.val >= v.val) u else v;
+    }
+
+    pub fn tanOp(u: Dual) Dual {
+        const c = @cos(u.val);
+        const denom = c * c;
+        return .{
+            .val = @tan(u.val),
+            .der = if (@abs(denom) > 1e-15) u.der / denom else 0.0,
+            .depends_on_seed = u.depends_on_seed,
+        };
+    }
+
+    pub fn atan2Op(y: Dual, x: Dual) Dual {
+        const r2 = x.val * x.val + y.val * y.val;
+        return .{
+            .val = std.math.atan2(y.val, x.val),
+            .der = if (r2 > 1e-15) (x.val * y.der - y.val * x.der) / r2 else 0.0,
+            .depends_on_seed = y.depends_on_seed or x.depends_on_seed,
+        };
+    }
+
     pub fn pow(a: Dual, b: Dual) Dual {
         const p = b.val;
         if (@abs(b.der) <= 1e-16 and !b.depends_on_seed) {
@@ -520,6 +547,39 @@ pub const Dual3 = struct {
         };
     }
 
+    pub inline fn minOp(u: Dual3, v: Dual3) Dual3 {
+        return if (u.val <= v.val) u else v;
+    }
+
+    pub inline fn maxOp(u: Dual3, v: Dual3) Dual3 {
+        return if (u.val >= v.val) u else v;
+    }
+
+    pub inline fn tanOp(u: Dual3) Dual3 {
+        const c = @cos(u.val);
+        const denom = c * c;
+        const inv = if (@abs(denom) > 1e-15) 1.0 / denom else 0.0;
+        return .{
+            .val = @tan(u.val),
+            .dx = u.dx * inv,
+            .dy = u.dy * inv,
+            .dz = u.dz * inv,
+            .depends_on_seed = u.depends_on_seed,
+        };
+    }
+
+    pub inline fn atan2Op(y: Dual3, x: Dual3) Dual3 {
+        const r2 = x.val * x.val + y.val * y.val;
+        const inv = if (r2 > 1e-15) 1.0 / r2 else 0.0;
+        return .{
+            .val = std.math.atan2(y.val, x.val),
+            .dx = (x.val * y.dx - y.val * x.dx) * inv,
+            .dy = (x.val * y.dy - y.val * x.dy) * inv,
+            .dz = (x.val * y.dz - y.val * x.dz) * inv,
+            .depends_on_seed = y.depends_on_seed or x.depends_on_seed,
+        };
+    }
+
     pub inline fn pow(a: Dual3, b: Dual3) Dual3 {
         const p = b.val;
         if (@abs(b.dx) <= 1e-16 and @abs(b.dy) <= 1e-16 and @abs(b.dz) <= 1e-16 and !b.depends_on_seed) {
@@ -693,6 +753,28 @@ pub const Interval = struct {
         const k_peak = @ceil((u.min - 0.5 * pv) / pv);
         if ((k_peak + 0.5) * pv <= u.max) hi = 0.5 * pv;
         return init(lo, hi);
+    }
+
+    pub fn minOp(u: Interval, v: Interval) Interval {
+        return init(@min(u.min, v.min), @min(u.max, v.max));
+    }
+
+    pub fn maxOp(u: Interval, v: Interval) Interval {
+        return init(@max(u.min, v.min), @max(u.max, v.max));
+    }
+
+    pub fn tanOp(u: Interval) Interval {
+        const k0 = @floor((u.min + 0.5 * std.math.pi) / std.math.pi);
+        const k1 = @floor((u.max + 0.5 * std.math.pi) / std.math.pi);
+        if (k0 != k1) return init(-1e9, 1e9);
+        return init(@tan(u.min), @tan(u.max));
+    }
+
+    pub fn atan2Op(y: Interval, x: Interval) Interval {
+        if (x.min > 0.0) {
+            return init(std.math.atan2(y.min, x.max), std.math.atan2(y.max, x.min));
+        }
+        return init(-std.math.pi, std.math.pi);
     }
 
     pub fn sin(a: Interval) Interval {
@@ -1122,6 +1204,10 @@ pub const OpCode = enum(u8) {
     RSmoothUnion = 0x38,
     RSmoothIntersect = 0x39,
     FoldTri = 0x3A,
+    Min = 0x3B,
+    Max = 0x3C,
+    Tan = 0x3D,
+    Atan2 = 0x3E,
     FieldSample = 0x40,
     Probe = 0x41,
     FromId = 0x42,
@@ -1153,6 +1239,10 @@ pub const Instruction = union(OpCode) {
     RSmoothUnion: void,
     RSmoothIntersect: void,
     FoldTri: void,
+    Min: void,
+    Max: void,
+    Tan: void,
+    Atan2: void,
     FieldSample: u32,
     Probe: []const u8,
     FromId: u64,
@@ -1312,6 +1402,21 @@ pub const Expression = struct {
                     const u = stack[sp - 1];
                     stack[sp - 1] = if (p > 1e-15) Interval.foldTriScalar(u, p) else 0.0;
                 },
+                .Min => {
+                    sp -= 1;
+                    stack[sp - 1] = @min(stack[sp - 1], stack[sp]);
+                },
+                .Max => {
+                    sp -= 1;
+                    stack[sp - 1] = @max(stack[sp - 1], stack[sp]);
+                },
+                .Tan => {
+                    stack[sp - 1] = @tan(stack[sp - 1]);
+                },
+                .Atan2 => {
+                    sp -= 1;
+                    stack[sp - 1] = std.math.atan2(stack[sp - 1], stack[sp]);
+                },
                 .And => {
                     sp -= 1;
                     stack[sp - 1] = if (stack[sp - 1] != 0.0 and stack[sp] != 0.0) 1.0 else 0.0;
@@ -1447,6 +1552,21 @@ pub const Expression = struct {
                 .FoldTri => {
                     sp -= 1;
                     stack[sp - 1] = stack[sp - 1].foldTri(stack[sp]);
+                },
+                .Min => {
+                    sp -= 1;
+                    stack[sp - 1] = stack[sp - 1].minOp(stack[sp]);
+                },
+                .Max => {
+                    sp -= 1;
+                    stack[sp - 1] = stack[sp - 1].maxOp(stack[sp]);
+                },
+                .Tan => {
+                    stack[sp - 1] = stack[sp - 1].tanOp();
+                },
+                .Atan2 => {
+                    sp -= 1;
+                    stack[sp - 1] = stack[sp - 1].atan2Op(stack[sp]);
                 },
                 .And => {
                     sp -= 1;
@@ -1590,6 +1710,21 @@ pub const Expression = struct {
                 .FoldTri => {
                     sp -= 1;
                     stack[sp - 1] = stack[sp - 1].foldTri(stack[sp]);
+                },
+                .Min => {
+                    sp -= 1;
+                    stack[sp - 1] = stack[sp - 1].minOp(stack[sp]);
+                },
+                .Max => {
+                    sp -= 1;
+                    stack[sp - 1] = stack[sp - 1].maxOp(stack[sp]);
+                },
+                .Tan => {
+                    stack[sp - 1] = stack[sp - 1].tanOp();
+                },
+                .Atan2 => {
+                    sp -= 1;
+                    stack[sp - 1] = stack[sp - 1].atan2Op(stack[sp]);
                 },
                 .And => {
                     sp -= 1;
@@ -1768,6 +1903,21 @@ pub const Expression = struct {
                 .FoldTri => {
                     sp -= 1;
                     stack[sp - 1] = stack[sp - 1].foldTri(stack[sp]);
+                },
+                .Min => {
+                    sp -= 1;
+                    stack[sp - 1] = stack[sp - 1].minOp(stack[sp]);
+                },
+                .Max => {
+                    sp -= 1;
+                    stack[sp - 1] = stack[sp - 1].maxOp(stack[sp]);
+                },
+                .Tan => {
+                    stack[sp - 1] = stack[sp - 1].tanOp();
+                },
+                .Atan2 => {
+                    sp -= 1;
+                    stack[sp - 1] = stack[sp - 1].atan2Op(stack[sp]);
                 },
                 .Lt, .Gt, .Le, .Ge, .And, .Or => {
                     sp -= 1;
@@ -2241,9 +2391,21 @@ const Parser = struct {
             }
         }
 
-        // 2. Constants
-        if (std.mem.eql(u8, name, "PI")) {
+        // 2. Constants (PI/pi, TAU/tau, E/e)
+        if (std.mem.eql(u8, name, "PI") or std.mem.eql(u8, name, "pi")) {
             return self.makeScalarInst(.{ .Const = std.math.pi });
+        }
+        if (std.mem.eql(u8, name, "TAU") or std.mem.eql(u8, name, "tau")) {
+            return self.makeScalarInst(.{ .Const = 2.0 * std.math.pi });
+        }
+        if (std.mem.eql(u8, name, "E") or std.mem.eql(u8, name, "e")) {
+            // Only treat `e` as Euler's constant if not shadowed by a local var/const/def
+            const shadowed_const = if (self.const_map) |cm| cm.contains(name) else false;
+            const shadowed_var = if (self.var_map) |vm| vm.contains(name) else false;
+            const shadowed_def = if (self.def_map) |dm| dm.contains(name) else false;
+            if (!shadowed_const and !shadowed_var and !shadowed_def) {
+                return self.makeScalarInst(.{ .Const = std.math.e });
+            }
         }
 
         // 3. Check local <def> macro expansion first
@@ -2656,6 +2818,7 @@ const Parser = struct {
 
                 // 1-argument scalar functions
                 if (std.mem.eql(u8, name, "sin") or std.mem.eql(u8, name, "cos") or
+                    std.mem.eql(u8, name, "tan") or
                     std.mem.eql(u8, name, "exp") or std.mem.eql(u8, name, "log") or
                     std.mem.eql(u8, name, "ln") or std.mem.eql(u8, name, "sqrt") or
                     std.mem.eql(u8, name, "abs"))
@@ -2665,10 +2828,125 @@ const Parser = struct {
                     errdefer freeInstList(&out, self.allocator);
                     if (std.mem.eql(u8, name, "sin")) try out.append(self.allocator, .Sin)
                     else if (std.mem.eql(u8, name, "cos")) try out.append(self.allocator, .Cos)
+                    else if (std.mem.eql(u8, name, "tan")) try out.append(self.allocator, .Tan)
                     else if (std.mem.eql(u8, name, "exp")) try out.append(self.allocator, .Exp)
                     else if (std.mem.eql(u8, name, "log") or std.mem.eql(u8, name, "ln")) try out.append(self.allocator, .Log)
                     else if (std.mem.eql(u8, name, "sqrt")) try out.append(self.allocator, .Sqrt)
                     else if (std.mem.eql(u8, name, "abs")) try out.append(self.allocator, .Abs);
+                    return .{ .scalar = out };
+                }
+
+                // Variadic min / max and 2-arg atan2(y, x)
+                if (std.mem.eql(u8, name, "min") or std.mem.eql(u8, name, "max")) {
+                    if (args.items.len < 2) return error.SyntaxError;
+                    for (args.items) |arg| {
+                        if (arg != .scalar) return error.SyntaxError;
+                    }
+                    const op: Instruction = if (std.mem.eql(u8, name, "min")) .Min else .Max;
+                    var out = try cloneInstList(&args.items[0].scalar, self.allocator);
+                    errdefer freeInstList(&out, self.allocator);
+                    for (args.items[1..]) |arg| {
+                        var rhs = try cloneInstList(&arg.scalar, self.allocator);
+                        errdefer freeInstList(&rhs, self.allocator);
+                        try out.appendSlice(self.allocator, rhs.items);
+                        rhs.deinit(self.allocator);
+                        try out.append(self.allocator, op);
+                    }
+                    return .{ .scalar = out };
+                }
+
+                if (std.mem.eql(u8, name, "atan2")) {
+                    if (args.items.len != 2 or args.items[0] != .scalar or args.items[1] != .scalar) return error.SyntaxError;
+                    const out = try combineBinaryScalar(&args.items[0].scalar, &args.items[1].scalar, .Atan2, self.allocator);
+                    return .{ .scalar = out };
+                }
+
+                // clamp(x, lo, hi) -> max(lo, min(hi, x))
+                if (std.mem.eql(u8, name, "clamp")) {
+                    if (args.items.len != 3 or args.items[0] != .scalar or args.items[1] != .scalar or args.items[2] != .scalar) {
+                        return error.SyntaxError;
+                    }
+                    var out = try cloneInstList(&args.items[0].scalar, self.allocator);
+                    errdefer freeInstList(&out, self.allocator);
+                    var lo = try cloneInstList(&args.items[1].scalar, self.allocator);
+                    errdefer freeInstList(&lo, self.allocator);
+                    var hi = try cloneInstList(&args.items[2].scalar, self.allocator);
+                    errdefer freeInstList(&hi, self.allocator);
+                    try out.appendSlice(self.allocator, hi.items);
+                    hi.deinit(self.allocator);
+                    try out.append(self.allocator, .Min);
+                    try out.appendSlice(self.allocator, lo.items);
+                    lo.deinit(self.allocator);
+                    try out.append(self.allocator, .Max);
+                    return .{ .scalar = out };
+                }
+
+                // mix(a, b, t) / lerp(a, b, t) -> a + (b - a) * t
+                if (std.mem.eql(u8, name, "mix") or std.mem.eql(u8, name, "lerp")) {
+                    if (args.items.len != 3 or args.items[0] != .scalar or args.items[1] != .scalar or args.items[2] != .scalar) {
+                        return error.SyntaxError;
+                    }
+                    var out = try cloneInstList(&args.items[0].scalar, self.allocator);
+                    errdefer freeInstList(&out, self.allocator);
+                    var b_list = try cloneInstList(&args.items[1].scalar, self.allocator);
+                    errdefer freeInstList(&b_list, self.allocator);
+                    var a2 = try cloneInstList(&args.items[0].scalar, self.allocator);
+                    errdefer freeInstList(&a2, self.allocator);
+                    var t_list = try cloneInstList(&args.items[2].scalar, self.allocator);
+                    errdefer freeInstList(&t_list, self.allocator);
+                    try out.appendSlice(self.allocator, b_list.items);
+                    b_list.deinit(self.allocator);
+                    try out.appendSlice(self.allocator, a2.items);
+                    a2.deinit(self.allocator);
+                    try out.append(self.allocator, .Sub);
+                    try out.appendSlice(self.allocator, t_list.items);
+                    t_list.deinit(self.allocator);
+                    try out.append(self.allocator, .Mul);
+                    try out.append(self.allocator, .Add);
+                    return .{ .scalar = out };
+                }
+
+                // smoothstep(e0, e1, x) -> t = clamp((x - e0)/(e1 - e0), 0, 1); t*t*(3 - 2*t)
+                if (std.mem.eql(u8, name, "smoothstep")) {
+                    if (args.items.len != 3 or args.items[0] != .scalar or args.items[1] != .scalar or args.items[2] != .scalar) {
+                        return error.SyntaxError;
+                    }
+                    // Build t = clamp((x - e0) / (e1 - e0), 0, 1)
+                    var t_code: std.ArrayList(Instruction) = .empty;
+                    errdefer freeInstList(&t_code, self.allocator);
+                    var x_c = try cloneInstList(&args.items[2].scalar, self.allocator);
+                    defer x_c.deinit(self.allocator);
+                    var e0_c = try cloneInstList(&args.items[0].scalar, self.allocator);
+                    defer e0_c.deinit(self.allocator);
+                    var e1_c = try cloneInstList(&args.items[1].scalar, self.allocator);
+                    defer e1_c.deinit(self.allocator);
+                    var e0_c2 = try cloneInstList(&args.items[0].scalar, self.allocator);
+                    defer e0_c2.deinit(self.allocator);
+
+                    try t_code.appendSlice(self.allocator, x_c.items);
+                    try t_code.appendSlice(self.allocator, e0_c.items);
+                    try t_code.append(self.allocator, .Sub);
+                    try t_code.appendSlice(self.allocator, e1_c.items);
+                    try t_code.appendSlice(self.allocator, e0_c2.items);
+                    try t_code.append(self.allocator, .Sub);
+                    try t_code.append(self.allocator, .Div);
+                    try t_code.append(self.allocator, .{ .Const = 1.0 });
+                    try t_code.append(self.allocator, .Min);
+                    try t_code.append(self.allocator, .{ .Const = 0.0 });
+                    try t_code.append(self.allocator, .Max);
+
+                    // out = t * t * (3 - 2 * t)
+                    var out = try cloneInstList(&t_code, self.allocator);
+                    errdefer freeInstList(&out, self.allocator);
+                    try out.appendSlice(self.allocator, t_code.items);
+                    try out.append(self.allocator, .Mul);
+                    try out.append(self.allocator, .{ .Const = 3.0 });
+                    try out.append(self.allocator, .{ .Const = 2.0 });
+                    try out.appendSlice(self.allocator, t_code.items);
+                    try out.append(self.allocator, .Mul);
+                    try out.append(self.allocator, .Sub);
+                    try out.append(self.allocator, .Mul);
+                    t_code.deinit(self.allocator);
                     return .{ .scalar = out };
                 }
 

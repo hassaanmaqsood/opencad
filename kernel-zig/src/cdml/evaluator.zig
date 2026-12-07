@@ -483,10 +483,14 @@ pub fn cdml_eval_document(xml_ptr: [*]const u8, xml_len: usize) u32 {
                 const expr_str = child.getAttr("expr") orelse continue;
                 const err_msg = child.getAttr("error") orelse "Assertion violated";
 
-                const val = ev.evaluateExpression(expr_str, .residual) catch |err| {
+                var is_predicate_assert = false;
+                const val = ev.evaluateExpression(expr_str, .residual) catch |err| blk: {
                     if (err == error.ErrExprContext) {
-                        setDiagnostic(types.ERR_EXPR_CONTEXT, id, "Predicate-only variable used in assert context", child.line);
-                        return types.ERR_EXPR_CONTEXT;
+                        is_predicate_assert = true;
+                        break :blk ev.evaluateExpression(expr_str, .predicate) catch {
+                            setDiagnostic(types.ERR_EXPR_CONTEXT, id, "Invalid predicate expression in assert", child.line);
+                            return types.ERR_EXPR_CONTEXT;
+                        };
                     }
                     setDiagnostic(types.ERR_UNDEFINED_REF, id, "Assert references undefined variable", child.line);
                     return types.ERR_UNDEFINED_REF;
@@ -499,7 +503,8 @@ pub fn cdml_eval_document(xml_ptr: [*]const u8, xml_len: usize) u32 {
                     .line = child.line,
                 }) catch {};
 
-                if (val < 0.0) {
+                const failed = if (is_predicate_assert) (val == 0.0) else (val < 0.0);
+                if (failed) {
                     setDiagnostic(types.ERR_ASSERT_VIOLATED, id, err_msg, child.line);
                     return types.ERR_ASSERT_VIOLATED;
                 }
@@ -576,6 +581,32 @@ pub fn executeBodyAndExports(ev: *DocumentEvaluator) u32 {
     const root = ev.root_node orelse return types.ERR_XML_SYNTAX;
     const alloc = ev.allocator;
     ev.syncVarValues() catch {};
+
+    // CDML v1.1: Pre-bind built-in global datum charts XY, XZ, YZ (zero boilerplate)
+    if (!ev.charts.contains("XY")) {
+        ev.charts.put("XY", .{
+            .id = "XY",
+            .p0 = Vec3d.init(0, 0, 0),
+            .e1 = Vec3d.init(1, 0, 0),
+            .e2 = Vec3d.init(0, 1, 0),
+        }) catch {};
+    }
+    if (!ev.charts.contains("XZ")) {
+        ev.charts.put("XZ", .{
+            .id = "XZ",
+            .p0 = Vec3d.init(0, 0, 0),
+            .e1 = Vec3d.init(1, 0, 0),
+            .e2 = Vec3d.init(0, 0, 1),
+        }) catch {};
+    }
+    if (!ev.charts.contains("YZ")) {
+        ev.charts.put("YZ", .{
+            .id = "YZ",
+            .p0 = Vec3d.init(0, 0, 0),
+            .e1 = Vec3d.init(0, 1, 0),
+            .e2 = Vec3d.init(0, 0, 1),
+        }) catch {};
+    }
 
     if (root.findChild("body")) |body_node| {
         for (body_node.children.items) |child| {
@@ -681,11 +712,19 @@ pub fn executeBodyAndExports(ev: *DocumentEvaluator) u32 {
                 const id = child.getAttr("id") orelse "assert";
                 const expr_str = child.getAttr("expr") orelse continue;
                 const err_msg = child.getAttr("error") orelse "Assertion violated";
-                const val = ev.evaluateExpression(expr_str, .residual) catch {
+                var is_pred = false;
+                const val = ev.evaluateExpression(expr_str, .residual) catch |err| blk: {
+                    if (err == error.ErrExprContext) {
+                        is_pred = true;
+                        break :blk ev.evaluateExpression(expr_str, .predicate) catch {
+                            setDiagnostic(types.ERR_EXPR_CONTEXT, id, "Invalid predicate in body assertion", child.line);
+                            return types.ERR_EXPR_CONTEXT;
+                        };
+                    }
                     setDiagnostic(types.ERR_UNDEFINED_REF, id, "Body assertion references undefined variable", child.line);
                     return types.ERR_UNDEFINED_REF;
                 };
-                if (val < 0.0) {
+                if ((is_pred and val == 0.0) or (!is_pred and val < 0.0)) {
                     setDiagnostic(types.ERR_ASSERT_VIOLATED, id, err_msg, child.line);
                     return types.ERR_ASSERT_VIOLATED;
                 }
@@ -772,6 +811,32 @@ fn evaluateChartNode(ev: *DocumentEvaluator, node: *const XmlNode) u32 {
     while (it_doc.next()) |entry| {
         const k_dup = alloc.dupe(u8, entry.key_ptr.*) catch continue;
         chart_consts.put(k_dup, entry.value_ptr.*) catch {};
+    }
+
+    // CDML v1.1 shorthand: <chart id="ch_1" base="XY|XZ|YZ" offset="ox oy oz"/>
+    if (node.getAttr("base")) |base_name| {
+        const base_chart = ev.charts.get(base_name) orelse ChartDef{
+            .id = base_name,
+            .p0 = Vec3d.init(0, 0, 0),
+            .e1 = Vec3d.init(1, 0, 0),
+            .e2 = Vec3d.init(0, 1, 0),
+        };
+        var ox: f64 = 0.0;
+        var oy: f64 = 0.0;
+        var oz: f64 = 0.0;
+        if (node.getAttr("offset")) |off_str| {
+            var oit = std.mem.tokenizeAny(u8, off_str, " \t\r\n,");
+            if (oit.next()) |sx| ox = ev.evaluateExpression(sx, .residual) catch 0.0;
+            if (oit.next()) |sy| oy = ev.evaluateExpression(sy, .residual) catch 0.0;
+            if (oit.next()) |sz| oz = ev.evaluateExpression(sz, .residual) catch 0.0;
+        }
+        ev.charts.put(chart_id, .{
+            .id = chart_id,
+            .p0 = Vec3d.init(base_chart.p0.x + ox, base_chart.p0.y + oy, base_chart.p0.z + oz),
+            .e1 = base_chart.e1,
+            .e2 = base_chart.e2,
+        }) catch {};
+        return types.CDML_OK;
     }
 
     if (node.findChild("vars")) |vars_node| {
@@ -901,6 +966,32 @@ fn evaluateSketchNode(ev: *DocumentEvaluator, node: *const XmlNode) u32 {
     }
 
     // 1. Parse <vars> (<point2d> and <scalar>)
+    // CDML v1.1 shorthand: <chart id="ch_1" base="XY|XZ|YZ" offset="ox oy oz"/>
+    if (node.getAttr("base")) |base_name| {
+        const base_chart = ev.charts.get(base_name) orelse ChartDef{
+            .id = base_name,
+            .p0 = Vec3d.init(0, 0, 0),
+            .e1 = Vec3d.init(1, 0, 0),
+            .e2 = Vec3d.init(0, 1, 0),
+        };
+        var ox: f64 = 0.0;
+        var oy: f64 = 0.0;
+        var oz: f64 = 0.0;
+        if (node.getAttr("offset")) |off_str| {
+            var oit = std.mem.tokenizeAny(u8, off_str, " \t\r\n,");
+            if (oit.next()) |sx| ox = ev.evaluateExpression(sx, .residual) catch 0.0;
+            if (oit.next()) |sy| oy = ev.evaluateExpression(sy, .residual) catch 0.0;
+            if (oit.next()) |sz| oz = ev.evaluateExpression(sz, .residual) catch 0.0;
+        }
+        ev.charts.put(chart_id, .{
+            .id = chart_id,
+            .p0 = Vec3d.init(base_chart.p0.x + ox, base_chart.p0.y + oy, base_chart.p0.z + oz),
+            .e1 = base_chart.e1,
+            .e2 = base_chart.e2,
+        }) catch {};
+        return types.CDML_OK;
+    }
+
     if (node.findChild("vars")) |vars_node| {
         for (vars_node.children.items) |v_node| {
             if (std.mem.eql(u8, v_node.tag, "point2d")) {
@@ -1175,6 +1266,29 @@ fn evaluateSketchNode(ev: *DocumentEvaluator, node: *const XmlNode) u32 {
                     .curve_hash = line_hash,
                     .curvature_2d = 0.0,
                 }) catch {};
+            } else if (std.mem.eql(u8, cv_node.tag, "polyline")) {
+                // CDML v1.1 inline polygon/polyline: <polyline pts="-W/2 -H/2; W/2 -H/2; W/2 H/2; -W/2 H/2"/>
+                const pts_str = cv_node.getAttr("pts") orelse continue;
+                const pl_id = cv_node.getAttr("id") orelse w_id;
+                const pl_hash = topo_id.h64(pl_id);
+                var seg_it = std.mem.tokenizeScalar(u8, pts_str, ';');
+                while (seg_it.next()) |pair_raw| {
+                    const pair = std.mem.trim(u8, pair_raw, " \t\r\n");
+                    if (pair.len == 0) continue;
+                    var coord_it = std.mem.tokenizeAny(u8, pair, " \t,");
+                    const u_str = coord_it.next() orelse continue;
+                    const v_str = coord_it.next() orelse continue;
+                    var u_comp = autodiff.compileExpressionFull(alloc, u_str, .residual, null, &sk_consts, null) catch continue;
+                    defer u_comp.deinit();
+                    var v_comp = autodiff.compileExpressionFull(alloc, v_str, .residual, null, &sk_consts, null) catch continue;
+                    defer v_comp.deinit();
+                    loop.samples.append(alloc, .{
+                        .u = u_comp.evalScalar(&[_]f64{}),
+                        .v = v_comp.evalScalar(&[_]f64{}),
+                        .curve_hash = pl_hash,
+                        .curvature_2d = 0.0,
+                    }) catch {};
+                }
             }
         }
 
