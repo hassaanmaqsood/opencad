@@ -8,6 +8,7 @@ const curve_wire = @import("../curve_wire.zig");
 const surface_brep = @import("../surface_brep.zig");
 const implicit_field = @import("../implicit_field.zig");
 const tess_export = @import("../tess_export.zig");
+const import_mod = @import("../import/mod.zig");
 const topo_id = @import("../topo/topo_id.zig");
 const types = @import("types.zig");
 const xml = @import("xml.zig");
@@ -329,6 +330,19 @@ pub fn cdml_register_import(path_ptr: [*]const u8, path_len: usize, xml_ptr: [*]
     return types.CDML_OK;
 }
 
+pub fn clearRegisteredImports() void {
+    if (registered_imports) |*reg| {
+        const alloc = memory.getAllocator();
+        var it = reg.iterator();
+        while (it.next()) |entry| {
+            alloc.free(entry.key_ptr.*);
+            alloc.free(entry.value_ptr.*);
+        }
+        reg.deinit();
+        registered_imports = null;
+    }
+}
+
 pub fn cdml_eval_document(xml_ptr: [*]const u8, xml_len: usize) u32 {
     const alloc = memory.getAllocator();
     const xml_src = xml_ptr[0..xml_len];
@@ -384,11 +398,73 @@ pub fn cdml_eval_document(xml_ptr: [*]const u8, xml_len: usize) u32 {
             if (!std.mem.eql(u8, imp.tag, "import")) continue;
             const src = imp.getAttr("src") orelse continue;
             const prefix = imp.getAttr("prefix");
+            const format = imp.getAttr("format");
 
             const content = if (registered_imports) |reg| reg.get(src) else null;
             if (content == null) {
                 setDiagnostic(types.ERR_IMPORT_NOT_FOUND, src, "Imported file not found in registry", imp.line);
                 return types.ERR_IMPORT_NOT_FOUND;
+            }
+
+            // Milestone 2: External geometry imports (STL, OBJ, SVG, DXF)
+            if (format) |fmt| {
+                const as_id = imp.getAttr("as") orelse (prefix orelse src);
+                const unit_scale: f64 = if (imp.getAttr("units")) |u|
+                    (if (std.mem.eql(u8, u, "in")) 25.4 else if (std.mem.eql(u8, u, "m")) 1000.0 else 1.0)
+                else
+                    1.0;
+
+                if (std.mem.eql(u8, fmt, "stl") or std.mem.eql(u8, fmt, "obj")) {
+                    const brep_solid = (if (std.mem.eql(u8, fmt, "stl"))
+                        import_mod.mesh_import.importStl(memory.persistent_allocator, 0, as_id, content.?, unit_scale)
+                    else
+                        import_mod.mesh_import.importObj(memory.persistent_allocator, 0, as_id, content.?, unit_scale)) catch {
+                        setDiagnostic(types.ERR_XML_SYNTAX, src, "Failed to parse imported mesh asset", imp.line);
+                        return types.ERR_XML_SYNTAX;
+                    };
+                    const h = surface_brep.registerImportedBrep(brep_solid) catch {
+                        setDiagnostic(types.ERR_XML_SYNTAX, src, "Failed to register imported mesh solid", imp.line);
+                        return types.ERR_XML_SYNTAX;
+                    };
+                    ev.solids.put(as_id, h) catch {};
+                    ev.active_solid_h = h;
+                    continue;
+                } else if (std.mem.eql(u8, fmt, "svg") or std.mem.eql(u8, fmt, "dxf")) {
+                    const dpi = if (imp.getAttr("dpi")) |d| std.fmt.parseFloat(f64, d) catch 96.0 else 96.0;
+                    const layer = imp.getAttr("layer");
+                    var raw_loops = (if (std.mem.eql(u8, fmt, "svg"))
+                        import_mod.vector2d_import.importSvgLoops(alloc, content.?, dpi)
+                    else
+                        import_mod.vector2d_import.importDxfLoops(alloc, content.?, layer, unit_scale)) catch {
+                        setDiagnostic(types.ERR_XML_SYNTAX, src, "Failed to parse imported 2D vector asset", imp.line);
+                        return types.ERR_XML_SYNTAX;
+                    };
+                    defer {
+                        for (raw_loops.items) |*l| l.deinit(alloc);
+                        raw_loops.deinit(alloc);
+                    }
+                    var sk_def = SketchDef{
+                        .id = as_id,
+                        .chart_id = "XY",
+                        .outer_loops = .empty,
+                        .hole_loops = .empty,
+                    };
+                    for (raw_loops.items) |rl| {
+                        var owned = OwnedLoop2D{
+                            .wire_id = as_id,
+                            .is_hole = rl.is_hole,
+                            .samples = .empty,
+                        };
+                        owned.samples.appendSlice(alloc, rl.samples.items) catch {};
+                        if (rl.is_hole) {
+                            sk_def.hole_loops.append(alloc, owned) catch {};
+                        } else {
+                            sk_def.outer_loops.append(alloc, owned) catch {};
+                        }
+                    }
+                    ev.sketches.put(as_id, sk_def) catch {};
+                    continue;
+                }
             }
 
             var imp_parser = XmlParser.init(alloc, content.?);
@@ -433,6 +509,25 @@ pub fn cdml_eval_document(xml_ptr: [*]const u8, xml_len: usize) u32 {
                 const slot = @as(u32, @intCast(ev.vars.count() + ev.exprs.count()));
                 ev.vars.put(id, .{ .id = id, .value = val, .min = min_v, .max = max_v, .slot = slot }) catch {};
                 ev.var_indices.put(id, slot) catch {};
+            } else if (std.mem.eql(u8, child.tag, "variant-set")) {
+                // Declarative <variant-set id="..." select="..."> (no imperative <if>)
+                const selected = child.getAttr("select") orelse "";
+                for (child.children.items) |vnode| {
+                    if (!std.mem.eql(u8, vnode.tag, "variant")) continue;
+                    const vname = vnode.getAttr("name") orelse continue;
+                    if (!std.mem.eql(u8, vname, selected)) continue;
+                    for (vnode.children.items) |vc| {
+                        if (std.mem.eql(u8, vc.tag, "var")) {
+                            const vid = vc.getAttr("id") orelse continue;
+                            const vval = std.fmt.parseFloat(f64, vc.getAttr("value") orelse "0.0") catch 0.0;
+                            const vmin = if (vc.getAttr("min")) |m| std.fmt.parseFloat(f64, m) catch null else null;
+                            const vmax = if (vc.getAttr("max")) |m| std.fmt.parseFloat(f64, m) catch null else null;
+                            const vslot = @as(u32, @intCast(ev.vars.count() + ev.exprs.count()));
+                            ev.vars.put(vid, .{ .id = vid, .value = vval, .min = vmin, .max = vmax, .slot = vslot }) catch {};
+                            ev.var_indices.put(vid, vslot) catch {};
+                        }
+                    }
+                }
             } else if (std.mem.eql(u8, child.tag, "field-slot")) {
                 const id = child.getAttr("id") orelse "";
                 const slot_idx = if (child.getAttr("slot")) |s| std.fmt.parseInt(u32, s, 10) catch 0 else 0;

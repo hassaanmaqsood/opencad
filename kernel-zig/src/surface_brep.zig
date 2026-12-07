@@ -4906,6 +4906,17 @@ pub fn solid_offset_shell(
     return handle;
 }
 
+pub fn registerImportedBrep(solid_in: BRepSolid) !u64 {
+    var s = solid_in;
+    const sid = next_solid_id;
+    next_solid_id += 1;
+    s.solid_id = sid;
+    const handle: u64 = (@as(u64, 0b00) << 62) | @as(u64, sid);
+    errdefer s.deinit();
+    try solid_brep_store.put(handle, s);
+    return handle;
+}
+
 pub fn solid_boolean(
     bool_op: u32,
     solid_a: u64,

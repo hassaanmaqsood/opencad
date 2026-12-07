@@ -56,6 +56,7 @@ pub const assembly_solver = @import("solver/assembly_solver.zig");
 pub const se3 = @import("solver/se3.zig");
 pub const IoMod = @import("io/mod.zig");
 pub const HlrMod = @import("hlr/mod.zig");
+pub const ImportMod = @import("import/mod.zig");
 pub const ImplicitMod = @import("implicit/mod.zig");
 pub const memory_map = @import("memory_map.zig");
 pub const autodiff = @import("autodiff.zig");
@@ -148,6 +149,7 @@ pub export fn cad_kernel_deinit() CadStatus {
         ev.deinit();
         cdml.evaluator.active_evaluator = null;
     }
+    cdml.evaluator.clearRegisteredImports();
 
     main_wasm.deinitWasmBuffers();
     return .Ok;
@@ -1889,6 +1891,7 @@ test {
     _ = @import("ast/mod.zig");
     _ = @import("io/mod.zig");
     _ = @import("hlr/mod.zig");
+    _ = @import("import/mod.zig");
     _ = @import("implicit/mod.zig");
     _ = @import("solver/sketch2d.zig");
     _ = @import("solver/sketch3d.zig");
@@ -2098,6 +2101,81 @@ test "Milestone 1B+1C: CDML v1.1 ergonomics (XY chart, polyline, gt assert) + a3
     // Verify 3D part-edge extraction (skips interior mesh diagonals)
     const edge_floats = hlr_extract_part_edges(HlrMod.EDGE_ALL_PART, 1.0, 1.0, 1.0);
     try std.testing.expect(edge_floats > 0 and edge_floats % 6 == 0);
+}
+
+test "Milestone 2: External DXF import + <variant-set> + sweep evaluation" {
+    _ = cad_kernel_init();
+    defer _ = cad_kernel_deinit();
+    _ = kernel_init();
+
+    const dxf_src =
+        \\0
+        \\SECTION
+        \\2
+        \\ENTITIES
+        \\0
+        \\LWPOLYLINE
+        \\8
+        \\Edge.Cuts
+        \\10
+        \\-25
+        \\20
+        \\-15
+        \\10
+        \\25
+        \\20
+        \\-15
+        \\10
+        \\25
+        \\20
+        \\15
+        \\10
+        \\-25
+        \\20
+        \\15
+        \\0
+        \\CIRCLE
+        \\8
+        \\Edge.Cuts
+        \\10
+        \\0
+        \\20
+        \\0
+        \\40
+        \\5
+        \\0
+        \\ENDSEC
+        \\0
+        \\EOF
+    ;
+    try std.testing.expectEqual(@as(u32, 0), cdml_register_asset("pcb.dxf", 7, dxf_src.ptr, dxf_src.len));
+
+    const doc =
+        \\<?xml version="1.0" encoding="UTF-8"?>
+        \\<cdml version="1.0" units="mm">
+        \\  <imports>
+        \\    <import src="pcb.dxf" format="dxf" as="pcb_sk" layer="Edge.Cuts" units="mm"/>
+        \\  </imports>
+        \\  <defs>
+        \\    <variant-set id="thickness" select="pro">
+        \\      <variant name="lite"><var id="H" value="4.0"/></variant>
+        \\      <variant name="pro"><var id="H" value="10.0"/></variant>
+        \\    </variant-set>
+        \\  </defs>
+        \\  <body>
+        \\    <brep id="enclosure">
+        \\      <sweep id="sw" sketch="pcb_sk" cap-ends="true"><trajectory><translate x="0" y="0" z-expr="H * v"/></trajectory></sweep>
+        \\    </brep>
+        \\    <probe id="vol" type="volume" target="enclosure"/>
+        \\  </body>
+        \\</cdml>
+    ;
+    try std.testing.expectEqual(@as(u32, 0), cdml_eval_document(doc.ptr, doc.len));
+
+    var vol: f64 = 0.0;
+    try std.testing.expectEqual(@as(u32, 0), cdml_get_probe_value("vol", 3, &vol));
+    // 50*30*10 - pi*25*10 = 15000 - 785.4 = ~14214.6 mm^3
+    try std.testing.expect(vol > 13500.0 and vol < 14800.0);
 }
 
 test "Wave 13 C ABI: 2D/3D sketch, datums, threads, holes, and assembly motion" {
@@ -2421,6 +2499,10 @@ pub const cdml = @import("cdml/mod.zig");
 
 pub export fn cdml_register_import(path_ptr: [*]const u8, path_len: usize, xml_ptr: [*]const u8, xml_len: usize) u32 {
     return cdml.cdml_register_import(path_ptr, path_len, xml_ptr, xml_len);
+}
+
+pub export fn cdml_register_asset(path_ptr: [*]const u8, path_len: usize, bytes_ptr: [*]const u8, bytes_len: usize) u32 {
+    return cdml.cdml_register_import(path_ptr, path_len, bytes_ptr, bytes_len);
 }
 
 pub export fn cdml_eval_document(xml_ptr: [*]const u8, xml_len: usize) u32 {
