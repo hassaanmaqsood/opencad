@@ -1246,7 +1246,79 @@ pub const Instruction = union(OpCode) {
     FieldSample: u32,
     Probe: []const u8,
     FromId: u64,
+
+    pub fn inputArity(self: Instruction) usize {
+        return switch (self) {
+            .Const, .Var, .Probe, .FromId => 0,
+            .Sin, .Cos, .Exp, .Log, .Sqrt, .Abs, .Tan => 1,
+            .Add, .Sub, .Mul, .Div, .Pow, .AbsSmooth, .RUnion, .RIntersect, .Lt, .Gt, .And, .Or, .Le, .Ge, .FoldTri, .Min, .Max, .Atan2 => 2,
+            .RSmoothUnion, .RSmoothIntersect => 3,
+            .FieldSample => 5,
+        };
+    }
 };
+
+pub const ThinShellDecomp = struct {
+    g_expr: Expression,
+    h_expr: Expression,
+    eps_expr: ?Expression,
+    clip_expr: ?Expression,
+    allocator: std.mem.Allocator,
+
+    pub fn deinit(self: *ThinShellDecomp) void {
+        self.g_expr.deinit();
+        self.h_expr.deinit();
+        if (self.eps_expr) |*e| e.deinit();
+        if (self.clip_expr) |*c| c.deinit();
+    }
+};
+
+fn freeInstSlice(alloc: std.mem.Allocator, insts: []Instruction) void {
+    for (insts) |inst| {
+        switch (inst) {
+            .Probe => |s| alloc.free(s),
+            else => {},
+        }
+    }
+    alloc.free(insts);
+}
+
+fn subtreeStart(insts: []const Instruction, end_idx: usize) ?usize {
+    if (end_idx >= insts.len) return null;
+    var needed: usize = 1;
+    var idx = end_idx;
+    while (true) {
+        const arity = insts[idx].inputArity();
+        needed -= 1;
+        needed += arity;
+        if (needed == 0) return idx;
+        if (idx == 0) return null;
+        idx -= 1;
+    }
+}
+
+fn cloneInstRange(alloc: std.mem.Allocator, insts: []const Instruction, start: usize, end_inclusive: usize) ![]Instruction {
+    const slice = insts[start .. end_inclusive + 1];
+    const out = try alloc.alloc(Instruction, slice.len);
+    var initialized: usize = 0;
+    errdefer {
+        for (out[0..initialized]) |inst| {
+            switch (inst) {
+                .Probe => |s| alloc.free(s),
+                else => {},
+            }
+        }
+        alloc.free(out);
+    }
+    for (slice, 0..) |inst, i| {
+        out[i] = switch (inst) {
+            .Probe => |s| .{ .Probe = try alloc.dupe(u8, s) },
+            else => inst,
+        };
+        initialized += 1;
+    }
+    return out;
+}
 
 pub const ExprContext = enum {
     field,
@@ -2428,6 +2500,140 @@ pub const Expression = struct {
             .interval = if (sp > 0) stack[sp - 1].iv else Interval.point(0.0),
             .len = out_len,
         };
+    }
+
+    /// Extracts all candidate thin-shell decompositions of the form `abs_smooth(g, eps) - h`
+    /// or `abs(g) - h`, optionally intersected with sibling terms via outer `.RIntersect`/`.Max`.
+    /// Returning all candidates lets the mesher pick whichever term actually has sub-voxel thickness
+    /// while ignoring thick bounding-box slab terms in `clip`.
+    pub fn extractThinShellCandidates(self: *const Expression, alloc: std.mem.Allocator) ![]ThinShellDecomp {
+        if (self.instructions.len == 0) return try alloc.alloc(ThinShellDecomp, 0);
+
+        const Range = struct { start: usize, end: usize };
+        var terms: std.ArrayList(Range) = .empty;
+        defer terms.deinit(alloc);
+
+        // Iteratively flatten any outer tree of .RIntersect / .Max intersections into flat leaf terms
+        var work: std.ArrayList(Range) = .empty;
+        defer work.deinit(alloc);
+        try work.append(alloc, .{ .start = 0, .end = self.instructions.len - 1 });
+
+        while (work.items.len > 0) {
+            const cur = work.pop().?;
+            const root_inst = self.instructions[cur.end];
+            if ((root_inst == .RIntersect or root_inst == .Max) and cur.end > cur.start) {
+                const rhs_start = subtreeStart(self.instructions, cur.end - 1) orelse {
+                    try terms.append(alloc, cur);
+                    continue;
+                };
+                if (rhs_start <= cur.start) {
+                    try terms.append(alloc, cur);
+                    continue;
+                }
+                const lhs_end = rhs_start - 1;
+                const lhs_start = subtreeStart(self.instructions, lhs_end) orelse {
+                    try terms.append(alloc, cur);
+                    continue;
+                };
+                if (lhs_start < cur.start) {
+                    try terms.append(alloc, cur);
+                    continue;
+                }
+                // Push right first so LIFO pops left first, preserving left-to-right term order
+                try work.append(alloc, .{ .start = rhs_start, .end = cur.end - 1 });
+                try work.append(alloc, .{ .start = lhs_start, .end = lhs_end });
+            } else {
+                try terms.append(alloc, cur);
+            }
+        }
+
+        var cands: std.ArrayList(ThinShellDecomp) = .empty;
+        errdefer {
+            for (cands.items) |*c| c.deinit();
+            cands.deinit(alloc);
+        }
+
+        for (terms.items, 0..) |trm, ti| {
+            if (trm.end <= trm.start) continue;
+            if (self.instructions[trm.end] != .Sub) continue;
+
+            const h_start = subtreeStart(self.instructions, trm.end - 1) orelse continue;
+            if (h_start <= trm.start) continue;
+            const h_range = Range{ .start = h_start, .end = trm.end - 1 };
+
+            const abs_end = h_start - 1;
+            const abs_start = subtreeStart(self.instructions, abs_end) orelse continue;
+            if (abs_start < trm.start) continue;
+
+            const abs_inst = self.instructions[abs_end];
+            var g_range: Range = undefined;
+            var eps_range_opt: ?Range = null;
+
+            if (abs_inst == .AbsSmooth) {
+                if (abs_end <= abs_start) continue;
+                const eps_s = subtreeStart(self.instructions, abs_end - 1) orelse continue;
+                if (eps_s <= abs_start) continue;
+                const g_end = eps_s - 1;
+                const g_s = subtreeStart(self.instructions, g_end) orelse continue;
+                if (g_s < abs_start) continue;
+                g_range = .{ .start = g_s, .end = g_end };
+                eps_range_opt = .{ .start = eps_s, .end = abs_end - 1 };
+            } else if (abs_inst == .Abs) {
+                if (abs_end <= abs_start) continue;
+                const g_s = subtreeStart(self.instructions, abs_end - 1) orelse continue;
+                if (g_s < abs_start) continue;
+                g_range = .{ .start = g_s, .end = abs_end - 1 };
+            } else {
+                continue;
+            }
+
+            const g_insts = try cloneInstRange(alloc, self.instructions, g_range.start, g_range.end);
+            errdefer freeInstSlice(alloc, g_insts);
+            const h_insts = try cloneInstRange(alloc, self.instructions, h_range.start, h_range.end);
+            errdefer freeInstSlice(alloc, h_insts);
+            const eps_insts_opt: ?[]Instruction = if (eps_range_opt) |er|
+                try cloneInstRange(alloc, self.instructions, er.start, er.end)
+            else
+                null;
+            errdefer if (eps_insts_opt) |ei| freeInstSlice(alloc, ei);
+
+            var clip_expr_opt: ?Expression = null;
+            if (terms.items.len > 1) {
+                var clip_list: std.ArrayList(Instruction) = .empty;
+                errdefer freeInstList(&clip_list, alloc);
+                var count_other: usize = 0;
+                for (terms.items, 0..) |other, oi| {
+                    if (oi == ti) continue;
+                    const cloned_other = try cloneInstRange(alloc, self.instructions, other.start, other.end);
+                    defer freeInstSlice(alloc, cloned_other);
+                    for (cloned_other) |ci| {
+                        const copied = switch (ci) {
+                            .Probe => |s| Instruction{ .Probe = try alloc.dupe(u8, s) },
+                            else => ci,
+                        };
+                        try clip_list.append(alloc, copied);
+                    }
+                    if (count_other > 0) {
+                        try clip_list.append(alloc, .{ .Max = {} });
+                    }
+                    count_other += 1;
+                }
+                clip_expr_opt = .{
+                    .instructions = try clip_list.toOwnedSlice(alloc),
+                    .allocator = alloc,
+                };
+            }
+
+            try cands.append(alloc, .{
+                .g_expr = .{ .instructions = g_insts, .allocator = alloc },
+                .h_expr = .{ .instructions = h_insts, .allocator = alloc },
+                .eps_expr = if (eps_insts_opt) |ei| .{ .instructions = ei, .allocator = alloc } else null,
+                .clip_expr = clip_expr_opt,
+                .allocator = alloc,
+            });
+        }
+
+        return try cands.toOwnedSlice(alloc);
     }
 };
 
@@ -3830,4 +4036,32 @@ test "CDML Hazards 1-5: XML-safe predicates, atomic variadic R-ops, associative 
     try std.testing.expectApproxEqAbs(@as(f64, 0.0), as1.evalScalar(&[_]f64{root_x}), 1e-12);
     const width_err = 2.0 * root_x - 20.0;
     try std.testing.expect(@abs(width_err) < 2e-9);
+}
+
+test "Expression extractThinShellCandidates decomposes TPMS + box intersection cleanly" {
+    const alloc = std.testing.allocator;
+    const expr_str =
+        "r_intersect(abs_smooth(sin(x)*cos(y) + sin(y)*cos(z), 1e-4) - 0.17, " ++
+        "r_intersect(abs_smooth(x, 1e-3) - 15.7, r_intersect(abs_smooth(y, 1e-3) - 15.7, -z)))";
+    var expr = try compileExpressionWithContext(alloc, expr_str, .field, null);
+    defer expr.deinit();
+
+    const cands = try expr.extractThinShellCandidates(alloc);
+    defer {
+        for (cands) |*c| c.deinit();
+        alloc.free(cands);
+    }
+
+    // Should find 3 thin-shell candidates: d_lat, box_x, box_y (not -z)
+    try std.testing.expectEqual(@as(usize, 3), cands.len);
+    const pt = [_]f64{ 1.0, 0.5, 0.25 };
+    const expected_g0 = @sin(1.0) * @cos(0.5) + @sin(0.5) * @cos(0.25);
+    try std.testing.expectApproxEqAbs(expected_g0, cands[0].g_expr.evalScalar(&pt), 1e-12);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.17), cands[0].h_expr.evalScalar(&pt), 1e-12);
+    try std.testing.expectApproxEqAbs(@as(f64, 1e-4), cands[0].eps_expr.?.evalScalar(&pt), 1e-12);
+    try std.testing.expect(cands[0].clip_expr != null);
+    // Point (1, 0.5, 0.25) is inside x in [-15.7, 15.7], y in [-15.7, 15.7], z >= 0 -> clip <= 0
+    try std.testing.expect(cands[0].clip_expr.?.evalScalar(&pt) < 0.0);
+    // Point (-20, 0.5, 0.25) is outside box -> clip > 0
+    try std.testing.expect(cands[0].clip_expr.?.evalScalar(&[_]f64{ -20.0, 0.5, 0.25 }) > 0.0);
 }

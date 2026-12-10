@@ -11,12 +11,11 @@
     <var id="socket_s"   value="5.0"  min="2.5" max="8.0"  unit="mm"/>
 
     <expr id="r_maj"     expr="nominal_d * 0.5"/>
-    <expr id="r_min"     expr="r_maj - 0.65 * pitch"/>
-    <expr id="r_mid"     expr="0.5 * (r_maj + r_min)"/>
-    <expr id="amp"       expr="0.5 * (r_maj - r_min)"/>
+    <expr id="r_min"     expr="r_maj - 0.6134 * pitch"/>
+    <expr id="r_root"    expr="r_min - 0.12 * pitch"/>
     <expr id="r_head"    expr="head_d * 0.5"/>
     <expr id="r_hbot"    expr="r_head - head_taper * (r_head - r_maj)"/>
-    <expr id="turns"     expr="(screw_l - 2.0) / pitch"/>
+    <expr id="turns"     expr="(screw_l - pitch - 1.5) / pitch"/>
     <expr id="r_sock"    expr="socket_s / sqrt(3)"/>
     <expr id="sock_z0"   expr="screw_l + head_h * 0.35"/>
 
@@ -30,6 +29,13 @@
         <vec3 id="p0" x="0" y="0" z="0" fixed="true"/>
         <vec3 id="e1" x="1" y="0" z="0" fixed="true"/>
         <vec3 id="e2" x="0" y="1" z="0" fixed="true"/>
+      </vars>
+    </chart>
+    <chart id="ch_xz">
+      <vars>
+        <vec3 id="p0" x="0" y="0" z="0" fixed="true"/>
+        <vec3 id="e1" x="1" y="0" z="0" fixed="true"/>
+        <vec3 id="e2" x="0" y="0" z="1" fixed="true"/>
       </vars>
     </chart>
     <chart id="ch_head_bot">
@@ -54,11 +60,28 @@
       </vars>
     </chart>
 
-    <sketch id="sk_thread" chart="ch_base">
-      <wire id="w_thd" closed="true" role="outer">
-        <param-curve id="c_thd" param="t" domain="0 1"
-          u-expr="(ref(r_mid) + ref(amp) * cos(2 * PI * t)) * cos(2 * PI * t)"
-          v-expr="(ref(r_mid) + ref(amp) * cos(2 * PI * t)) * sin(2 * PI * t)"/>
+    <!-- Core minor-diameter cylinder for helical thread root attachment -->
+    <sketch id="sk_core" chart="ch_base">
+      <wire id="w_core" closed="true" role="outer">
+        <param-curve id="c_core" param="t" domain="0 1"
+          u-expr="ref(r_min) * cos(2 * PI * t)"
+          v-expr="ref(r_min) * sin(2 * PI * t)"/>
+      </wire>
+    </sketch>
+
+    <!-- ISO 60-degree trapezoidal thread tooth profile in XZ plane -->
+    <sketch id="sk_tooth" chart="ch_xz">
+      <vars>
+        <point2d id="t0" u="ref(r_root)" v="0.04 * ref(pitch)" fixed="true"/>
+        <point2d id="t1" u="ref(r_maj)"  v="0.44 * ref(pitch)" fixed="true"/>
+        <point2d id="t2" u="ref(r_maj)"  v="0.56 * ref(pitch)" fixed="true"/>
+        <point2d id="t3" u="ref(r_root)" v="0.96 * ref(pitch)" fixed="true"/>
+      </vars>
+      <wire id="w_tooth" closed="true" role="outer">
+        <line p0="t0" p1="t1"/>
+        <line p0="t1" p1="t2"/>
+        <line p0="t2" p1="t3"/>
+        <line p0="t3" p1="t0"/>
       </wire>
     </sketch>
 
@@ -93,11 +116,19 @@
       </wire>
     </sketch>
 
-    <brep id="solid_shank">
-      <sweep id="sw_thd" sketch="sk_thread" cap-ends="true">
+    <brep id="solid_core">
+      <sweep id="sw_core" sketch="sk_core" cap-ends="true">
         <trajectory>
-          <translate x="0" y="0" z-expr="ref(screw_l) * v"/>
+          <translate x="0" y="0" z-expr="(ref(screw_l) + 0.5) * v"/>
+        </trajectory>
+      </sweep>
+    </brep>
+
+    <brep id="solid_thread">
+      <sweep id="sw_thd" wire="w_tooth" cap-ends="true">
+        <trajectory>
           <rotate axis="0 0 1" angle-expr="2 * PI * ref(turns) * v"/>
+          <translate x="0" y="0" z-expr="ref(pitch) * ref(turns) * v"/>
         </trajectory>
       </sweep>
     </brep>
@@ -118,8 +149,9 @@
     </brep>
 
     <csg id="screw_solid">
-      <boolean id="body_u" op="union" left="solid_shank" right="solid_head"/>
-      <boolean id="screw_cut" op="subtract" left="body_u" right="solid_socket"/>
+      <boolean id="thd_u"     op="union"    left="solid_core"   right="solid_thread"/>
+      <boolean id="body_u"    op="union"    left="thd_u"        right="solid_head"/>
+      <boolean id="screw_cut" op="subtract" left="body_u"       right="solid_socket"/>
     </csg>
 
     <probe id="screw_volume" type="volume" target="screw_solid"/>
