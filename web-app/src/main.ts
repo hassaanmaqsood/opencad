@@ -268,6 +268,9 @@ async function initApp() {
   const btnToggleTheme = document.getElementById('btn-toggle-theme');
   const telemetryDims = document.getElementById('telemetry-dims');
   const telemetryVol = document.getElementById('telemetry-vol');
+  const telemetryBuild = document.getElementById('telemetry-build');
+  const telemetryBuildLabel = document.getElementById('telemetry-build-label');
+  const telemetryBuildTime = document.getElementById('telemetry-build-time');
   const statTriangles = document.getElementById('stat-triangles');
   const statVertices = document.getElementById('stat-vertices');
   const fpsVal = document.getElementById('fps-val');
@@ -332,8 +335,110 @@ async function initApp() {
   const probesFilter = probesParam ? probesParam.split(',').map(s => s.trim()).filter(Boolean) : undefined;
   const exportsFilter = exportsParam ? exportsParam.split(',').map(s => s.trim()).filter(Boolean) : undefined;
 
-  // Setup LilController if GUI enabled
+  // Live Build Heartbeat & Elapsed Timer Helpers (shared by Code Editor & lil-gui sliders)
+  const formatBuildDuration = (ms: number): string => {
+    if (ms < 1000) return `${Math.round(ms)} ms`;
+    return `${(ms / 1000).toFixed(ms < 10000 ? 2 : 1)} s`;
+  };
+
+  let buildStartTime = 0;
+  let buildTickerId: number | null = null;
+
+  const beginBuildFeedback = (label: string) => {
+    buildStartTime = performance.now();
+    (window as any).__cadBusy = true;
+    if (statusIndicator) statusIndicator.className = 'status-dot status-busy';
+    if (statusMessage) statusMessage.textContent = label;
+    if (brandMark) brandMark.innerHTML = renderControlMarkSvg(20, 'caution');
+    if (telemetryBuild) {
+      telemetryBuild.classList.remove('is-error');
+      telemetryBuild.classList.add('is-building');
+    }
+    if (telemetryBuildLabel) telemetryBuildLabel.textContent = label;
+    if (telemetryBuildTime) telemetryBuildTime.textContent = '0.0 s';
+    document.querySelector('.lil-controller.root')?.classList.add('is-building');
+
+    if (buildTickerId !== null) window.clearInterval(buildTickerId);
+    buildTickerId = window.setInterval(() => {
+      const elapsed = performance.now() - buildStartTime;
+      const txt = `${(elapsed / 1000).toFixed(1)} s`;
+      if (telemetryBuildTime) telemetryBuildTime.textContent = txt;
+      if (statusTiming) statusTiming.textContent = txt;
+    }, 100);
+  };
+
+  const endBuildFeedback = (ok: boolean, elapsedMs: number, label?: string) => {
+    if (buildTickerId !== null) {
+      window.clearInterval(buildTickerId);
+      buildTickerId = null;
+    }
+    (window as any).__cadBusy = false;
+    const formatted = formatBuildDuration(elapsedMs);
+    if (statusTiming) statusTiming.textContent = formatted;
+    if (telemetryBuildTime) telemetryBuildTime.textContent = formatted;
+    if (telemetryBuildLabel) telemetryBuildLabel.textContent = label ?? (ok ? 'Built' : 'Error');
+    if (telemetryBuild) {
+      telemetryBuild.classList.remove('is-building');
+      telemetryBuild.classList.toggle('is-error', !ok);
+    }
+    document.querySelector('.lil-controller.root')?.classList.remove('is-building');
+  };
+
+  // Setup LilController if GUI enabled (with coalesced latest-value slider queue)
   let lilController: LilController | null = null;
+  let paramBuildInFlight = false;
+  let paramDebounceTimer: number | null = null;
+  const pendingParamUpdates = new Map<string, number>();
+
+  const flushParamUpdates = async () => {
+    if (paramBuildInFlight || pendingParamUpdates.size === 0) return;
+    paramBuildInFlight = true;
+    try {
+      while (pendingParamUpdates.size > 0) {
+        // Snapshot & clear so any new drag events arriving during WASM evaluation coalesce cleanly
+        const entries = Array.from(pendingParamUpdates.entries());
+        pendingParamUpdates.clear();
+        const lastEntry = entries[entries.length - 1];
+        const t0 = performance.now();
+        beginBuildFeedback(`Building (${lastEntry[0]})…`);
+
+        let res: any = null;
+        for (const [varId, val] of entries) {
+          res = await bridge.setCDMLVar(varId, val, probesFilter ?? activeProbeIds);
+        }
+        const elapsed = performance.now() - t0;
+
+        if (res && res.status === 0) {
+          if (statusIndicator) statusIndicator.className = 'status-dot status-ok';
+          if (statusMessage) statusMessage.textContent = 'Ready (CDML Valid)';
+          if (brandMark) brandMark.innerHTML = renderControlMarkSvg(20, 'nominal');
+          if (res.mesh) {
+            viewer.meshManager.updateFromCdmlMesh(res.mesh);
+            updateTelemetry(res.probes);
+            if (statTriangles) statTriangles.textContent = String(res.mesh.triangleCount);
+            if (statVertices) statVertices.textContent = String(res.mesh.vertexCount);
+          }
+          if (res.probes && lilController) {
+            lilController.updateProbes(res.probes);
+          }
+          endBuildFeedback(true, elapsed, 'Built');
+        } else {
+          if (statusIndicator) statusIndicator.className = 'status-dot status-err';
+          if (statusMessage) statusMessage.textContent = res?.diagnostic || 'Parameter evaluation error';
+          if (brandMark) brandMark.innerHTML = renderControlMarkSvg(20, 'fault');
+          endBuildFeedback(false, elapsed, 'Error');
+        }
+      }
+    } catch (err: any) {
+      console.error('Error changing param:', err);
+      endBuildFeedback(false, performance.now() - buildStartTime, 'Error');
+    } finally {
+      paramBuildInFlight = false;
+      if (pendingParamUpdates.size > 0) {
+        void flushParamUpdates();
+      }
+    }
+  };
 
   if (shouldShowGui) {
     lilController = new LilController(viewportContainer || document.body, {
@@ -341,26 +446,17 @@ async function initApp() {
       vars: varsFilter,
       probes: probesFilter,
       exports: exportsFilter,
-      onParamChange: async (varId: string, val: number) => {
-        (window as any).__cadBusy = true;
-        try {
-          const res = await bridge.setCDMLVar(varId, val, probesFilter ?? activeProbeIds);
-          if (res.status === 0) {
-            if (res.mesh) {
-              viewer.meshManager.updateFromCdmlMesh(res.mesh);
-              updateTelemetry(res.probes);
-              if (statTriangles) statTriangles.textContent = String(res.mesh.triangleCount);
-              if (statVertices) statVertices.textContent = String(res.mesh.vertexCount);
-            }
-            if (res.probes && lilController) {
-              lilController.updateProbes(res.probes);
-            }
-          }
-        } catch (err) {
-          console.error('Error changing param:', varId, err);
-        } finally {
-          (window as any).__cadBusy = false;
+      onParamChange: (varId: string, val: number) => {
+        pendingParamUpdates.set(varId, val);
+        if (paramBuildInFlight) {
+          if (telemetryBuildLabel) telemetryBuildLabel.textContent = `Queued (${varId})…`;
+          return;
         }
+        if (paramDebounceTimer !== null) window.clearTimeout(paramDebounceTimer);
+        paramDebounceTimer = window.setTimeout(() => {
+          paramDebounceTimer = null;
+          void flushParamUpdates();
+        }, 60);
       },
       onAction: async (actionId: string) => {
         try {
@@ -450,17 +546,7 @@ async function initApp() {
 
   const evaluateCode = async (xml: string) => {
     const t0 = performance.now();
-
-    if (statusIndicator) {
-      statusIndicator.className = 'status-dot status-busy';
-    }
-    if (statusMessage) {
-      statusMessage.textContent = 'Evaluating CDML...';
-    }
-    if (brandMark) {
-      brandMark.innerHTML = renderControlMarkSvg(20, 'caution');
-    }
-    (window as any).__cadBusy = true;
+    beginBuildFeedback('Building…');
 
     try {
       const imports = await resolveImports(currentDocUrl, xml);
@@ -470,9 +556,8 @@ async function initApp() {
       if (res.probes) {
         activeProbeIds = Object.keys(res.probes);
       }
-      (window as any).__cadBusy = false;
-      const elapsed = Math.round(performance.now() - t0);
-      if (statusTiming) statusTiming.textContent = `${elapsed} ms`;
+      const elapsed = performance.now() - t0;
+      endBuildFeedback(res.status === 0, elapsed, res.status === 0 ? 'Built' : 'Error');
 
       if (res.status === 0) {
         if (statusIndicator) statusIndicator.className = 'status-dot status-ok';
@@ -594,7 +679,7 @@ async function initApp() {
 
       return res;
     } catch (err: any) {
-      (window as any).__cadBusy = false;
+      endBuildFeedback(false, performance.now() - t0, 'Error');
       if (statusIndicator) statusIndicator.className = 'status-dot status-err';
       if (statusMessage) statusMessage.textContent = err.message || 'Evaluation error';
       if (brandMark) brandMark.innerHTML = renderControlMarkSvg(20, 'fault');

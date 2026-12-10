@@ -873,6 +873,61 @@ html, body {
   margin: 0 var(--space-1);
 }
 
+/* Live Build Heartbeat & Timing in Telemetry HUD */
+.telemetry-build {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11px;
+  font-weight: 400;
+  color: var(--ink-2);
+  transition: color 160ms ease;
+}
+
+.build-heartbeat-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--state-nominal, #16A34A);
+  display: inline-block;
+  flex-shrink: 0;
+  transition: background-color 160ms ease, box-shadow 160ms ease;
+}
+
+.telemetry-build.is-building {
+  color: var(--accent, #0C71E4);
+  font-weight: 500;
+}
+
+.telemetry-build.is-building .build-heartbeat-dot {
+  background: var(--accent, #0C71E4);
+  animation: cad-heartbeat 1.05s ease-in-out infinite;
+}
+
+.telemetry-build.is-error {
+  color: var(--state-fault, #DC2626);
+}
+
+.telemetry-build.is-error .build-heartbeat-dot {
+  background: var(--state-fault, #DC2626);
+}
+
+.lil-controller.root.is-building {
+  border-color: var(--accent, #0C71E4) !important;
+  box-shadow: 0 0 0 1px rgba(12, 113, 228, 0.35), var(--shadow-dock) !important;
+}
+
+@keyframes cad-heartbeat {
+  0%, 100% {
+    transform: scale(0.9);
+    box-shadow: 0 0 0 0 rgba(12, 113, 228, 0.65);
+  }
+  50% {
+    transform: scale(1.25);
+    box-shadow: 0 0 0 6px rgba(12, 113, 228, 0);
+  }
+}
+
 /* ========================================================================== */
 /* Embed Mode, Publication Snapshot Mode (§5.7–§5.8) & URL Toggle Controls    */
 /* ========================================================================== */

@@ -1342,8 +1342,8 @@ const OctreeContext = struct {
                     }
                 }
 
-                // Require substantial geometric error reduction on the ridge point
-                if (@abs(cur_f) >= 0.35 * mid_err) continue;
+                // Require substantial geometric error reduction and tight on-surface convergence
+                if (@abs(cur_f) >= 0.35 * mid_err or @abs(cur_f) > 0.025) continue;
 
                 // Validate orientation and quality of all 4 child triangles before committing split
                 const p_opp0 = brep.vertices.items[opp0];
@@ -1364,7 +1364,7 @@ const OctreeContext = struct {
                     @min(surface_brep.triQuality3D(pu, p_ridge, p_opp0), surface_brep.triQuality3D(p_ridge, pv, p_opp0)),
                     @min(surface_brep.triQuality3D(pv, p_ridge, p_opp1), surface_brep.triQuality3D(p_ridge, pu, p_opp1)),
                 );
-                if (min_child_q < 0.06) continue;
+                if (min_child_q < 0.14) continue;
 
                 const w_idx: u32 = @intCast(brep.vertices.items.len);
                 const ridge_nrm = nu.add(nv).normalize();
@@ -2223,7 +2223,7 @@ const AdaptiveOctreeBuilder = struct {
 
     fn buildNode(self: *AdaptiveOctreeBuilder, depth: u5, cmin: Vec3d, cmax: Vec3d, tape_off: usize) u32 {
         if (self.ctx.grad_zero_detected) return 0;
-        if (self.nodes.items.len >= ADAPT_MAX_NODES) return 0;
+        if (self.nodes.items.len >= ADAPT_MAX_NODES + 8192) return 0;
 
         const box_intervals = [3]Interval{
             Interval.init(cmin.x, cmax.x),
@@ -2270,7 +2270,7 @@ const AdaptiveOctreeBuilder = struct {
         if (use_shortened) self.ctx.expr_ptr = &shortened_expr;
         defer self.ctx.expr_ptr = prev_expr;
 
-        if (depth >= self.min_depth) {
+        if (depth >= self.min_depth or self.nodes.items.len + 16 >= ADAPT_MAX_NODES) {
             var corner_f: [8]f64 = undefined;
             const mask = self.evalCellCorners(cmin, cmax, &corner_f);
             const at_max = (depth >= self.max_depth) or (self.nodes.items.len + 16 >= ADAPT_MAX_NODES);

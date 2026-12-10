@@ -4929,6 +4929,105 @@ fn stitchAndCleanCsgMesh(out: *BRepSolid, allocator: std.mem.Allocator) !void {
         }
         if (!flipped_any) break;
     }
+
+    // --- Stage 4: Disconnected Micro-Island Debris Pruner ---
+    // Drops tiny disconnected 1..4 triangle clipping shards (< 0.5% of total area) left floating
+    // along curved CSG cut seams without touching any genuine multi-body solid component.
+    {
+        const v_count = out.vertices.items.len;
+        const tri_count = out.indices.items.len / 3;
+        if (tri_count >= 16 and v_count >= 4) {
+            var pos_map = std.AutoHashMap(u64, u32).init(allocator);
+            defer pos_map.deinit();
+            const pos_id = try allocator.alloc(u32, v_count);
+            defer allocator.free(pos_id);
+            var num_pos: u32 = 0;
+            for (out.vertices.items, 0..) |vp, vi| {
+                const pk = hashPosOnlyKey(vp);
+                if (pos_map.get(pk)) |pid| {
+                    pos_id[vi] = pid;
+                } else {
+                    try pos_map.put(pk, num_pos);
+                    pos_id[vi] = num_pos;
+                    num_pos += 1;
+                }
+            }
+
+            const parent = try allocator.alloc(u32, num_pos);
+            defer allocator.free(parent);
+            for (0..num_pos) |i| parent[i] = @intCast(i);
+
+            const ufFind = struct {
+                fn find(par: []u32, x0: u32) u32 {
+                    var x = x0;
+                    while (par[x] != x) {
+                        par[x] = par[par[x]];
+                        x = par[x];
+                    }
+                    return x;
+                }
+                fn unite(par: []u32, a: u32, b: u32) void {
+                    const ra = find(par, a);
+                    const rb = find(par, b);
+                    if (ra != rb) par[rb] = ra;
+                }
+            };
+
+            for (0..tri_count) |t| {
+                const pa = pos_id[out.indices.items[t * 3 + 0]];
+                const pb = pos_id[out.indices.items[t * 3 + 1]];
+                const pc = pos_id[out.indices.items[t * 3 + 2]];
+                ufFind.unite(parent, pa, pb);
+                ufFind.unite(parent, pb, pc);
+            }
+
+            const comp_tris = try allocator.alloc(u32, num_pos);
+            defer allocator.free(comp_tris);
+            @memset(comp_tris, 0);
+            const comp_area = try allocator.alloc(f64, num_pos);
+            defer allocator.free(comp_area);
+            @memset(comp_area, 0.0);
+
+            var total_area: f64 = 0.0;
+            for (0..tri_count) |t| {
+                const idx0 = out.indices.items[t * 3 + 0];
+                const idx1 = out.indices.items[t * 3 + 1];
+                const idx2 = out.indices.items[t * 3 + 2];
+                const r = ufFind.find(parent, pos_id[idx0]);
+                const area = 0.5 * out.vertices.items[idx1].sub(out.vertices.items[idx0]).cross(out.vertices.items[idx2].sub(out.vertices.items[idx0])).length();
+                comp_tris[r] += 1;
+                comp_area[r] += area;
+                total_area += area;
+            }
+
+            const area_thresh = total_area * 0.005;
+            var write_t: usize = 0;
+            for (0..tri_count) |t| {
+                const idx0 = out.indices.items[t * 3 + 0];
+                const idx1 = out.indices.items[t * 3 + 1];
+                const idx2 = out.indices.items[t * 3 + 2];
+                const r = ufFind.find(parent, pos_id[idx0]);
+                if (comp_tris[r] <= 4 and comp_area[r] < area_thresh) continue;
+                if (write_t != t) {
+                    out.indices.items[write_t * 3 + 0] = idx0;
+                    out.indices.items[write_t * 3 + 1] = idx1;
+                    out.indices.items[write_t * 3 + 2] = idx2;
+                    if (t < out.triangle_to_topo_id.items.len) {
+                        out.triangle_to_topo_id.items[write_t] = out.triangle_to_topo_id.items[t];
+                    }
+                    if (t < out.triangle_curvatures.items.len) {
+                        out.triangle_curvatures.items[write_t] = out.triangle_curvatures.items[t];
+                    }
+                }
+                write_t += 1;
+            }
+            if (write_t > 0 and write_t < tri_count) {
+                out.indices.items.len = write_t * 3;
+                if (out.triangle_to_topo_id.items.len > write_t) out.triangle_to_topo_id.items.len = write_t;
+                if (out.triangle_curvatures.items.len > write_t) out.triangle_curvatures.items.len = write_t;
+            }
+        }
+    }
 }
 
 // ============================================================================

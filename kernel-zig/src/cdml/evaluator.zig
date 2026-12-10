@@ -2319,8 +2319,17 @@ fn constructImplicitSolid(ev: *DocumentEvaluator, node: *const XmlNode) !u64 {
         }
         if (d_node.getAttr("octree-depth")) |s| {
             const d_val = std.fmt.parseInt(u32, s, 10) catch @as(u32, config.default_octree_depth);
-            parsed_depth = @intCast(std.math.clamp(d_val, @as(u32, config.min_octree_depth), @as(u32, config.max_octree_depth)));
-            if (!has_explicit_max_depth) parsed_max_depth = parsed_depth;
+            if (d_val > @as(u32, config.max_octree_depth)) {
+                // Auto-route octree-depth 7..8 to adaptive octree (4 -> 6) so high-detail requests
+                // refine sharp creases and thin TPMS walls within WASM memory & latency budgets.
+                parsed_depth = 4;
+                parsed_max_depth = 6;
+                has_explicit_max_depth = true;
+                if (adapt_tol <= 0.0) adapt_tol = 0.02;
+            } else {
+                parsed_depth = @intCast(std.math.clamp(d_val, @as(u32, config.min_octree_depth), @as(u32, config.max_octree_depth)));
+                if (!has_explicit_max_depth) parsed_max_depth = parsed_depth;
+            }
         }
         if (d_node.getAttr("adapt-tol")) |s| {
             adapt_tol = std.fmt.parseFloat(f64, s) catch 0.0;
