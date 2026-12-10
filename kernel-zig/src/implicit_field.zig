@@ -24,6 +24,8 @@ pub var last_domain_clipped_corners: usize = 0;
 pub var last_singularities_filtered: usize = 0;
 pub var last_folds_before_repair: usize = 0;
 pub var last_folds_after_repair: usize = 0;
+pub var last_tape_shortened_ops: usize = 0;
+pub var last_adaptive_leaves: usize = 0;
 
 pub const ImplicitSolid = struct {
     solid_id: u32,
@@ -202,6 +204,18 @@ pub fn solid_implicit_field_WithOptions(
     qef_reg: f64,
     fold_repair_iters: usize,
 ) u64 {
+    return solid_implicit_field_Adaptive(scalar_expr_h, bbox_ptr, octree_depth, octree_depth, 0.0, qef_reg, fold_repair_iters);
+}
+
+pub fn solid_implicit_field_Adaptive(
+    scalar_expr_h: u64,
+    bbox_ptr: [*]const f64,
+    min_depth_in: u5,
+    max_depth_in: u5,
+    adapt_tol_in: f64,
+    qef_reg: f64,
+    fold_repair_iters: usize,
+) u64 {
     const alloc = memory.persistent_allocator;
     const solid_id = next_implicit_id;
     next_implicit_id += 1;
@@ -209,10 +223,16 @@ pub fn solid_implicit_field_WithOptions(
     const b_min = Vec3d.init(bbox_ptr[0], bbox_ptr[1], bbox_ptr[2]);
     const b_max = Vec3d.init(bbox_ptr[3], bbox_ptr[4], bbox_ptr[5]);
 
-    const depth: u5 = if (octree_depth >= config.min_octree_depth and octree_depth <= config.max_octree_depth)
-        octree_depth
+    const min_depth: u5 = if (min_depth_in >= config.min_octree_depth and min_depth_in <= config.max_octree_depth)
+        min_depth_in
     else
         config.default_octree_depth;
+    const adapt_tol: f64 = if (adapt_tol_in > 0.0 and std.math.isFinite(adapt_tol_in)) adapt_tol_in else 0.0;
+    // Adaptive octree safely permits up to depth 8 (256^3 effective crease resolution) with a hard node cap
+    const max_depth: u5 = if (adapt_tol > 0.0)
+        @intCast(std.math.clamp(@as(u32, max_depth_in), @as(u32, min_depth), 8))
+    else
+        min_depth;
     const reg: f64 = if (qef_reg > 0.0) qef_reg else config.default_qef_reg;
     const clamped_repair_iters: usize = @min(fold_repair_iters, 16);
 
@@ -221,7 +241,7 @@ pub fn solid_implicit_field_WithOptions(
         .scalar_expr_h = scalar_expr_h,
         .bbox_min = b_min,
         .bbox_max = b_max,
-        .octree_depth = depth,
+        .octree_depth = max_depth,
         .qef_reg = reg,
     };
 
@@ -230,7 +250,11 @@ pub fn solid_implicit_field_WithOptions(
     implicit_store.put(handle, solid) catch return 0;
 
     last_implicit_status = 0;
-    meshImplicitSolidOctree(handle, solid_id, scalar_expr_h, b_min, b_max, depth, reg, clamped_repair_iters, alloc);
+    if (adapt_tol > 0.0 and max_depth > min_depth) {
+        meshImplicitSolidAdaptiveOctree(handle, solid_id, scalar_expr_h, b_min, b_max, min_depth, max_depth, adapt_tol, reg, clamped_repair_iters, alloc);
+    } else {
+        meshImplicitSolidOctree(handle, solid_id, scalar_expr_h, b_min, b_max, min_depth, reg, clamped_repair_iters, alloc);
+    }
     if (last_implicit_status != 0) {
         _ = implicit_store.remove(handle);
         surface_brep.solid_free(handle);
@@ -248,6 +272,7 @@ const OctreeContext = struct {
 
     expr_h: u64,
     expr_ptr: ?*const autodiff.Expression,
+    tape_pool: []autodiff.Instruction = &.{},
     has_div: bool,
     solid_id: u32,
     b_min: Vec3d,
@@ -809,7 +834,7 @@ const OctreeContext = struct {
         return self.cell_comp_vert_map.get((cell_key << 3) | @as(u64, comp));
     }
 
-    fn subdivideOctree(self: *OctreeContext, depth: u5, ix: usize, iy: usize, iz: usize) void {
+    fn subdivideOctree(self: *OctreeContext, depth: u5, ix: usize, iy: usize, iz: usize, tape_off: usize) void {
         if (self.grad_zero_detected) return;
 
         const scale: usize = @as(usize, 1) << (self.max_depth - depth);
@@ -829,16 +854,28 @@ const OctreeContext = struct {
         const y1 = self.b_min.y + @as(f64, @floatFromInt(sy1)) * self.dy;
         const z1 = self.b_min.z + @as(f64, @floatFromInt(sz1)) * self.dz;
 
-        // Evaluate guaranteed Interval Arithmetic bounds [F_min, F_max] on cell box (§3.2, §8.3)
+        // Evaluate guaranteed Interval Arithmetic bounds [F_min, F_max] AND shorten RPN sub-tape (§3.2, §8.3)
         const box_intervals = [3]Interval{
             Interval.init(x0, x1),
             Interval.init(y0, y1),
             Interval.init(z0, z1),
         };
-        const raw_bounds = if (self.expr_ptr) |ep|
-            ep.evalInterval(&box_intervals)
-        else
-            autodiff.expr_eval_interval(self.expr_h, &box_intervals);
+        var shortened_expr: autodiff.Expression = undefined;
+        var next_tape_off = tape_off;
+        var use_shortened = false;
+        const raw_bounds = if (self.expr_ptr) |ep| blk: {
+            if (tape_off + ep.instructions.len <= self.tape_pool.len) {
+                const sr = ep.evalIntervalAndShorten(&box_intervals, self.tape_pool[tape_off .. tape_off + ep.instructions.len]);
+                if (sr.len > 0 and sr.len <= ep.instructions.len) {
+                    shortened_expr = .{ .instructions = self.tape_pool[tape_off .. tape_off + sr.len], .allocator = ep.allocator };
+                    next_tape_off = tape_off + sr.len;
+                    use_shortened = true;
+                    if (sr.len < ep.instructions.len) last_tape_shortened_ops += (ep.instructions.len - sr.len);
+                }
+                break :blk sr.interval;
+            }
+            break :blk ep.evalInterval(&box_intervals);
+        } else autodiff.expr_eval_interval(self.expr_h, &box_intervals);
 
         // Intersect interval bounds with exact <domain> bounding box interval [d_dom_min, d_dom_max]
         const dx_min = @max(self.domain_min.x - x1, x0 - self.domain_max.x);
@@ -863,17 +900,21 @@ const OctreeContext = struct {
             return;
         }
 
+        const prev_expr = self.expr_ptr;
+        if (use_shortened) self.expr_ptr = &shortened_expr;
+        defer self.expr_ptr = prev_expr;
+
         if (depth == self.max_depth) {
             self.processLeafCell(sx0, sy0, sz0);
             return;
         }
 
-        // Recurse into 8 children octants
+        // Recurse into 8 children octants using shortened tape
         const next_d: u5 = depth + 1;
         for (0..2) |oz| {
             for (0..2) |oy| {
                 for (0..2) |ox| {
-                    self.subdivideOctree(next_d, ix * 2 + ox, iy * 2 + oy, iz * 2 + oz);
+                    self.subdivideOctree(next_d, ix * 2 + ox, iy * 2 + oy, iz * 2 + oz, next_tape_off);
                 }
             }
         }
@@ -1666,12 +1707,17 @@ fn meshImplicitSolidOctree(
 
     const expr_ptr = autodiff.getExpressionPtr(expr_h);
     const has_div = if (expr_ptr) |ep| ep.hasDivOp() else true;
+    const tape_pool_len: usize = if (expr_ptr) |ep| ep.instructions.len * (@as(usize, max_depth) + 2) else 0;
+    const tape_pool: []autodiff.Instruction = if (tape_pool_len > 0) alloc.alloc(autodiff.Instruction, tape_pool_len) catch &.{} else &.{};
+    defer if (tape_pool.len > 0) alloc.free(tape_pool);
+    last_tape_shortened_ops = 0;
 
     var brep = BRepSolid.init(alloc, solid_id);
 
     var ctx = OctreeContext{
         .expr_h = expr_h,
         .expr_ptr = expr_ptr,
+        .tape_pool = tape_pool,
         .has_div = has_div,
         .solid_id = solid_id,
         .b_min = pad_min,
@@ -1709,11 +1755,11 @@ fn meshImplicitSolidOctree(
     defer ctx.vert_qef_rank.deinit(alloc);
     defer ctx.active_leaves.deinit(alloc);
 
-    // 1. Adaptive Octree subdivision with Interval Arithmetic pruning across root tiles
+    // 1. Adaptive Octree subdivision with Interval Arithmetic pruning + tape shortening across root tiles
     for (0..rz) |tz| {
         for (0..ry) |ty| {
             for (0..rx) |tx| {
-                ctx.subdivideOctree(0, tx, ty, tz);
+                ctx.subdivideOctree(0, tx, ty, tz, 0);
             }
         }
     }
@@ -1796,6 +1842,505 @@ fn meshImplicitSolidOctree(
     // 2C. P0 Field-guided fold & needle repair (f64 exact-AD mdc-repair)
     ctx.repairFoldedAndNeedleTriangles(fold_repair_iters);
 
+    surface_brep.solid_brep_store.put(handle, brep) catch {};
+}
+
+const ADAPT_INVALID_VERT: u32 = std.math.maxInt(u32);
+const ADAPT_MAX_NODES: usize = 120_000;
+
+const AdaptNode = struct {
+    is_leaf: bool = true,
+    depth: u5 = 0,
+    corner_mask: u8 = 0,
+    vert_idx: u32 = ADAPT_INVALID_VERT,
+    children: [8]u32 = .{ 0, 0, 0, 0, 0, 0, 0, 0 },
+};
+
+const AdaptiveOctreeBuilder = struct {
+    ctx: *OctreeContext,
+    nodes: std.ArrayList(AdaptNode),
+    min_depth: u5,
+    max_depth: u5,
+    adapt_tol: f64,
+    face_id: surface_brep.TopoId,
+    leaf_count: usize = 0,
+
+    fn evalCellCorners(self: *AdaptiveOctreeBuilder, cmin: Vec3d, cmax: Vec3d, out_f: *[8]f64) u8 {
+        var mask: u8 = 0;
+        for (0..8) |ci| {
+            const x = if ((ci & 1) != 0) cmax.x else cmin.x;
+            const y = if ((ci & 2) != 0) cmax.y else cmin.y;
+            const z = if ((ci & 4) != 0) cmax.z else cmin.z;
+            const fv = self.ctx.evalBoundedPoint(x, y, z);
+            out_f[ci] = fv;
+            if (fv <= 0.0) mask |= (@as(u8, 1) << @as(u3, @intCast(ci)));
+        }
+        return mask;
+    }
+
+    fn tryBuildLeaf(self: *AdaptiveOctreeBuilder, depth: u5, cmin: Vec3d, cmax: Vec3d, mask: u8, corner_f: *const [8]f64, force_leaf: bool) ?u32 {
+        if (mask == 0 or mask == 0xFF) return null;
+
+        const edges = [12][2]usize{
+            .{ 0, 1 }, .{ 2, 3 }, .{ 4, 5 }, .{ 6, 7 },
+            .{ 0, 2 }, .{ 1, 3 }, .{ 4, 6 }, .{ 5, 7 },
+            .{ 0, 4 }, .{ 1, 5 }, .{ 2, 6 }, .{ 3, 7 },
+        };
+        var edge_pts: [12]Vec3d = undefined;
+        var edge_nrms: [12]Vec3d = undefined;
+        var crossing_count: usize = 0;
+
+        for (edges) |e| {
+            const fa = corner_f[e[0]];
+            const fb = corner_f[e[1]];
+            if ((fa <= 0.0 and fb > 0.0) or (fa > 0.0 and fb <= 0.0)) {
+                const pa = Vec3d.init(
+                    if ((e[0] & 1) != 0) cmax.x else cmin.x,
+                    if ((e[0] & 2) != 0) cmax.y else cmin.y,
+                    if ((e[0] & 4) != 0) cmax.z else cmin.z,
+                );
+                const pb = Vec3d.init(
+                    if ((e[1] & 1) != 0) cmax.x else cmin.x,
+                    if ((e[1] & 2) != 0) cmax.y else cmin.y,
+                    if ((e[1] & 4) != 0) cmax.z else cmin.z,
+                );
+                const pk = self.ctx.findEdgeZeroCrossing(pa, pb, fa, fb);
+                var g: [3]f64 = undefined;
+                const nk = self.ctx.evalSurfaceNormalAt(pk, &g) orelse {
+                    // Graceful zero-gradient tie nudge (Omega-style) before failing
+                    const mid_nudge = pa.add(pb.sub(pa).scale(0.501));
+                    const nk2 = self.ctx.evalSurfaceNormalAt(mid_nudge, &g) orelse {
+                        if (force_leaf) self.ctx.grad_zero_detected = true;
+                        return null;
+                    };
+                    edge_pts[crossing_count] = pk;
+                    edge_nrms[crossing_count] = nk2;
+                    crossing_count += 1;
+                    continue;
+                };
+                edge_pts[crossing_count] = pk;
+                edge_nrms[crossing_count] = nk;
+                crossing_count += 1;
+            }
+        }
+        if (crossing_count == 0) return null;
+
+        if (!force_leaf) {
+            // Check whether cell is smooth/planar enough to stop subdividing early:
+            // 1. Must have a single connected inside-corner component
+            var visited: u8 = 0;
+            var comps: usize = 0;
+            for (0..8) |c| {
+                const bit = @as(u8, 1) << @as(u3, @intCast(c));
+                if ((mask & bit) != 0 and (visited & bit) == 0) {
+                    comps += 1;
+                    if (comps > 1) return null;
+                    var q: [8]usize = undefined;
+                    var qh: usize = 0;
+                    var qt: usize = 0;
+                    q[qt] = c;
+                    qt += 1;
+                    visited |= bit;
+                    while (qh < qt) {
+                        const cur = q[qh];
+                        qh += 1;
+                        inline for ([3]usize{ 1, 2, 4 }) |fl| {
+                            const nb = cur ^ fl;
+                            const nbit = @as(u8, 1) << @as(u3, @intCast(nb));
+                            if ((mask & nbit) != 0 and (visited & nbit) == 0) {
+                                visited |= nbit;
+                                q[qt] = nb;
+                                qt += 1;
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 2. Normal spread check (reject early stop on sharp creases/corners)
+            var avg_n = Vec3d.zero();
+            for (0..crossing_count) |k| avg_n = avg_n.add(edge_nrms[k]);
+            avg_n = avg_n.normalize();
+            for (0..crossing_count) |k| {
+                if (edge_nrms[k].dot(avg_n) < 0.90) return null;
+            }
+
+            // 3. Evaluate candidate QEF vertex and verify residual <= adapt_tol
+            const saved_vlen = self.ctx.brep.vertices.items.len;
+            const saved_rlen = self.ctx.vert_qef_rank.items.len;
+            const v_idx = self.ctx.solveComponentVertex(cmin, cmax, edge_pts[0..crossing_count], edge_nrms[0..crossing_count]);
+            const v_pos = self.ctx.brep.vertices.items[v_idx];
+            const rank = self.ctx.vert_qef_rank.items[v_idx];
+            var qef_sq: f64 = 0.0;
+            for (0..crossing_count) |k| {
+                const d = edge_nrms[k].dot(v_pos.sub(edge_pts[k]));
+                qef_sq += d * d;
+            }
+            const rms = @sqrt(qef_sq / @as(f64, @floatFromInt(crossing_count)));
+            const f_err = @abs(self.ctx.evalBoundedPoint(v_pos.x, v_pos.y, v_pos.z));
+            if (rank >= 2 or rms > self.adapt_tol or f_err > self.adapt_tol) {
+                // Roll back vertex and subdivide further
+                self.ctx.brep.vertices.items.len = saved_vlen;
+                self.ctx.brep.normals.items.len = saved_vlen;
+                self.ctx.vert_qef_rank.items.len = saved_rlen;
+                return null;
+            }
+            const node_idx: u32 = @intCast(self.nodes.items.len);
+            self.nodes.append(self.ctx.alloc, .{
+                .is_leaf = true,
+                .depth = depth,
+                .corner_mask = mask,
+                .vert_idx = v_idx,
+            }) catch return null;
+            self.leaf_count += 1;
+            return node_idx;
+        }
+
+        const v_idx = self.ctx.solveComponentVertex(cmin, cmax, edge_pts[0..crossing_count], edge_nrms[0..crossing_count]);
+        const node_idx: u32 = @intCast(self.nodes.items.len);
+        self.nodes.append(self.ctx.alloc, .{
+            .is_leaf = true,
+            .depth = depth,
+            .corner_mask = mask,
+            .vert_idx = v_idx,
+        }) catch return null;
+        self.leaf_count += 1;
+        return node_idx;
+    }
+
+    fn buildNode(self: *AdaptiveOctreeBuilder, depth: u5, cmin: Vec3d, cmax: Vec3d, tape_off: usize) u32 {
+        if (self.ctx.grad_zero_detected) return 0;
+        if (self.nodes.items.len >= ADAPT_MAX_NODES) return 0;
+
+        const box_intervals = [3]Interval{
+            Interval.init(cmin.x, cmax.x),
+            Interval.init(cmin.y, cmax.y),
+            Interval.init(cmin.z, cmax.z),
+        };
+        var shortened_expr: autodiff.Expression = undefined;
+        var next_tape_off = tape_off;
+        var use_shortened = false;
+        const raw_bounds = if (self.ctx.expr_ptr) |ep| blk: {
+            if (tape_off + ep.instructions.len <= self.ctx.tape_pool.len) {
+                const sr = ep.evalIntervalAndShorten(&box_intervals, self.ctx.tape_pool[tape_off .. tape_off + ep.instructions.len]);
+                if (sr.len > 0 and sr.len <= ep.instructions.len) {
+                    shortened_expr = .{ .instructions = self.ctx.tape_pool[tape_off .. tape_off + sr.len], .allocator = ep.allocator };
+                    next_tape_off = tape_off + sr.len;
+                    use_shortened = true;
+                    if (sr.len < ep.instructions.len) last_tape_shortened_ops += (ep.instructions.len - sr.len);
+                }
+                break :blk sr.interval;
+            }
+            break :blk ep.evalInterval(&box_intervals);
+        } else autodiff.expr_eval_interval(self.ctx.expr_h, &box_intervals);
+
+        const dx_min = @max(self.ctx.domain_min.x - cmax.x, cmin.x - self.ctx.domain_max.x);
+        const dy_min = @max(self.ctx.domain_min.y - cmax.y, cmin.y - self.ctx.domain_max.y);
+        const dz_min = @max(self.ctx.domain_min.z - cmax.z, cmin.z - self.ctx.domain_max.z);
+        const d_dom_min = @max(dx_min, @max(dy_min, dz_min));
+
+        const dx_max = @max(self.ctx.domain_min.x - cmin.x, cmax.x - self.ctx.domain_max.x);
+        const dy_max = @max(self.ctx.domain_min.y - cmin.y, cmax.y - self.ctx.domain_max.y);
+        const dz_max = @max(self.ctx.domain_min.z - cmin.z, cmax.z - self.ctx.domain_max.z);
+        const d_dom_max = @max(dx_max, @max(dy_max, dz_max));
+
+        const f_min = @max(raw_bounds.min, d_dom_min);
+        const f_max = @max(raw_bounds.max, d_dom_max);
+
+        if (f_min <= 0.0) self.ctx.any_negative_sampled = true;
+        if (f_min > 1e-9 or f_max < -1e-9) {
+            self.ctx.pruned_nodes += 1;
+            return 0;
+        }
+
+        const prev_expr = self.ctx.expr_ptr;
+        if (use_shortened) self.ctx.expr_ptr = &shortened_expr;
+        defer self.ctx.expr_ptr = prev_expr;
+
+        if (depth >= self.min_depth) {
+            var corner_f: [8]f64 = undefined;
+            const mask = self.evalCellCorners(cmin, cmax, &corner_f);
+            const at_max = (depth >= self.max_depth) or (self.nodes.items.len + 16 >= ADAPT_MAX_NODES);
+            if (at_max) {
+                return self.tryBuildLeaf(depth, cmin, cmax, mask, &corner_f, true) orelse 0;
+            }
+            if (mask != 0 and mask != 0xFF) {
+                if (self.tryBuildLeaf(depth, cmin, cmax, mask, &corner_f, false)) |leaf_id| {
+                    return leaf_id;
+                }
+            }
+        }
+
+        // Reserve internal node slot before recursing
+        const my_idx: u32 = @intCast(self.nodes.items.len);
+        self.nodes.append(self.ctx.alloc, .{
+            .is_leaf = false,
+            .depth = depth,
+        }) catch return 0;
+
+        const mid = cmin.add(cmax).scale(0.5);
+        var any_child = false;
+        var ch: [8]u32 = .{ 0, 0, 0, 0, 0, 0, 0, 0 };
+        for (0..8) |ci| {
+            const sub_min = Vec3d.init(
+                if ((ci & 1) != 0) mid.x else cmin.x,
+                if ((ci & 2) != 0) mid.y else cmin.y,
+                if ((ci & 4) != 0) mid.z else cmin.z,
+            );
+            const sub_max = Vec3d.init(
+                if ((ci & 1) != 0) cmax.x else mid.x,
+                if ((ci & 2) != 0) cmax.y else mid.y,
+                if ((ci & 4) != 0) cmax.z else mid.z,
+            );
+            const cid = self.buildNode(depth + 1, sub_min, sub_max, next_tape_off);
+            ch[ci] = cid;
+            if (cid != 0) any_child = true;
+        }
+        if (!any_child) return 0;
+        self.nodes.items[my_idx].children = ch;
+        return my_idx;
+    }
+
+    inline fn childOrSelf(self: *const AdaptiveOctreeBuilder, n_idx: u32, c: usize) u32 {
+        if (n_idx == 0) return 0;
+        const n = self.nodes.items[n_idx];
+        return if (n.is_leaf) n_idx else n.children[c];
+    }
+
+    fn cellProc(self: *AdaptiveOctreeBuilder, n_idx: u32) void {
+        if (n_idx == 0) return;
+        const n = self.nodes.items[n_idx];
+        if (n.is_leaf) return;
+        const ch = n.children;
+        for (ch) |c| self.cellProc(c);
+
+        // 12 interior faces
+        const x_faces = [4][2]usize{ .{ 0, 1 }, .{ 2, 3 }, .{ 4, 5 }, .{ 6, 7 } };
+        const y_faces = [4][2]usize{ .{ 0, 2 }, .{ 1, 3 }, .{ 4, 6 }, .{ 5, 7 } };
+        const z_faces = [4][2]usize{ .{ 0, 4 }, .{ 1, 5 }, .{ 2, 6 }, .{ 3, 7 } };
+        for (x_faces) |f| self.faceProc(ch[f[0]], ch[f[1]], 0);
+        for (y_faces) |f| self.faceProc(ch[f[0]], ch[f[1]], 1);
+        for (z_faces) |f| self.faceProc(ch[f[0]], ch[f[1]], 2);
+
+        // 6 interior edges
+        self.edgeProc(ch[0], ch[2], ch[6], ch[4], 0);
+        self.edgeProc(ch[1], ch[3], ch[7], ch[5], 0);
+        self.edgeProc(ch[0], ch[4], ch[5], ch[1], 1);
+        self.edgeProc(ch[2], ch[6], ch[7], ch[3], 1);
+        self.edgeProc(ch[0], ch[1], ch[3], ch[2], 2);
+        self.edgeProc(ch[4], ch[5], ch[7], ch[6], 2);
+    }
+
+    fn faceProc(self: *AdaptiveOctreeBuilder, n0: u32, n1: u32, dir: u2) void {
+        if (n0 == 0 or n1 == 0) return;
+        if (self.nodes.items[n0].is_leaf and self.nodes.items[n1].is_leaf) return;
+
+        if (dir == 0) {
+            self.faceProc(self.childOrSelf(n0, 1), self.childOrSelf(n1, 0), 0);
+            self.faceProc(self.childOrSelf(n0, 3), self.childOrSelf(n1, 2), 0);
+            self.faceProc(self.childOrSelf(n0, 5), self.childOrSelf(n1, 4), 0);
+            self.faceProc(self.childOrSelf(n0, 7), self.childOrSelf(n1, 6), 0);
+
+            self.edgeProc(self.childOrSelf(n0, 1), self.childOrSelf(n0, 5), self.childOrSelf(n1, 4), self.childOrSelf(n1, 0), 1);
+            self.edgeProc(self.childOrSelf(n0, 3), self.childOrSelf(n0, 7), self.childOrSelf(n1, 6), self.childOrSelf(n1, 2), 1);
+            self.edgeProc(self.childOrSelf(n0, 1), self.childOrSelf(n1, 0), self.childOrSelf(n1, 2), self.childOrSelf(n0, 3), 2);
+            self.edgeProc(self.childOrSelf(n0, 5), self.childOrSelf(n1, 4), self.childOrSelf(n1, 6), self.childOrSelf(n0, 7), 2);
+        } else if (dir == 1) {
+            self.faceProc(self.childOrSelf(n0, 2), self.childOrSelf(n1, 0), 1);
+            self.faceProc(self.childOrSelf(n0, 3), self.childOrSelf(n1, 1), 1);
+            self.faceProc(self.childOrSelf(n0, 6), self.childOrSelf(n1, 4), 1);
+            self.faceProc(self.childOrSelf(n0, 7), self.childOrSelf(n1, 5), 1);
+
+            self.edgeProc(self.childOrSelf(n0, 2), self.childOrSelf(n1, 0), self.childOrSelf(n1, 4), self.childOrSelf(n0, 6), 0);
+            self.edgeProc(self.childOrSelf(n0, 3), self.childOrSelf(n1, 1), self.childOrSelf(n1, 5), self.childOrSelf(n0, 7), 0);
+            self.edgeProc(self.childOrSelf(n0, 2), self.childOrSelf(n0, 3), self.childOrSelf(n1, 1), self.childOrSelf(n1, 0), 2);
+            self.edgeProc(self.childOrSelf(n0, 6), self.childOrSelf(n0, 7), self.childOrSelf(n1, 5), self.childOrSelf(n1, 4), 2);
+        } else {
+            self.faceProc(self.childOrSelf(n0, 4), self.childOrSelf(n1, 0), 2);
+            self.faceProc(self.childOrSelf(n0, 5), self.childOrSelf(n1, 1), 2);
+            self.faceProc(self.childOrSelf(n0, 6), self.childOrSelf(n1, 2), 2);
+            self.faceProc(self.childOrSelf(n0, 7), self.childOrSelf(n1, 3), 2);
+
+            self.edgeProc(self.childOrSelf(n0, 4), self.childOrSelf(n0, 6), self.childOrSelf(n1, 2), self.childOrSelf(n1, 0), 0);
+            self.edgeProc(self.childOrSelf(n0, 5), self.childOrSelf(n0, 7), self.childOrSelf(n1, 3), self.childOrSelf(n1, 1), 0);
+            self.edgeProc(self.childOrSelf(n0, 4), self.childOrSelf(n1, 0), self.childOrSelf(n1, 1), self.childOrSelf(n0, 5), 1);
+            self.edgeProc(self.childOrSelf(n0, 6), self.childOrSelf(n1, 2), self.childOrSelf(n1, 3), self.childOrSelf(n0, 7), 1);
+        }
+    }
+
+    fn edgeProc(self: *AdaptiveOctreeBuilder, n0: u32, n1: u32, n2: u32, n3: u32, dir: u2) void {
+        if (n0 == 0 or n1 == 0 or n2 == 0 or n3 == 0) return;
+        const ns = [4]u32{ n0, n1, n2, n3 };
+        const a0 = self.nodes.items[n0];
+        const a1 = self.nodes.items[n1];
+        const a2 = self.nodes.items[n2];
+        const a3 = self.nodes.items[n3];
+
+        if (a0.is_leaf and a1.is_leaf and a2.is_leaf and a3.is_leaf) {
+            const verts = [4]u32{ a0.vert_idx, a1.vert_idx, a2.vert_idx, a3.vert_idx };
+            for (verts) |vv| if (vv == ADAPT_INVALID_VERT) return;
+
+            // Find deepest leaf to read the minimal shared edge sign change
+            const depths = [4]u5{ a0.depth, a1.depth, a2.depth, a3.depth };
+            var best_i: usize = 0;
+            for (1..4) |i| {
+                if (depths[i] > depths[best_i]) best_i = i;
+            }
+            const edge_corners = [3][4][2]u3{
+                .{ .{ 6, 7 }, .{ 4, 5 }, .{ 0, 1 }, .{ 2, 3 } }, // dir == 0 (+X)
+                .{ .{ 5, 7 }, .{ 1, 3 }, .{ 0, 2 }, .{ 4, 6 } }, // dir == 1 (+Y)
+                .{ .{ 3, 7 }, .{ 2, 6 }, .{ 0, 4 }, .{ 1, 5 } }, // dir == 2 (+Z)
+            };
+            const ec = edge_corners[dir][best_i];
+            const mask = self.nodes.items[ns[best_i]].corner_mask;
+            const s0 = (mask & (@as(u8, 1) << ec[0])) != 0;
+            const s1 = (mask & (@as(u8, 1) << ec[1])) != 0;
+            if (s0 == s1) return;
+
+            const flip = !s0;
+            // Deduplicate adjacent identical coarse leaves (emits 1 triangle on mixed-depth transition, 2 for quad)
+            var uniq: [4]u32 = undefined;
+            var ulen: usize = 0;
+            for (0..4) |i| {
+                const v = verts[i];
+                if (ulen == 0 or uniq[ulen - 1] != v) {
+                    uniq[ulen] = v;
+                    ulen += 1;
+                }
+            }
+            if (ulen >= 2 and uniq[ulen - 1] == uniq[0]) ulen -= 1;
+
+            if (ulen == 4) {
+                self.ctx.emitQuad(self.face_id, uniq[0], uniq[1], uniq[2], uniq[3], flip);
+            } else if (ulen == 3) {
+                const brep = self.ctx.brep;
+                const alloc = self.ctx.alloc;
+                if (!flip) {
+                    brep.indices.appendSlice(alloc, &[_]u32{ uniq[0], uniq[1], uniq[2] }) catch return;
+                } else {
+                    brep.indices.appendSlice(alloc, &[_]u32{ uniq[0], uniq[2], uniq[1] }) catch return;
+                }
+                brep.triangle_to_topo_id.append(alloc, self.face_id) catch return;
+            }
+            return;
+        }
+
+        if (dir == 0) {
+            self.edgeProc(self.childOrSelf(n0, 6), self.childOrSelf(n1, 4), self.childOrSelf(n2, 0), self.childOrSelf(n3, 2), 0);
+            self.edgeProc(self.childOrSelf(n0, 7), self.childOrSelf(n1, 5), self.childOrSelf(n2, 1), self.childOrSelf(n3, 3), 0);
+        } else if (dir == 1) {
+            self.edgeProc(self.childOrSelf(n0, 5), self.childOrSelf(n1, 1), self.childOrSelf(n2, 0), self.childOrSelf(n3, 4), 1);
+            self.edgeProc(self.childOrSelf(n0, 7), self.childOrSelf(n1, 3), self.childOrSelf(n2, 2), self.childOrSelf(n3, 6), 1);
+        } else {
+            self.edgeProc(self.childOrSelf(n0, 3), self.childOrSelf(n1, 2), self.childOrSelf(n2, 0), self.childOrSelf(n3, 1), 2);
+            self.edgeProc(self.childOrSelf(n0, 7), self.childOrSelf(n1, 6), self.childOrSelf(n2, 4), self.childOrSelf(n3, 5), 2);
+        }
+    }
+};
+
+fn meshImplicitSolidAdaptiveOctree(
+    handle: u64,
+    solid_id: u32,
+    expr_h: u64,
+    b_min: Vec3d,
+    b_max: Vec3d,
+    min_depth: u5,
+    max_depth: u5,
+    adapt_tol: f64,
+    qef_reg: f64,
+    fold_repair_iters: usize,
+    alloc: std.mem.Allocator,
+) void {
+    const span_x = @max(1e-9, b_max.x - b_min.x);
+    const span_y = @max(1e-9, b_max.y - b_min.y);
+    const span_z = @max(1e-9, b_max.z - b_min.z);
+    const pad_scale = 1.0 / @as(f64, @floatFromInt(@as(usize, 1) << min_depth));
+    const pad_min = Vec3d.init(b_min.x - span_x * pad_scale, b_min.y - span_y * pad_scale, b_min.z - span_z * pad_scale);
+    const pad_max = Vec3d.init(b_max.x + span_x * pad_scale, b_max.y + span_y * pad_scale, b_max.z + span_z * pad_scale);
+    const fine_n = @as(f64, @floatFromInt(@as(usize, 1) << max_depth));
+
+    const expr_ptr = autodiff.getExpressionPtr(expr_h);
+    const has_div = if (expr_ptr) |ep| ep.hasDivOp() else true;
+    const tape_pool_len: usize = if (expr_ptr) |ep| ep.instructions.len * (@as(usize, max_depth) + 2) else 0;
+    const tape_pool: []autodiff.Instruction = if (tape_pool_len > 0) alloc.alloc(autodiff.Instruction, tape_pool_len) catch &.{} else &.{};
+    defer if (tape_pool.len > 0) alloc.free(tape_pool);
+    last_tape_shortened_ops = 0;
+    last_adaptive_leaves = 0;
+
+    var brep = BRepSolid.init(alloc, solid_id);
+    var ctx = OctreeContext{
+        .expr_h = expr_h,
+        .expr_ptr = expr_ptr,
+        .tape_pool = tape_pool,
+        .has_div = has_div,
+        .solid_id = solid_id,
+        .b_min = pad_min,
+        .b_max = pad_max,
+        .domain_min = b_min,
+        .domain_max = b_max,
+        .dx = (pad_max.x - pad_min.x) / fine_n,
+        .dy = (pad_max.y - pad_min.y) / fine_n,
+        .dz = (pad_max.z - pad_min.z) / fine_n,
+        .max_depth = max_depth,
+        .grid_nx = @as(usize, 1) << max_depth,
+        .grid_ny = @as(usize, 1) << max_depth,
+        .grid_nz = @as(usize, 1) << max_depth,
+        .flat_ny = 0,
+        .flat_nz = 0,
+        .use_flat_corners = false,
+        .corner_vals = &.{},
+        .corner_valid = &.{},
+        .qef_reg = qef_reg,
+        .alloc = alloc,
+        .corner_cache = std.AutoHashMap(u64, f64).init(alloc),
+        .edge_cache = std.AutoHashMap(u64, OctreeContext.EdgeCrossing).init(alloc),
+        .cell_processed = std.AutoHashMap(u64, void).init(alloc),
+        .cell_comp_vert_map = std.AutoHashMap(u64, u32).init(alloc),
+        .cell_corner_comp = std.AutoHashMap(u64, u32).init(alloc),
+        .vert_qef_rank = .empty,
+        .active_leaves = .empty,
+        .brep = &brep,
+    };
+    defer ctx.corner_cache.deinit();
+    defer ctx.edge_cache.deinit();
+    defer ctx.cell_processed.deinit();
+    defer ctx.cell_comp_vert_map.deinit();
+    defer ctx.cell_corner_comp.deinit();
+    defer ctx.vert_qef_rank.deinit(alloc);
+    defer ctx.active_leaves.deinit(alloc);
+
+    const face_id = makeTopoId(solid_id, SUBSHAPE_FACE, 1);
+    var builder = AdaptiveOctreeBuilder{
+        .ctx = &ctx,
+        .nodes = .empty,
+        .min_depth = min_depth,
+        .max_depth = max_depth,
+        .adapt_tol = adapt_tol,
+        .face_id = face_id,
+    };
+    defer builder.nodes.deinit(alloc);
+    // Index 0 is sentinel empty node
+    builder.nodes.append(alloc, .{}) catch {
+        brep.deinit();
+        return;
+    };
+
+    const root_idx = builder.buildNode(0, pad_min, pad_max, 0);
+    last_pruned_nodes = ctx.pruned_nodes;
+    last_evaluated_leaves = builder.leaf_count;
+    last_adaptive_leaves = builder.leaf_count;
+
+    if (ctx.grad_zero_detected) {
+        last_implicit_status = ERR_IMPLICIT_GRAD_ZERO;
+        brep.deinit();
+        return;
+    }
+
+    if (root_idx != 0) {
+        builder.cellProc(root_idx);
+    }
+
+    ctx.repairFoldedAndNeedleTriangles(fold_repair_iters);
     surface_brep.solid_brep_store.put(handle, brep) catch {};
 }
 
@@ -2055,4 +2600,58 @@ test "Coarse implicit cylinder has zero tilted wedge flaps from sharp-edge recov
         if (cnt.* != 2) nm += 1;
     }
     try std.testing.expectEqual(@as(usize, 0), nm);
+}
+
+test "Interval-driven tape shortening and adaptive octree dual contouring (Ju walk_dual)" {
+    // 1. Tape shortening: min(x - 10, x + 50) on x in [-5, 5] must prune the inactive branch
+    const expr_h = autodiff.expr_compile("min(x - 10.0, x + 50.0) + (2.0 * 3.14159265)", 44);
+    defer autodiff.expr_free(expr_h);
+    const ep = autodiff.getExpressionPtr(expr_h).?;
+    var scratch: [64]autodiff.Instruction = undefined;
+    const ivs = [3]Interval{ Interval.init(-5.0, 5.0), Interval.init(-5.0, 5.0), Interval.init(-5.0, 5.0) };
+    const sr = ep.evalIntervalAndShorten(&ivs, &scratch);
+    try std.testing.expect(sr.len > 0 and sr.len < ep.instructions.len);
+    const shortened = autodiff.Expression{ .instructions = scratch[0..sr.len], .allocator = ep.allocator };
+    var g_orig: [3]f64 = undefined;
+    var g_short: [3]f64 = undefined;
+    const v_orig = ep.evalGrad3(1.25, 0.0, 0.0, &g_orig);
+    const v_short = shortened.evalGrad3(1.25, 0.0, 0.0, &g_short);
+    try std.testing.expectApproxEqAbs(v_orig, v_short, 1e-12);
+    try std.testing.expectApproxEqAbs(g_orig[0], g_short[0], 1e-12);
+
+    // 2. Adaptive octree (min_depth=3 -> max_depth=6, adapt_tol=0.02) on sphere R=10: watertight & accurate
+    const sph_h = autodiff.expr_compile("sqrt(x^2 + y^2 + z^2 + 1e-6) - 10.0", 35);
+    const bbox = [_]f64{ -14.0, -14.0, -14.0, 14.0, 14.0, 14.0 };
+    const h = solid_implicit_field_Adaptive(sph_h, &bbox, 3, 6, 0.02, 1e-4, 4);
+    try std.testing.expect(h != 0);
+    defer freeImplicitSolid(h);
+
+    const mesh = surface_brep.solid_brep_store.getPtr(h).?;
+    try std.testing.expect(mesh.indices.items.len > 60);
+    try std.testing.expect(last_adaptive_leaves < 64 * 64 * 64);
+
+    // Verify 0 open edges and 0 non-manifold edges on mixed-depth adaptive octree mesh
+    var edge_counts = std.AutoHashMap(u64, u32).init(std.testing.allocator);
+    defer edge_counts.deinit();
+    var t: usize = 0;
+    while (t < mesh.indices.items.len) : (t += 3) {
+        const tri = [3]u32{ mesh.indices.items[t], mesh.indices.items[t + 1], mesh.indices.items[t + 2] };
+        for (0..3) |e| {
+            const a = @min(tri[e], tri[(e + 1) % 3]);
+            const b = @max(tri[e], tri[(e + 1) % 3]);
+            const key = (@as(u64, a) << 32) | @as(u64, b);
+            try edge_counts.put(key, (edge_counts.get(key) orelse 0) + 1);
+        }
+    }
+    var nm: usize = 0;
+    var it = edge_counts.valueIterator();
+    while (it.next()) |cnt| {
+        if (cnt.* != 2) nm += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 0), nm);
+
+    for (mesh.vertices.items) |v| {
+        const r = @sqrt(v.x * v.x + v.y * v.y + v.z * v.z);
+        try std.testing.expectApproxEqAbs(@as(f64, 10.0), r, 0.25);
+    }
 }

@@ -1947,6 +1947,257 @@ pub const Expression = struct {
 
         return if (sp > 0) stack[sp - 1] else Interval.point(0.0);
     }
+
+    pub const ShortenedResult = struct {
+        interval: Interval,
+        len: usize,
+    };
+
+    /// Evaluates guaranteed interval bounds on `vars` AND simultaneously writes an algebraically
+    /// identical, shortened RPN sub-tape into `out_buf` (zero heap allocation).
+    /// Performs:
+    ///  - Exact constant-subexpression folding (any op with iv.min == iv.max -> single .Const)
+    ///  - Exact branch pruning on .Min / .Max when intervals do not overlap
+    ///  - Exact branch pruning on .Abs when interval is strictly non-negative or non-positive
+    ///  - Machine-precision branch pruning on .RSmoothUnion / .RSmoothIntersect when exp(-|u-v|/k) < 1e-16
+    ///  - Exact .Probe -> .Const folding within an evaluation pass
+    pub fn evalIntervalAndShorten(
+        self: *const Expression,
+        vars: []const Interval,
+        out_buf: []Instruction,
+    ) ShortenedResult {
+        const Slot = struct {
+            iv: Interval,
+            start: usize,
+            end: usize,
+        };
+        if (out_buf.len < self.instructions.len) {
+            return .{ .interval = self.evalInterval(vars), .len = 0 };
+        }
+
+        var stack: [256]Slot = undefined;
+        var sp: usize = 0;
+        var out_len: usize = 0;
+
+        for (self.instructions) |inst| {
+            switch (inst) {
+                .Const => |c| {
+                    const s = out_len;
+                    out_buf[out_len] = inst;
+                    out_len += 1;
+                    stack[sp] = .{ .iv = Interval.point(c), .start = s, .end = out_len };
+                    sp += 1;
+                },
+                .Var => |idx| {
+                    const iv = if (idx < vars.len) vars[idx] else Interval.point(0.0);
+                    const s = out_len;
+                    if (iv.min == iv.max and std.math.isFinite(iv.min)) {
+                        out_buf[out_len] = .{ .Const = iv.min };
+                    } else {
+                        out_buf[out_len] = inst;
+                    }
+                    out_len += 1;
+                    stack[sp] = .{ .iv = iv, .start = s, .end = out_len };
+                    sp += 1;
+                },
+                .Probe => |id| {
+                    const v = getProbeValue(id) orelse 0.0;
+                    const s = out_len;
+                    out_buf[out_len] = .{ .Const = v };
+                    out_len += 1;
+                    stack[sp] = .{ .iv = Interval.point(v), .start = s, .end = out_len };
+                    sp += 1;
+                },
+                .FromId => {
+                    const s = out_len;
+                    out_buf[out_len] = inst;
+                    out_len += 1;
+                    stack[sp] = .{ .iv = Interval.init(0.0, 1.0), .start = s, .end = out_len };
+                    sp += 1;
+                },
+                .Min => {
+                    sp -= 1;
+                    const a = stack[sp - 1];
+                    const b = stack[sp];
+                    const iv = a.iv.minOp(b.iv);
+                    if (a.iv.max <= b.iv.min) {
+                        // a strictly dominates b: truncate b away in O(1)
+                        out_len = a.end;
+                        stack[sp - 1] = .{ .iv = a.iv, .start = a.start, .end = out_len };
+                    } else if (b.iv.max <= a.iv.min) {
+                        // b strictly dominates a: shift b down over a
+                        const blen = b.end - b.start;
+                        std.mem.copyForwards(Instruction, out_buf[a.start .. a.start + blen], out_buf[b.start..b.end]);
+                        out_len = a.start + blen;
+                        stack[sp - 1] = .{ .iv = b.iv, .start = a.start, .end = out_len };
+                    } else if (iv.min == iv.max and std.math.isFinite(iv.min)) {
+                        out_buf[a.start] = .{ .Const = iv.min };
+                        out_len = a.start + 1;
+                        stack[sp - 1] = .{ .iv = iv, .start = a.start, .end = out_len };
+                    } else {
+                        out_buf[out_len] = inst;
+                        out_len += 1;
+                        stack[sp - 1] = .{ .iv = iv, .start = a.start, .end = out_len };
+                    }
+                },
+                .Max => {
+                    sp -= 1;
+                    const a = stack[sp - 1];
+                    const b = stack[sp];
+                    const iv = a.iv.maxOp(b.iv);
+                    if (a.iv.min >= b.iv.max) {
+                        out_len = a.end;
+                        stack[sp - 1] = .{ .iv = a.iv, .start = a.start, .end = out_len };
+                    } else if (b.iv.min >= a.iv.max) {
+                        const blen = b.end - b.start;
+                        std.mem.copyForwards(Instruction, out_buf[a.start .. a.start + blen], out_buf[b.start..b.end]);
+                        out_len = a.start + blen;
+                        stack[sp - 1] = .{ .iv = b.iv, .start = a.start, .end = out_len };
+                    } else if (iv.min == iv.max and std.math.isFinite(iv.min)) {
+                        out_buf[a.start] = .{ .Const = iv.min };
+                        out_len = a.start + 1;
+                        stack[sp - 1] = .{ .iv = iv, .start = a.start, .end = out_len };
+                    } else {
+                        out_buf[out_len] = inst;
+                        out_len += 1;
+                        stack[sp - 1] = .{ .iv = iv, .start = a.start, .end = out_len };
+                    }
+                },
+                .Abs => {
+                    const a = stack[sp - 1];
+                    const iv = a.iv.abs();
+                    if (iv.min == iv.max and std.math.isFinite(iv.min)) {
+                        out_buf[a.start] = .{ .Const = iv.min };
+                        out_len = a.start + 1;
+                        stack[sp - 1] = .{ .iv = iv, .start = a.start, .end = out_len };
+                    } else if (a.iv.min >= 0.0) {
+                        // |u| == u exactly
+                        stack[sp - 1] = .{ .iv = a.iv, .start = a.start, .end = out_len };
+                    } else {
+                        out_buf[out_len] = inst;
+                        out_len += 1;
+                        stack[sp - 1] = .{ .iv = iv, .start = a.start, .end = out_len };
+                    }
+                },
+                .RSmoothUnion => {
+                    const k = stack[sp - 1];
+                    const b = stack[sp - 2];
+                    const a = stack[sp - 3];
+                    sp -= 2;
+                    const iv = a.iv.rSmoothUnion(b.iv, k.iv);
+                    const thresh = 36.0 * @max(0.0, k.iv.max);
+                    if (k.iv.min >= 0.0 and a.iv.max + thresh < b.iv.min) {
+                        out_len = a.end;
+                        stack[sp - 1] = .{ .iv = a.iv, .start = a.start, .end = out_len };
+                    } else if (k.iv.min >= 0.0 and b.iv.max + thresh < a.iv.min) {
+                        const blen = b.end - b.start;
+                        std.mem.copyForwards(Instruction, out_buf[a.start .. a.start + blen], out_buf[b.start..b.end]);
+                        out_len = a.start + blen;
+                        stack[sp - 1] = .{ .iv = b.iv, .start = a.start, .end = out_len };
+                    } else if (iv.min == iv.max and std.math.isFinite(iv.min)) {
+                        out_buf[a.start] = .{ .Const = iv.min };
+                        out_len = a.start + 1;
+                        stack[sp - 1] = .{ .iv = iv, .start = a.start, .end = out_len };
+                    } else {
+                        out_buf[out_len] = inst;
+                        out_len += 1;
+                        stack[sp - 1] = .{ .iv = iv, .start = a.start, .end = out_len };
+                    }
+                },
+                .RSmoothIntersect => {
+                    const k = stack[sp - 1];
+                    const b = stack[sp - 2];
+                    const a = stack[sp - 3];
+                    sp -= 2;
+                    const iv = a.iv.rSmoothIntersect(b.iv, k.iv);
+                    const thresh = 36.0 * @max(0.0, k.iv.max);
+                    if (k.iv.min >= 0.0 and a.iv.min - thresh > b.iv.max) {
+                        out_len = a.end;
+                        stack[sp - 1] = .{ .iv = a.iv, .start = a.start, .end = out_len };
+                    } else if (k.iv.min >= 0.0 and b.iv.min - thresh > a.iv.max) {
+                        const blen = b.end - b.start;
+                        std.mem.copyForwards(Instruction, out_buf[a.start .. a.start + blen], out_buf[b.start..b.end]);
+                        out_len = a.start + blen;
+                        stack[sp - 1] = .{ .iv = b.iv, .start = a.start, .end = out_len };
+                    } else if (iv.min == iv.max and std.math.isFinite(iv.min)) {
+                        out_buf[a.start] = .{ .Const = iv.min };
+                        out_len = a.start + 1;
+                        stack[sp - 1] = .{ .iv = iv, .start = a.start, .end = out_len };
+                    } else {
+                        out_buf[out_len] = inst;
+                        out_len += 1;
+                        stack[sp - 1] = .{ .iv = iv, .start = a.start, .end = out_len };
+                    }
+                },
+                .Add, .Sub, .Mul, .Div, .Pow, .AbsSmooth, .RUnion, .RIntersect, .FoldTri, .Atan2, .Lt, .Gt, .Le, .Ge, .And, .Or => {
+                    sp -= 1;
+                    const a = stack[sp - 1];
+                    const b = stack[sp];
+                    const iv = switch (inst) {
+                        .Add => a.iv.add(b.iv),
+                        .Sub => a.iv.sub(b.iv),
+                        .Mul => a.iv.mul(b.iv),
+                        .Div => a.iv.div(b.iv),
+                        .Pow => a.iv.pow(b.iv),
+                        .AbsSmooth => a.iv.absSmooth(b.iv),
+                        .RUnion => a.iv.rUnion(b.iv),
+                        .RIntersect => a.iv.rIntersect(b.iv),
+                        .FoldTri => a.iv.foldTri(b.iv),
+                        .Atan2 => a.iv.atan2Op(b.iv),
+                        else => Interval.init(0.0, 1.0),
+                    };
+                    if (iv.min == iv.max and std.math.isFinite(iv.min)) {
+                        out_buf[a.start] = .{ .Const = iv.min };
+                        out_len = a.start + 1;
+                        stack[sp - 1] = .{ .iv = iv, .start = a.start, .end = out_len };
+                    } else {
+                        out_buf[out_len] = inst;
+                        out_len += 1;
+                        stack[sp - 1] = .{ .iv = iv, .start = a.start, .end = out_len };
+                    }
+                },
+                .Sin, .Cos, .Exp, .Log, .Sqrt, .Tan => {
+                    const a = stack[sp - 1];
+                    const iv = switch (inst) {
+                        .Sin => a.iv.sin(),
+                        .Cos => a.iv.cos(),
+                        .Exp => Interval.init(@exp(a.iv.min), @exp(a.iv.max)),
+                        .Log => Interval.init(@log(@max(1e-15, a.iv.min)), @log(@max(1e-15, a.iv.max))),
+                        .Sqrt => a.iv.sqrt(),
+                        .Tan => a.iv.tanOp(),
+                        else => a.iv,
+                    };
+                    if (iv.min == iv.max and std.math.isFinite(iv.min)) {
+                        out_buf[a.start] = .{ .Const = iv.min };
+                        out_len = a.start + 1;
+                        stack[sp - 1] = .{ .iv = iv, .start = a.start, .end = out_len };
+                    } else {
+                        out_buf[out_len] = inst;
+                        out_len += 1;
+                        stack[sp - 1] = .{ .iv = iv, .start = a.start, .end = out_len };
+                    }
+                },
+                .FieldSample => {
+                    const def_i = stack[sp - 1];
+                    const z_i = stack[sp - 2];
+                    const y_i = stack[sp - 3];
+                    const x_i = stack[sp - 4];
+                    const slot_i = stack[sp - 5];
+                    sp -= 4;
+                    const slot_id: u32 = @intFromFloat(@max(0.0, slot_i.iv.min));
+                    const iv = sampleFieldTrilinearInterval(slot_id, x_i.iv, y_i.iv, z_i.iv, def_i.iv);
+                    out_buf[out_len] = inst;
+                    out_len += 1;
+                    stack[sp - 1] = .{ .iv = iv, .start = slot_i.start, .end = out_len };
+                },
+            }
+        }
+
+        return .{
+            .interval = if (sp > 0) stack[sp - 1].iv else Interval.point(0.0),
+            .len = out_len,
+        };
+    }
 };
 
 // ============================================================================

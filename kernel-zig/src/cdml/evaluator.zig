@@ -2281,6 +2281,9 @@ fn constructImplicitSolid(ev: *DocumentEvaluator, node: *const XmlNode) !u64 {
     const alloc = ev.allocator;
     var domain_bbox = [6]f64{ -45.0, -45.0, 0.0, 45.0, 45.0, 16.0 };
     var parsed_depth: u5 = config.default_octree_depth;
+    var parsed_max_depth: u5 = config.default_octree_depth;
+    var adapt_tol: f64 = 0.0;
+    var has_explicit_max_depth = false;
     var qef_reg: f64 = config.default_qef_reg;
     var fold_repair_iters: usize = if (config.fold_repair_enabled) config.fold_repair_iters else 0;
 
@@ -2294,18 +2297,44 @@ fn constructImplicitSolid(ev: *DocumentEvaluator, node: *const XmlNode) !u64 {
         if (d_node.getAttr("quality")) |q_str| {
             if (std.mem.eql(u8, q_str, "draft")) {
                 parsed_depth = @intCast(std.math.clamp(@as(u32, 4), @as(u32, config.min_octree_depth), @as(u32, config.max_octree_depth)));
+                parsed_max_depth = parsed_depth;
                 fold_repair_iters = 4;
             } else if (std.mem.eql(u8, q_str, "standard")) {
                 parsed_depth = config.default_octree_depth;
+                parsed_max_depth = parsed_depth;
+                fold_repair_iters = config.fold_repair_iters;
+            } else if (std.mem.eql(u8, q_str, "adaptive")) {
+                parsed_depth = 4;
+                parsed_max_depth = 7;
+                adapt_tol = 0.015;
+                has_explicit_max_depth = true;
                 fold_repair_iters = config.fold_repair_iters;
             } else if (std.mem.eql(u8, q_str, "fine")) {
-                parsed_depth = @intCast(std.math.clamp(@as(u32, 6), @as(u32, config.min_octree_depth), @as(u32, config.max_octree_depth)));
+                parsed_depth = 4;
+                parsed_max_depth = 8;
+                adapt_tol = 0.008;
+                has_explicit_max_depth = true;
                 fold_repair_iters = 12;
             }
         }
         if (d_node.getAttr("octree-depth")) |s| {
             const d_val = std.fmt.parseInt(u32, s, 10) catch @as(u32, config.default_octree_depth);
             parsed_depth = @intCast(std.math.clamp(d_val, @as(u32, config.min_octree_depth), @as(u32, config.max_octree_depth)));
+            if (!has_explicit_max_depth) parsed_max_depth = parsed_depth;
+        }
+        if (d_node.getAttr("adapt-tol")) |s| {
+            adapt_tol = std.fmt.parseFloat(f64, s) catch 0.0;
+            if (adapt_tol > 0.0 and !has_explicit_max_depth) {
+                parsed_max_depth = @intCast(@min(@as(u32, parsed_depth) + 2, 8));
+            }
+        }
+        if (d_node.getAttr("max-depth")) |s| {
+            const md_val = std.fmt.parseInt(u32, s, 10) catch @as(u32, parsed_depth);
+            parsed_max_depth = @intCast(std.math.clamp(md_val, @as(u32, parsed_depth), 8));
+            has_explicit_max_depth = true;
+            if (parsed_max_depth > parsed_depth and adapt_tol <= 0.0) {
+                adapt_tol = 0.015;
+            }
         }
         if (d_node.getAttr("qef-reg")) |s| {
             qef_reg = std.fmt.parseFloat(f64, s) catch config.default_qef_reg;
@@ -2370,7 +2399,7 @@ fn constructImplicitSolid(ev: *DocumentEvaluator, node: *const XmlNode) !u64 {
     const expr_h = autodiff.registerCompiledExpression(compiled);
     if (expr_h == 0) return error.CompileFailed;
 
-    const solid_h = implicit_field.solid_implicit_field_WithOptions(expr_h, &domain_bbox, parsed_depth, qef_reg, fold_repair_iters);
+    const solid_h = implicit_field.solid_implicit_field_Adaptive(expr_h, &domain_bbox, parsed_depth, parsed_max_depth, adapt_tol, qef_reg, fold_repair_iters);
     if (solid_h == 0 or implicit_field.last_implicit_status != 0) {
         return error.ImplicitGradZero;
     }
