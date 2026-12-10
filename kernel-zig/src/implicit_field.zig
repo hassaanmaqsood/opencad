@@ -2152,7 +2152,7 @@ fn tryMeshMedialOffsetShell(
             .active_leaves = .empty,
             .brep = &med_brep,
             .clip_prune_expr = clip_opt,
-            .clip_prune_pad = 3.0 * med_cd,
+            .clip_prune_pad = @max(3.0 * med_cd, 2.5 * best_med_t),
         };
         defer med_ctx.corner_cache.deinit();
         defer med_ctx.edge_cache.deinit();
@@ -2296,309 +2296,53 @@ fn tryMeshMedialOffsetShell(
         }
     }
 
-    // 3. Exact canonical sub-triangle clipping to B_eff(x) <= 0
-    const b_vals = alloc.alloc(f64, med_v_count) catch return false;
+    // 3. Offset EVERY padded medial vertex FIRST into a closed prism slab (p_plus at 2*vi, p_minus at 2*vi+1)
+    const prism_pos = alloc.alloc(Vec3d, 2 * med_v_count) catch return false;
+    defer alloc.free(prism_pos);
+    const prism_nrm = alloc.alloc(Vec3d, 2 * med_v_count) catch return false;
+    defer alloc.free(prism_nrm);
+    const b_vals = alloc.alloc(f64, 2 * med_v_count) catch return false;
     defer alloc.free(b_vals);
-    const tiny_b = 1e-12 * med_cd;
-    for (0..med_v_count) |vi| {
-        const pt = med_brep.vertices.items[vi];
-        var bv = evalClipEff(clip_opt, b_min, b_max, pt);
-        if (@abs(bv) < tiny_b) bv = -tiny_b;
-        b_vals[vi] = bv;
-    }
 
-    const vert_remap = alloc.alloc(u32, med_v_count) catch return false;
-    defer alloc.free(vert_remap);
-    @memset(vert_remap, std.math.maxInt(u32));
-
-    var clip_pos: std.ArrayList(Vec3d) = .empty;
-    defer clip_pos.deinit(alloc);
-    var clip_is_boundary: std.ArrayList(bool) = .empty;
-    defer clip_is_boundary.deinit(alloc);
-    var clip_m_nrm: std.ArrayList(Vec3d) = .empty;
-    defer clip_m_nrm.deinit(alloc);
-    var clip_tris: std.ArrayList([3]u32) = .empty;
-    defer clip_tris.deinit(alloc);
-    var edge_cut_map = std.AutoHashMap(u64, u32).init(alloc);
-    defer edge_cut_map.deinit();
-
-    const MapHelper = struct {
-        fn getOrMapVert(
-            vi: u32,
-            remap: []u32,
-            src_verts: []const Vec3d,
-            src_nrms: []const Vec3d,
-            c_pos: *std.ArrayList(Vec3d),
-            c_bnd: *std.ArrayList(bool),
-            c_nrm: *std.ArrayList(Vec3d),
-            a: std.mem.Allocator,
-        ) !u32 {
-            if (remap[vi] != std.math.maxInt(u32)) return remap[vi];
-            const idx: u32 = @intCast(c_pos.items.len);
-            try c_pos.append(a, src_verts[vi]);
-            try c_bnd.append(a, false);
-            try c_nrm.append(a, src_nrms[vi]);
-            remap[vi] = idx;
-            return idx;
-        }
-
-        fn getOrCutEdge(
-            va: u32,
-            vb: u32,
-            bv: []const f64,
-            src_verts: []const Vec3d,
-            src_nrms: []const Vec3d,
-            g_e: *const autodiff.Expression,
-            c_opt: ?*const autodiff.Expression,
-            d_min: Vec3d,
-            d_max: Vec3d,
-            cd: f64,
-            cuts: *std.AutoHashMap(u64, u32),
-            c_pos: *std.ArrayList(Vec3d),
-            c_bnd: *std.ArrayList(bool),
-            c_nrm: *std.ArrayList(Vec3d),
-            a: std.mem.Allocator,
-        ) !u32 {
-            const lo = @min(va, vb);
-            const hi = @max(va, vb);
-            const key = (@as(u64, lo) << 32) | @as(u64, hi);
-            if (cuts.get(key)) |ex| return ex;
-
-            const a_in = (bv[va] <= 0.0);
-            const pin = if (a_in) src_verts[va] else src_verts[vb];
-            const pout = if (a_in) src_verts[vb] else src_verts[va];
-            const edge_len = @max(1e-12 * cd, pout.sub(pin).length());
-
-            var t0: f64 = 0.0;
-            var t1: f64 = 1.0;
-            for (0..16) |_| {
-                const tm = 0.5 * (t0 + t1);
-                const pm = pin.add(pout.sub(pin).scale(tm));
-                if (evalClipEff(c_opt, d_min, d_max, pm) <= 0.0) {
-                    t0 = tm;
-                } else {
-                    t1 = tm;
-                }
-            }
-            var p = pin.add(pout.sub(pin).scale(0.5 * (t0 + t1)));
-            const p_bisect = p;
-
-            // 2-surface damped Newton onto { g(p) = 0, B_eff(p) = 0 }
-            const max_step = 0.35 * edge_len;
-            for (0..4) |_| {
-                var g1_arr: [3]f64 = undefined;
-                const fv1 = g_e.evalGrad3(p.x, p.y, p.z, &g1_arr);
-                const bg = evalClipEffGrad(c_opt, d_min, d_max, p, 1e-5 * cd);
-                const g1 = Vec3d.init(g1_arr[0], g1_arr[1], g1_arr[2]);
-                const g2 = bg.grad;
-                const m11 = g1.normSq();
-                const m12 = g1.dot(g2);
-                const m22 = g2.normSq();
-                const det = m11 * m22 - m12 * m12;
-                if (!(m11 > 1e-24) or !(m22 > 1e-24) or !(det > 1e-16 * m11 * m22)) break;
-
-                const r1 = -fv1;
-                const r2 = -bg.val;
-                const a1 = (m22 * r1 - m12 * r2) / det;
-                const a2 = (-m12 * r1 + m11 * r2) / det;
-                var dp = g1.scale(a1).add(g2.scale(a2));
-                const dp_len = dp.length();
-                if (!std.math.isFinite(dp_len)) break;
-                if (dp_len > max_step) dp = dp.scale(max_step / dp_len);
-                const cand_p = p.add(dp);
-                if (cand_p.sub(p_bisect).length() > 0.75 * cd) break;
-                p = cand_p;
-            }
-
-            var gf: [3]f64 = undefined;
-            _ = g_e.evalGrad3(p.x, p.y, p.z, &gf);
-            const gfv = Vec3d.init(gf[0], gf[1], gf[2]);
-            const mn = if (gfv.normSq() > 1e-24) gfv.normalize() else src_nrms[va].add(src_nrms[vb]).normalize();
-
-            const idx: u32 = @intCast(c_pos.items.len);
-            try c_pos.append(a, p);
-            try c_bnd.append(a, true);
-            try c_nrm.append(a, mn);
-            try cuts.put(key, idx);
-            return idx;
-        }
-    };
-
-    for (0..med_tri_count) |t| {
-        const va = med_brep.indices.items[t * 3 + 0];
-        const vb = med_brep.indices.items[t * 3 + 1];
-        const vc = med_brep.indices.items[t * 3 + 2];
-        if (va == vb or vb == vc or vc == va) continue;
-
-        const ina = (b_vals[va] <= 0.0);
-        const inb = (b_vals[vb] <= 0.0);
-        const inc = (b_vals[vc] <= 0.0);
-        const in_cnt: usize = @as(usize, @intFromBool(ina)) + @as(usize, @intFromBool(inb)) + @as(usize, @intFromBool(inc));
-
-        if (in_cnt == 0) {
-            continue;
-        } else if (in_cnt == 3) {
-            const ma = MapHelper.getOrMapVert(va, vert_remap, med_brep.vertices.items, med_v_nrm, &clip_pos, &clip_is_boundary, &clip_m_nrm, alloc) catch return false;
-            const mb = MapHelper.getOrMapVert(vb, vert_remap, med_brep.vertices.items, med_v_nrm, &clip_pos, &clip_is_boundary, &clip_m_nrm, alloc) catch return false;
-            const mc = MapHelper.getOrMapVert(vc, vert_remap, med_brep.vertices.items, med_v_nrm, &clip_pos, &clip_is_boundary, &clip_m_nrm, alloc) catch return false;
-            if (ma != mb and mb != mc and mc != ma) {
-                clip_tris.append(alloc, .{ ma, mb, mc }) catch return false;
-            }
-        } else if (in_cnt == 1) {
-            // Rotate cyclically so v0 is the single inside vertex
-            const rot: [3]u32 = if (ina) .{ va, vb, vc } else if (inb) .{ vb, vc, va } else .{ vc, va, vb };
-            const m0 = MapHelper.getOrMapVert(rot[0], vert_remap, med_brep.vertices.items, med_v_nrm, &clip_pos, &clip_is_boundary, &clip_m_nrm, alloc) catch return false;
-            const c01 = MapHelper.getOrCutEdge(rot[0], rot[1], b_vals, med_brep.vertices.items, med_v_nrm, &cand.g_expr, clip_opt, b_min, b_max, med_cd, &edge_cut_map, &clip_pos, &clip_is_boundary, &clip_m_nrm, alloc) catch return false;
-            const c02 = MapHelper.getOrCutEdge(rot[0], rot[2], b_vals, med_brep.vertices.items, med_v_nrm, &cand.g_expr, clip_opt, b_min, b_max, med_cd, &edge_cut_map, &clip_pos, &clip_is_boundary, &clip_m_nrm, alloc) catch return false;
-            if (m0 != c01 and c01 != c02 and c02 != m0) {
-                clip_tris.append(alloc, .{ m0, c01, c02 }) catch return false;
-            }
-        } else {
-            // in_cnt == 2: rotate cyclically so v2 is the single outside vertex and (v0, v1) are inside
-            const rot: [3]u32 = if (!inc) .{ va, vb, vc } else if (!ina) .{ vb, vc, va } else .{ vc, va, vb };
-            const m0 = MapHelper.getOrMapVert(rot[0], vert_remap, med_brep.vertices.items, med_v_nrm, &clip_pos, &clip_is_boundary, &clip_m_nrm, alloc) catch return false;
-            const m1 = MapHelper.getOrMapVert(rot[1], vert_remap, med_brep.vertices.items, med_v_nrm, &clip_pos, &clip_is_boundary, &clip_m_nrm, alloc) catch return false;
-            const c12 = MapHelper.getOrCutEdge(rot[1], rot[2], b_vals, med_brep.vertices.items, med_v_nrm, &cand.g_expr, clip_opt, b_min, b_max, med_cd, &edge_cut_map, &clip_pos, &clip_is_boundary, &clip_m_nrm, alloc) catch return false;
-            const c02 = MapHelper.getOrCutEdge(rot[0], rot[2], b_vals, med_brep.vertices.items, med_v_nrm, &cand.g_expr, clip_opt, b_min, b_max, med_cd, &edge_cut_map, &clip_pos, &clip_is_boundary, &clip_m_nrm, alloc) catch return false;
-            if (m0 != m1 and m1 != c12 and c12 != m0) {
-                clip_tris.append(alloc, .{ m0, m1, c12 }) catch return false;
-            }
-            if (m0 != c12 and c12 != c02 and c02 != m0) {
-                clip_tris.append(alloc, .{ m0, c12, c02 }) catch return false;
-            }
-        }
-    }
-
-    if (clip_pos.items.len < 3 or clip_tris.items.len == 0) return false;
-
-    // Verify clipped medial mesh is already cleanly manifold before solidifying (each edge count <= 2)
-    var check_edges = std.AutoHashMap(u64, u32).init(alloc);
-    defer check_edges.deinit();
-    for (clip_tris.items) |ct| {
-        for (0..3) |e| {
-            const ea = ct[e];
-            const eb = ct[(e + 1) % 3];
-            const ek = (@as(u64, @min(ea, eb)) << 32) | @as(u64, @max(ea, eb));
-            const cur = (check_edges.get(ek) orelse 0) + 1;
-            if (cur > 2) return false;
-            check_edges.put(ek, cur) catch return false;
-        }
-    }
-
-    // 4. Dual-Offset Solidification & Watertight Rim Cap Stitching
-    var brep = BRepSolid.init(alloc, solid_id);
-    errdefer brep.deinit();
-
-    const n_clip = clip_pos.items.len;
-    brep.vertices.ensureTotalCapacity(alloc, 2 * n_clip) catch return false;
-    brep.normals.ensureTotalCapacity(alloc, 2 * n_clip) catch return false;
-
-    const SolveOffset = struct {
-        fn solveSheetVertex(
+    const Offset1D = struct {
+        fn pushSheet(
             p: Vec3d,
             n_dir: Vec3d,
             delta0: f64,
             sign: f64,
-            is_bnd: bool,
             g_e: *const autodiff.Expression,
             h_e: *const autodiff.Expression,
             eps_e_opt: ?*const autodiff.Expression,
-            c_opt: ?*const autodiff.Expression,
-            d_min: Vec3d,
-            d_max: Vec3d,
-            cd: f64,
         ) Vec3d {
             const dir = n_dir.scale(sign);
             if (!(delta0 > 0.0) or !std.math.isFinite(delta0)) return p;
-
-            if (!is_bnd) {
-                var s = delta0;
-                const s_lo = 0.1 * delta0;
-                const s_hi = 3.0 * delta0;
-                for (0..4) |_| {
-                    const q = p.add(dir.scale(s));
-                    var gg: [3]f64 = undefined;
-                    const gv = g_e.evalGrad3(q.x, q.y, q.z, &gg);
-                    const ht = evalHalfThickAndGrad(h_e, eps_e_opt, q);
-                    const f_res = gv - sign * ht.h_eff;
-                    if (@abs(f_res) <= 1e-12 * @max(ht.h_eff, 1e-9)) break;
-                    const grad_f = Vec3d.init(gg[0], gg[1], gg[2]).sub(ht.grad.scale(sign));
-                    const df_ds = grad_f.dot(dir);
-                    if (@abs(df_ds) < 1e-12) break;
-                    s = std.math.clamp(s - f_res / df_ds, s_lo, s_hi);
-                }
-                return p.add(dir.scale(s));
-            }
-
-            // Boundary vertex: tangent-project along B_eff = 0 and solve { g(q) - sign*h_eff(q) = 0, B_eff(q) <= 0 }
-            const bg0 = evalClipEffGrad(c_opt, d_min, d_max, p, 1e-5 * cd);
-            const n_b0 = if (bg0.grad.length() > 1e-12) bg0.grad.normalize() else Vec3d.zero();
-            const t_raw = dir.sub(n_b0.scale(dir.dot(n_b0)));
-            var q = if (t_raw.length() > 0.25) blk: {
-                const t_hat = t_raw.normalize();
-                const s0 = @min(2.5 * delta0, delta0 / @max(0.25, dir.dot(t_hat)));
-                break :blk p.add(t_hat.scale(s0));
-            } else blk: {
-                var cand_q = p.add(dir.scale(delta0));
-                const b_val = evalClipEff(c_opt, d_min, d_max, cand_q);
-                if (b_val > 0.0 and n_b0.length() > 1e-12) {
-                    cand_q = cand_q.sub(n_b0.scale(@min(b_val, 2.0 * delta0)));
-                }
-                break :blk cand_q;
-            };
-
-            const max_step = 0.75 * delta0;
+            var s = delta0;
+            const s_lo = 0.1 * delta0;
+            const s_hi = 3.0 * delta0;
             for (0..4) |_| {
+                const q = p.add(dir.scale(s));
                 var gg: [3]f64 = undefined;
                 const gv = g_e.evalGrad3(q.x, q.y, q.z, &gg);
                 const ht = evalHalfThickAndGrad(h_e, eps_e_opt, q);
-                const f1 = gv - sign * ht.h_eff;
-                const g1 = Vec3d.init(gg[0], gg[1], gg[2]).sub(ht.grad.scale(sign));
-
-                const bg = evalClipEffGrad(c_opt, d_min, d_max, q, 1e-5 * cd);
-                const g2 = bg.grad;
-                const m11 = g1.normSq();
-                const m12 = g1.dot(g2);
-                const m22 = g2.normSq();
-                const det = m11 * m22 - m12 * m12;
-                if (m11 > 1e-24 and m22 > 1e-24 and det > 1e-16 * m11 * m22) {
-                    const r1 = -f1;
-                    const r2 = -bg.val;
-                    const a1 = (m22 * r1 - m12 * r2) / det;
-                    const a2 = (-m12 * r1 + m11 * r2) / det;
-                    var dp = g1.scale(a1).add(g2.scale(a2));
-                    const dp_len = dp.length();
-                    if (std.math.isFinite(dp_len)) {
-                        if (dp_len > max_step) dp = dp.scale(max_step / dp_len);
-                        const next_q = q.add(dp);
-                        if (next_q.sub(p).length() <= 3.5 * delta0) q = next_q;
-                    }
-                } else {
-                    break;
-                }
+                const f_res = gv - sign * ht.h_eff;
+                if (@abs(f_res) <= 1e-12 * @max(ht.h_eff, 1e-9)) break;
+                const grad_f = Vec3d.init(gg[0], gg[1], gg[2]).sub(ht.grad.scale(sign));
+                const df_ds = grad_f.dot(dir);
+                if (@abs(df_ds) < 1e-12) break;
+                s = std.math.clamp(s - f_res / df_ds, s_lo, s_hi);
             }
-
-            // Corner safety guard: prevent offset sheet corners from poking out through adjacent clip planes
-            for (0..3) |_| {
-                const bg = evalClipEffGrad(c_opt, d_min, d_max, q, 1e-5 * cd);
-                if (bg.val <= 1e-6 * @min(cd, delta0 + 1e-9)) break;
-                const g2 = bg.grad.normSq();
-                if (!(g2 > 1e-24)) break;
-                var push = bg.grad.scale(-bg.val / g2);
-                if (push.length() > 2.5 * delta0) push = push.scale((2.5 * delta0) / push.length());
-                q = q.add(push);
-            }
-            return q;
+            return p.add(dir.scale(s));
         }
     };
 
-    for (0..n_clip) |ci| {
-        const pt = clip_pos.items[ci];
+    const tiny_b = 1e-12 * med_cd;
+    for (0..med_v_count) |vi| {
+        const pt = med_brep.vertices.items[vi];
         var gg: [3]f64 = undefined;
         _ = cand.g_expr.evalGrad3(pt.x, pt.y, pt.z, &gg);
         const gv = Vec3d.init(gg[0], gg[1], gg[2]);
         const g_len = gv.length();
-        const m_nrm = clip_m_nrm.items[ci];
+        const m_nrm = med_v_nrm[vi];
         const n_hat = if (g_len > 1e-12 and std.math.isFinite(g_len) and (gv.dot(m_nrm) / g_len) > 0.7)
             gv.scale(1.0 / g_len)
         else if (m_nrm.normSq() > 1e-24)
@@ -2608,78 +2352,347 @@ fn tryMeshMedialOffsetShell(
 
         const ht = evalHalfThickAndGrad(&cand.h_expr, eps_opt, pt);
         const denom_g = if (g_len > 1e-12) g_len else 1.0;
-        const delta0 = ht.h_eff / denom_g;
-        const is_bnd = clip_is_boundary.items[ci];
+        const delta0 = @max(1e-9 * med_cd, ht.h_eff / denom_g);
 
-        const p_plus = SolveOffset.solveSheetVertex(pt, n_hat, delta0, 1.0, is_bnd, &cand.g_expr, &cand.h_expr, eps_opt, clip_opt, b_min, b_max, med_cd);
-        const p_minus = SolveOffset.solveSheetVertex(pt, n_hat, delta0, -1.0, is_bnd, &cand.g_expr, &cand.h_expr, eps_opt, clip_opt, b_min, b_max, med_cd);
+        const p_plus = Offset1D.pushSheet(pt, n_hat, delta0, 1.0, &cand.g_expr, &cand.h_expr, eps_opt);
+        const p_minus = Offset1D.pushSheet(pt, n_hat, delta0, -1.0, &cand.g_expr, &cand.h_expr, eps_opt);
 
-        brep.vertices.appendAssumeCapacity(p_plus);
-        brep.normals.appendAssumeCapacity(n_hat);
-        brep.vertices.appendAssumeCapacity(p_minus);
-        brep.normals.appendAssumeCapacity(n_hat.scale(-1.0));
+        prism_pos[2 * vi] = p_plus;
+        prism_nrm[2 * vi] = n_hat;
+        prism_pos[2 * vi + 1] = p_minus;
+        prism_nrm[2 * vi + 1] = n_hat.scale(-1.0);
+
+        var bv_p = evalClipEff(clip_opt, b_min, b_max, p_plus);
+        if (@abs(bv_p) < tiny_b) bv_p = -tiny_b;
+        b_vals[2 * vi] = bv_p;
+
+        var bv_m = evalClipEff(clip_opt, b_min, b_max, p_minus);
+        if (@abs(bv_m) < tiny_b) bv_m = -tiny_b;
+        b_vals[2 * vi + 1] = bv_m;
     }
+
+    // 4. Conformal Dompierre 3-Tet Prism Clipping against B_eff(x) <= 0
+    var brep = BRepSolid.init(alloc, solid_id);
+    errdefer brep.deinit();
+
+    const vert_remap = alloc.alloc(u32, 2 * med_v_count) catch return false;
+    defer alloc.free(vert_remap);
+    @memset(vert_remap, std.math.maxInt(u32));
+
+    var is_sheet_bnd_vert: std.ArrayList(bool) = .empty;
+    defer is_sheet_bnd_vert.deinit(alloc);
+
+    var edge_cut_map = std.AutoHashMap(u64, u32).init(alloc);
+    defer edge_cut_map.deinit();
 
     const face_id = makeTopoId(solid_id, SUBSHAPE_FACE, 1);
     const rim_face_id = makeTopoId(solid_id, SUBSHAPE_FACE, 2);
 
-    var he_map = std.AutoHashMap(u64, u32).init(alloc);
-    defer he_map.deinit();
+    const ClipCtx = struct {
+        brep: *BRepSolid,
+        remap: []u32,
+        is_sbnd: *std.ArrayList(bool),
+        cuts: *std.AutoHashMap(u64, u32),
+        p_pos: []const Vec3d,
+        p_nrm: []const Vec3d,
+        bv: []const f64,
+        g_e: *const autodiff.Expression,
+        h_e: *const autodiff.Expression,
+        eps_opt: ?*const autodiff.Expression,
+        c_opt: ?*const autodiff.Expression,
+        d_min: Vec3d,
+        d_max: Vec3d,
+        cd: f64,
+        alloc: std.mem.Allocator,
 
-    for (clip_tris.items) |ct| {
-        const ta = ct[0];
-        const tb = ct[1];
-        const tc = ct[2];
+        fn mapInside(self: *@This(), pk: u32) !u32 {
+            if (self.remap[pk] != std.math.maxInt(u32)) return self.remap[pk];
+            const idx: u32 = @intCast(self.brep.vertices.items.len);
+            try self.brep.vertices.append(self.alloc, self.p_pos[pk]);
+            try self.brep.normals.append(self.alloc, self.p_nrm[pk]);
+            try self.is_sbnd.append(self.alloc, false);
+            self.remap[pk] = idx;
+            return idx;
+        }
 
-        // + sheet: original winding
-        brep.indices.appendSlice(alloc, &[_]u32{ 2 * ta, 2 * tb, 2 * tc }) catch return false;
-        brep.triangle_to_topo_id.append(alloc, face_id) catch return false;
+        fn cutEdge(self: *@This(), va: u32, vb: u32) !u32 {
+            const lo = @min(va, vb);
+            const hi = @max(va, vb);
+            const key = (@as(u64, lo) << 32) | @as(u64, hi);
+            if (self.cuts.get(key)) |ex| return ex;
 
-        // - sheet: reversed winding
-        brep.indices.appendSlice(alloc, &[_]u32{ 2 * ta + 1, 2 * tc + 1, 2 * tb + 1 }) catch return false;
-        brep.triangle_to_topo_id.append(alloc, face_id) catch return false;
+            const a_in = (self.bv[va] <= 0.0);
+            const pin = if (a_in) self.p_pos[va] else self.p_pos[vb];
+            const pout = if (a_in) self.p_pos[vb] else self.p_pos[va];
+            const edge_len = @max(1e-12 * self.cd, pout.sub(pin).length());
 
-        const dir_edges = [3][2]u32{ .{ ta, tb }, .{ tb, tc }, .{ tc, ta } };
-        for (dir_edges) |de| {
-            const ek = (@as(u64, de[0]) << 32) | @as(u64, de[1]);
-            he_map.put(ek, (he_map.get(ek) orelse 0) + 1) catch return false;
+            var t0: f64 = 0.0;
+            var t1: f64 = 1.0;
+            for (0..16) |_| {
+                const tm = 0.5 * (t0 + t1);
+                const pm = pin.add(pout.sub(pin).scale(tm));
+                if (evalClipEff(self.c_opt, self.d_min, self.d_max, pm) <= 0.0) {
+                    t0 = tm;
+                } else {
+                    t1 = tm;
+                }
+            }
+            var p = pin.add(pout.sub(pin).scale(0.5 * (t0 + t1)));
+            const p_bisect = p;
+
+            const same_sheet = ((va & 1) == (vb & 1));
+            var nrm = self.p_nrm[va].add(self.p_nrm[vb]);
+
+            if (same_sheet) {
+                const sign: f64 = if ((va & 1) == 0) 1.0 else -1.0;
+                const max_step = 0.35 * edge_len;
+                for (0..4) |_| {
+                    var gg: [3]f64 = undefined;
+                    const gv = self.g_e.evalGrad3(p.x, p.y, p.z, &gg);
+                    const ht = evalHalfThickAndGrad(self.h_e, self.eps_opt, p);
+                    const f1 = gv - sign * ht.h_eff;
+                    const g1 = Vec3d.init(gg[0], gg[1], gg[2]).sub(ht.grad.scale(sign));
+
+                    const bg = evalClipEffGrad(self.c_opt, self.d_min, self.d_max, p, 1e-5 * self.cd);
+                    const g2 = bg.grad;
+                    const m11 = g1.normSq();
+                    const m12 = g1.dot(g2);
+                    const m22 = g2.normSq();
+                    const det = m11 * m22 - m12 * m12;
+                    if (!(m11 > 1e-24) or !(m22 > 1e-24) or !(det > 1e-16 * m11 * m22)) break;
+
+                    const a1 = (m22 * (-f1) - m12 * (-bg.val)) / det;
+                    const a2 = (-m12 * (-f1) + m11 * (-bg.val)) / det;
+                    var dp = g1.scale(a1).add(g2.scale(a2));
+                    const dp_len = dp.length();
+                    if (!std.math.isFinite(dp_len)) break;
+                    if (dp_len > max_step) dp = dp.scale(max_step / dp_len);
+                    const cand_p = p.add(dp);
+                    if (cand_p.sub(p_bisect).length() > 0.75 * self.cd) break;
+                    p = cand_p;
+                }
+                // Corner safety guard: keep vertex strictly within B_eff <= 0
+                for (0..3) |_| {
+                    const bg = evalClipEffGrad(self.c_opt, self.d_min, self.d_max, p, 1e-5 * self.cd);
+                    if (bg.val <= 1e-6 * @min(self.cd, edge_len)) break;
+                    const g2 = bg.grad.normSq();
+                    if (!(g2 > 1e-24)) break;
+                    var push = bg.grad.scale(-bg.val / g2);
+                    if (push.length() > 0.75 * self.cd) push = push.scale((0.75 * self.cd) / push.length());
+                    p = p.add(push);
+                }
+                var gf: [3]f64 = undefined;
+                _ = self.g_e.evalGrad3(p.x, p.y, p.z, &gf);
+                const gfv = Vec3d.init(gf[0], gf[1], gf[2]).scale(sign);
+                if (gfv.normSq() > 1e-24) nrm = gfv;
+            } else {
+                const bg = evalClipEffGrad(self.c_opt, self.d_min, self.d_max, p, 1e-5 * self.cd);
+                if (bg.grad.normSq() > 1e-24) nrm = bg.grad;
+            }
+
+            if (nrm.normSq() > 1e-24) {
+                nrm = nrm.normalize();
+            } else {
+                nrm = Vec3d.init(0.0, 0.0, 1.0);
+            }
+
+            const idx: u32 = @intCast(self.brep.vertices.items.len);
+            try self.brep.vertices.append(self.alloc, p);
+            try self.brep.normals.append(self.alloc, nrm);
+            try self.is_sbnd.append(self.alloc, same_sheet);
+            try self.cuts.put(key, idx);
+            return idx;
+        }
+
+        fn emitTri(self: *@This(), v0: u32, v1: u32, v2: u32, tid: surface_brep.TopoId) !void {
+            if (v0 == v1 or v1 == v2 or v2 == v0) return;
+            try self.brep.indices.appendSlice(self.alloc, &[_]u32{ v0, v1, v2 });
+            try self.brep.triangle_to_topo_id.append(self.alloc, tid);
+        }
+
+        fn clipSheetTri(self: *@This(), va: u32, vb: u32, vc: u32, tid: surface_brep.TopoId) !void {
+            const ina = (self.bv[va] <= 0.0);
+            const inb = (self.bv[vb] <= 0.0);
+            const inc = (self.bv[vc] <= 0.0);
+            const in_cnt: usize = @as(usize, @intFromBool(ina)) + @as(usize, @intFromBool(inb)) + @as(usize, @intFromBool(inc));
+
+            if (in_cnt == 0) {
+                return;
+            } else if (in_cnt == 3) {
+                try self.emitTri(try self.mapInside(va), try self.mapInside(vb), try self.mapInside(vc), tid);
+            } else if (in_cnt == 1) {
+                const rot: [3]u32 = if (ina) .{ va, vb, vc } else if (inb) .{ vb, vc, va } else .{ vc, va, vb };
+                try self.emitTri(try self.mapInside(rot[0]), try self.cutEdge(rot[0], rot[1]), try self.cutEdge(rot[0], rot[2]), tid);
+            } else {
+                const rot: [3]u32 = if (!inc) .{ va, vb, vc } else if (!ina) .{ vb, vc, va } else .{ vc, va, vb };
+                const m0 = try self.mapInside(rot[0]);
+                const m1 = try self.mapInside(rot[1]);
+                const c12 = try self.cutEdge(rot[1], rot[2]);
+                const c02 = try self.cutEdge(rot[0], rot[2]);
+                try self.emitTri(m0, m1, c12, tid);
+                try self.emitTri(m0, c12, c02, tid);
+            }
+        }
+
+        fn clipTetCap(self: *@This(), q: [4]u32, tid: surface_brep.TopoId) !void {
+            var in_arr: [4]u8 = undefined;
+            var out_arr: [4]u8 = undefined;
+            var in_n: usize = 0;
+            var out_n: usize = 0;
+            for (0..4) |k| {
+                if (self.bv[q[k]] <= 0.0) {
+                    in_arr[in_n] = @intCast(k);
+                    in_n += 1;
+                } else {
+                    out_arr[out_n] = @intCast(k);
+                    out_n += 1;
+                }
+            }
+            if (in_n == 0 or in_n == 4) return;
+
+            if (in_n == 1) {
+                const ki = in_arr[0];
+                const o0 = out_arr[0];
+                var o1 = out_arr[1];
+                var o2 = out_arr[2];
+                if ((ki % 2) == 1) {
+                    const tmp = o1;
+                    o1 = o2;
+                    o2 = tmp;
+                }
+                const c0 = try self.cutEdge(q[ki], q[o0]);
+                const c1 = try self.cutEdge(q[ki], q[o1]);
+                const c2 = try self.cutEdge(q[ki], q[o2]);
+                try self.emitTri(c0, c1, c2, tid);
+            } else if (in_n == 3) {
+                const ko = out_arr[0];
+                const in0 = in_arr[0];
+                var in1 = in_arr[1];
+                var in2 = in_arr[2];
+                if (((3 - ko) % 2) == 1) {
+                    const tmp = in1;
+                    in1 = in2;
+                    in2 = tmp;
+                }
+                const c0 = try self.cutEdge(q[in0], q[ko]);
+                const c1 = try self.cutEdge(q[in1], q[ko]);
+                const c2 = try self.cutEdge(q[in2], q[ko]);
+                try self.emitTri(c0, c1, c2, tid);
+            } else {
+                // in_n == 2
+                const ka = in_arr[0];
+                const kb = in_arr[1];
+                var kc = out_arr[0];
+                var kd = out_arr[1];
+                const inv: usize = @as(usize, @intFromBool(ka > kc)) +
+                    @as(usize, @intFromBool(ka > kd)) +
+                    @as(usize, @intFromBool(kb > kc)) +
+                    @as(usize, @intFromBool(kb > kd));
+                if ((inv % 2) == 1) {
+                    const tmp = kc;
+                    kc = kd;
+                    kd = tmp;
+                }
+                const cAC = try self.cutEdge(q[ka], q[kc]);
+                const cAD = try self.cutEdge(q[ka], q[kd]);
+                const cBD = try self.cutEdge(q[kb], q[kd]);
+                const cBC = try self.cutEdge(q[kb], q[kc]);
+                try self.emitTri(cAC, cAD, cBD, tid);
+                try self.emitTri(cAC, cBD, cBC, tid);
+            }
+        }
+    };
+
+    var clip_ctx = ClipCtx{
+        .brep = &brep,
+        .remap = vert_remap,
+        .is_sbnd = &is_sheet_bnd_vert,
+        .cuts = &edge_cut_map,
+        .p_pos = prism_pos,
+        .p_nrm = prism_nrm,
+        .bv = b_vals,
+        .g_e = &cand.g_expr,
+        .h_e = &cand.h_expr,
+        .eps_opt = eps_opt,
+        .c_opt = clip_opt,
+        .d_min = b_min,
+        .d_max = b_max,
+        .cd = med_cd,
+        .alloc = alloc,
+    };
+
+    for (0..med_tri_count) |t| {
+        const va = med_brep.indices.items[t * 3 + 0];
+        const vb = med_brep.indices.items[t * 3 + 1];
+        const vc = med_brep.indices.items[t * 3 + 2];
+        if (va == vb or vb == vc or vc == va) continue;
+
+        const p_ids = [6]u32{ 2 * va, 2 * vb, 2 * vc, 2 * va + 1, 2 * vb + 1, 2 * vc + 1 };
+        var in_cnt: usize = 0;
+        for (p_ids) |pk| {
+            if (b_vals[pk] <= 0.0) in_cnt += 1;
+        }
+        if (in_cnt == 0) continue;
+
+        if (in_cnt == 6) {
+            const tp0 = clip_ctx.mapInside(2 * va) catch return false;
+            const tp1 = clip_ctx.mapInside(2 * vb) catch return false;
+            const tp2 = clip_ctx.mapInside(2 * vc) catch return false;
+            clip_ctx.emitTri(tp0, tp1, tp2, face_id) catch return false;
+
+            const bt0 = clip_ctx.mapInside(2 * va + 1) catch return false;
+            const bt1 = clip_ctx.mapInside(2 * vb + 1) catch return false;
+            const bt2 = clip_ctx.mapInside(2 * vc + 1) catch return false;
+            clip_ctx.emitTri(bt0, bt2, bt1, face_id) catch return false;
+            continue;
+        }
+
+        // Exposed + and - sheet faces clipped to B_eff <= 0
+        clip_ctx.clipSheetTri(2 * va, 2 * vb, 2 * vc, face_id) catch return false;
+        clip_ctx.clipSheetTri(2 * va + 1, 2 * vc + 1, 2 * vb + 1, face_id) catch return false;
+
+        // Rotate cyclically so r0 = min(va, vb, vc) for canonical Dompierre 3-tet prism decomposition
+        const r: [3]u32 = if (va < vb and va < vc) .{ va, vb, vc } else if (vb < vc) .{ vb, vc, va } else .{ vc, va, vb };
+        const b0 = 2 * r[0] + 1;
+        const b1 = 2 * r[1] + 1;
+        const b2 = 2 * r[2] + 1;
+        const t0 = 2 * r[0];
+        const t1 = 2 * r[1];
+        const t2 = 2 * r[2];
+
+        const tets: [3][4]u32 = if (r[1] < r[2])
+            .{ .{ b0, b1, b2, t2 }, .{ b0, b1, t2, t1 }, .{ b0, t1, t2, t0 } }
+        else
+            .{ .{ b0, b1, b2, t1 }, .{ b0, t1, b2, t2 }, .{ b0, t1, t2, t0 } };
+
+        for (tets) |tet| {
+            clip_ctx.clipTetCap(tet, rim_face_id) catch return false;
         }
     }
 
-    // Watertight rim cap quads on every unmatched boundary half-edge (u -> v)
-    var he_it = he_map.iterator();
-    while (he_it.next()) |entry| {
-        const key = entry.key_ptr.*;
-        const va: u32 = @intCast(key >> 32);
-        const vb: u32 = @intCast(key & 0xFFFF_FFFF);
-        const opp_key = (@as(u64, vb) << 32) | @as(u64, va);
-        if (!he_map.contains(opp_key)) {
-            brep.indices.appendSlice(alloc, &[_]u32{ 2 * vb, 2 * va, 2 * va + 1 }) catch return false;
-            brep.triangle_to_topo_id.append(alloc, rim_face_id) catch return false;
-            brep.indices.appendSlice(alloc, &[_]u32{ 2 * vb, 2 * va + 1, 2 * vb + 1 }) catch return false;
-            brep.triangle_to_topo_id.append(alloc, rim_face_id) catch return false;
-        }
-    }
+    const out_v_cnt = brep.vertices.items.len;
+    if (out_v_cnt < 3 or brep.indices.items.len == 0) return false;
 
-    // Polish vertex normals on boundary rim vertices via area-weighted sum while keeping interior
-    // sheet normals exact analytic ±n̂
-    const accum_n = alloc.alloc(Vec3d, 2 * n_clip) catch return false;
+    // Polish vertex normals on sheet-boundary shared vertices while preserving exact ±n̂ on interior
+    // sheet vertices and exact ∇B_eff on cut rim interior vertices
+    const accum_n = alloc.alloc(Vec3d, out_v_cnt) catch return false;
     defer alloc.free(accum_n);
     @memset(accum_n, Vec3d.zero());
     const out_tri_cnt = brep.indices.items.len / 3;
     for (0..out_tri_cnt) |t| {
-        const va = brep.indices.items[t * 3 + 0];
-        const vb = brep.indices.items[t * 3 + 1];
-        const vc = brep.indices.items[t * 3 + 2];
-        const fnrm = brep.vertices.items[vb].sub(brep.vertices.items[va]).cross(brep.vertices.items[vc].sub(brep.vertices.items[va]));
-        accum_n[va] = accum_n[va].add(fnrm);
-        accum_n[vb] = accum_n[vb].add(fnrm);
-        accum_n[vc] = accum_n[vc].add(fnrm);
+        const idx0 = brep.indices.items[t * 3 + 0];
+        const idx1 = brep.indices.items[t * 3 + 1];
+        const idx2 = brep.indices.items[t * 3 + 2];
+        const fnrm = brep.vertices.items[idx1].sub(brep.vertices.items[idx0]).cross(brep.vertices.items[idx2].sub(brep.vertices.items[idx0]));
+        accum_n[idx0] = accum_n[idx0].add(fnrm);
+        accum_n[idx1] = accum_n[idx1].add(fnrm);
+        accum_n[idx2] = accum_n[idx2].add(fnrm);
     }
-    for (0..n_clip) |ci| {
-        if (!clip_is_boundary.items[ci]) continue;
-        if (accum_n[2 * ci].normSq() > 1e-24) brep.normals.items[2 * ci] = accum_n[2 * ci].normalize();
-        if (accum_n[2 * ci + 1].normSq() > 1e-24) brep.normals.items[2 * ci + 1] = accum_n[2 * ci + 1].normalize();
+    for (0..out_v_cnt) |vi| {
+        if (!is_sheet_bnd_vert.items[vi]) continue;
+        if (accum_n[vi].normSq() > 1e-24) {
+            brep.normals.items[vi] = accum_n[vi].normalize();
+        }
     }
 
     surface_brep.solid_brep_store.put(handle, brep) catch return false;
@@ -3848,6 +3861,10 @@ test "Medial-offset shell: thin gyroid slab (wall_t = 1.2 mm in 32 mm box) is wa
     try std.testing.expect(tri_count > 10_000);
     const vol = try assertWatertightAndVolume(mesh);
     try std.testing.expect(vol > 3_400.0 and vol < 3_750.0);
+    for (mesh.vertices.items) |v| {
+        try std.testing.expect(@abs(v.x) <= 15.72 and @abs(v.y) <= 15.72);
+        try std.testing.expect(v.z >= -0.22 and v.z <= 32.22);
+    }
 }
 
 test "Medial-offset shell: infinitesimally thin gyroid slab (wall_t = 0.001 mm) stays watertight" {
@@ -3867,6 +3884,10 @@ test "Medial-offset shell: infinitesimally thin gyroid slab (wall_t = 0.001 mm) 
     const mesh = surface_brep.solid_brep_store.getPtr(h5).?;
     const vol = try assertWatertightAndVolume(mesh);
     try std.testing.expect(vol > 2.80 and vol < 3.15);
+    for (mesh.vertices.items) |v| {
+        try std.testing.expect(@abs(v.x) <= 15.72 and @abs(v.y) <= 15.72);
+        try std.testing.expect(v.z >= -0.22 and v.z <= 32.22);
+    }
 }
 
 test "Medial-offset shell: large-scale thin gyroid slab (wall_t = 0.5 mm in 1000 mm box)" {
