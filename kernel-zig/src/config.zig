@@ -40,6 +40,10 @@ pub const sharp_edge_recovery_sdf_tol: f64 = bc.sharp_edge_recovery_sdf_tol;
 
 pub const singularity_probe_delta_mm: f64 = bc.singularity_probe_delta_mm;
 pub const singularity_neighbor_threshold: f64 = bc.singularity_neighbor_threshold;
+pub const fold_repair_enabled: bool = bc.fold_repair_enabled;
+pub const fold_repair_iters: usize = bc.fold_repair_iters;
+pub const fold_repair_qef_weight: f64 = bc.fold_repair_qef_weight;
+pub const fold_repair_needle_fraction: f64 = bc.fold_repair_needle_fraction;
 
 // ============================================================================
 // Tessellation & Manifold Sliver Cleanup Parameters
@@ -89,6 +93,9 @@ comptime {
     }
     if (sliver_cleanup_passes > 16) {
         @compileError("opencad.config.json: sliver_cleanup_passes exceeds fail-safe ceiling (16)");
+    }
+    if (fold_repair_iters > 16) {
+        @compileError("opencad.config.json: fold_repair_iters exceeds fail-safe ceiling (16)");
     }
     if (wasm_initial_memory_pages < 64 or wasm_max_memory_pages > 4096 or wasm_initial_memory_pages > wasm_max_memory_pages) {
         @compileError("opencad.config.json: WASM memory pages must satisfy 64 <= initial <= max <= 4096");

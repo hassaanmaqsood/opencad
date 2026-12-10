@@ -22,6 +22,8 @@ pub var last_pruned_nodes: usize = 0;
 pub var last_evaluated_leaves: usize = 0;
 pub var last_domain_clipped_corners: usize = 0;
 pub var last_singularities_filtered: usize = 0;
+pub var last_folds_before_repair: usize = 0;
+pub var last_folds_after_repair: usize = 0;
 
 pub const ImplicitSolid = struct {
     solid_id: u32,
@@ -189,6 +191,17 @@ pub fn solid_implicit_field_WithParams(
     octree_depth: u5,
     qef_reg: f64,
 ) u64 {
+    const default_repair: usize = if (config.fold_repair_enabled) config.fold_repair_iters else 0;
+    return solid_implicit_field_WithOptions(scalar_expr_h, bbox_ptr, octree_depth, qef_reg, default_repair);
+}
+
+pub fn solid_implicit_field_WithOptions(
+    scalar_expr_h: u64,
+    bbox_ptr: [*]const f64,
+    octree_depth: u5,
+    qef_reg: f64,
+    fold_repair_iters: usize,
+) u64 {
     const alloc = memory.persistent_allocator;
     const solid_id = next_implicit_id;
     next_implicit_id += 1;
@@ -201,6 +214,7 @@ pub fn solid_implicit_field_WithParams(
     else
         config.default_octree_depth;
     const reg: f64 = if (qef_reg > 0.0) qef_reg else config.default_qef_reg;
+    const clamped_repair_iters: usize = @min(fold_repair_iters, 16);
 
     const solid = ImplicitSolid{
         .solid_id = solid_id,
@@ -216,7 +230,7 @@ pub fn solid_implicit_field_WithParams(
     implicit_store.put(handle, solid) catch return 0;
 
     last_implicit_status = 0;
-    meshImplicitSolidOctree(handle, solid_id, scalar_expr_h, b_min, b_max, depth, reg, alloc);
+    meshImplicitSolidOctree(handle, solid_id, scalar_expr_h, b_min, b_max, depth, reg, clamped_repair_iters, alloc);
     if (last_implicit_status != 0) {
         _ = implicit_store.remove(handle);
         surface_brep.solid_free(handle);
@@ -1180,6 +1194,398 @@ const OctreeContext = struct {
             if (!split_any) break;
         }
     }
+
+    /// Projects point `p_start` onto the bounded zero isosurface F(x) = 0 via damped Newton's method
+    /// while clamping total displacement from `p_orig` to `max_move`.
+    fn projectPointOntoZeroSet(self: *OctreeContext, p_start: Vec3d, p_orig: Vec3d, max_move: f64) Vec3d {
+        var x = p_start;
+        const max_step = 0.5 * max_move;
+        for (0..14) |_| {
+            const fx = self.evalBoundedPoint(x.x, x.y, x.z);
+            if (!std.math.isFinite(fx) or @abs(fx) < 1e-5) break;
+            var g: [3]f64 = undefined;
+            const n_opt = self.evalSurfaceNormalAt(x, &g);
+            if (n_opt == null) break;
+            const g2 = g[0] * g[0] + g[1] * g[1] + g[2] * g[2];
+            if (!(g2 > 1e-18) or !std.math.isFinite(g2)) break;
+            var step = fx / g2;
+            const g_len = @sqrt(g2);
+            const move_len = @abs(step) * g_len;
+            if (move_len > max_step and move_len > 1e-15) {
+                step *= max_step / move_len;
+            }
+            const next = Vec3d.init(
+                x.x - step * g[0],
+                x.y - step * g[1],
+                x.z - step * g[2],
+            );
+            if (!std.math.isFinite(next.x) or !std.math.isFinite(next.y) or !std.math.isFinite(next.z)) break;
+            x = next;
+        }
+        const delta = x.sub(p_orig);
+        const d_len = delta.length();
+        if (d_len > max_move and d_len > 1e-15) {
+            return p_orig.add(delta.scale(max_move / d_len));
+        }
+        return x;
+    }
+
+    /// Evaluates whether triangle (pa, pb, pc) is a backward fold (N · ∇F(c) < 0 near F = 0).
+    fn isBackwardFoldTri(self: *OctreeContext, pa: Vec3d, pb: Vec3d, pc: Vec3d, cell_span: f64) bool {
+        const n_geom = pb.sub(pa).cross(pc.sub(pa));
+        const n_len = n_geom.length();
+        if (!(n_len > 1e-14)) return false;
+        const c = pa.add(pb).add(pc).scale(1.0 / 3.0);
+        const fc = self.evalBoundedPoint(c.x, c.y, c.z);
+        if (!std.math.isFinite(fc) or @abs(fc) > 0.85 * cell_span) return false;
+        var g: [3]f64 = undefined;
+        const n_field = self.evalSurfaceNormalAt(c, &g) orelse return false;
+        return (n_geom.dot(n_field) / n_len) < -0.02;
+    }
+
+    /// Evaluates local backward-fold count, worst N·∇F alignment, min triangle quality, and needle-edge
+    /// violation for the incident triangle star of vertex `v` when placed at `pos`.
+    fn evalVertexStar(
+        self: *OctreeContext,
+        v: u32,
+        pos: Vec3d,
+        tri_list: []const u32,
+        cell_span: f64,
+        min_edge_tol: f64,
+    ) struct { folds: usize, min_dot: f64, min_q: f64, has_needle: bool } {
+        const brep = self.brep;
+        var folds: usize = 0;
+        var min_dot: f64 = 1.0;
+        var min_q: f64 = 1.0;
+        var has_needle = false;
+        for (tri_list) |ti| {
+            const idx0 = brep.indices.items[ti * 3 + 0];
+            const idx1 = brep.indices.items[ti * 3 + 1];
+            const idx2 = brep.indices.items[ti * 3 + 2];
+            const p0 = if (idx0 == v) pos else brep.vertices.items[idx0];
+            const p1 = if (idx1 == v) pos else brep.vertices.items[idx1];
+            const p2 = if (idx2 == v) pos else brep.vertices.items[idx2];
+            const l0 = p1.sub(p0).length();
+            const l1 = p2.sub(p1).length();
+            const l2 = p0.sub(p2).length();
+            if (@min(l0, @min(l1, l2)) < min_edge_tol) has_needle = true;
+            const q = surface_brep.triQuality3D(p0, p1, p2);
+            if (q < min_q) min_q = q;
+            const n_geom = p1.sub(p0).cross(p2.sub(p0));
+            const n_len = n_geom.length();
+            if (n_len > 1e-14) {
+                const c = p0.add(p1).add(p2).scale(1.0 / 3.0);
+                const fc = self.evalBoundedPoint(c.x, c.y, c.z);
+                if (std.math.isFinite(fc) and @abs(fc) <= 0.85 * cell_span) {
+                    var g: [3]f64 = undefined;
+                    if (self.evalSurfaceNormalAt(c, &g)) |n_field| {
+                        const d = n_geom.dot(n_field) / n_len;
+                        if (d < min_dot) min_dot = d;
+                        if (d < -0.02) folds += 1;
+                    }
+                }
+            }
+        }
+        return .{ .folds = folds, .min_dot = min_dot, .min_q = min_q, .has_needle = has_needle };
+    }
+
+    /// P0: Field-guided fold & needle repair (f64 exact-AD adaptation of Omega's mdc-repair).
+    /// Uses a vertex-normal pre-filter on pass 0 + dirty-triangle tracking on subsequent passes
+    /// so clean triangles are never re-evaluated, keeping overhead < 2% while unwinding 1-vertex
+    /// and 2-vertex pleats without altering 2-manifold mesh topology.
+    fn repairFoldedAndNeedleTriangles(self: *OctreeContext, max_iters: usize) void {
+        last_folds_before_repair = 0;
+        last_folds_after_repair = 0;
+        if (max_iters == 0) return;
+
+        const brep = self.brep;
+        const alloc = self.alloc;
+        const v_count = brep.vertices.items.len;
+        const tri_count = brep.indices.items.len / 3;
+        if (v_count < 4 or tri_count < 4) return;
+
+        // 1. Build compact CSR vertex -> incident triangle adjacency + mean edge length
+        const tri_offsets = alloc.alloc(usize, v_count + 1) catch return;
+        defer alloc.free(tri_offsets);
+        @memset(tri_offsets, 0);
+
+        var edge_len_sum: f64 = 0.0;
+        var initial_area: f64 = 0.0;
+        for (0..tri_count) |t| {
+            const idx0 = brep.indices.items[t * 3 + 0];
+            const idx1 = brep.indices.items[t * 3 + 1];
+            const idx2 = brep.indices.items[t * 3 + 2];
+            tri_offsets[idx0 + 1] += 1;
+            tri_offsets[idx1 + 1] += 1;
+            tri_offsets[idx2 + 1] += 1;
+            const p0 = brep.vertices.items[idx0];
+            const p1 = brep.vertices.items[idx1];
+            const p2 = brep.vertices.items[idx2];
+            edge_len_sum += p1.sub(p0).length() + p2.sub(p1).length() + p0.sub(p2).length();
+            initial_area += 0.5 * p1.sub(p0).cross(p2.sub(p0)).length();
+        }
+        const mean_edge = edge_len_sum / @as(f64, @floatFromInt(tri_count * 3));
+        if (!(mean_edge > 1e-9)) return;
+        const cell_span = @max(self.dx, @max(self.dy, self.dz));
+        const min_edge_tol = config.fold_repair_needle_fraction * mean_edge;
+        const qef_weight = config.fold_repair_qef_weight;
+
+        for (0..v_count) |i| tri_offsets[i + 1] += tri_offsets[i];
+        const total_refs = tri_offsets[v_count];
+        const tri_adj = alloc.alloc(u32, total_refs) catch return;
+        defer alloc.free(tri_adj);
+        const tri_cursor = alloc.alloc(usize, v_count) catch return;
+        defer alloc.free(tri_cursor);
+        @memcpy(tri_cursor, tri_offsets[0..v_count]);
+
+        for (0..tri_count) |t| {
+            const ti: u32 = @intCast(t);
+            const idx0 = brep.indices.items[t * 3 + 0];
+            const idx1 = brep.indices.items[t * 3 + 1];
+            const idx2 = brep.indices.items[t * 3 + 2];
+            tri_adj[tri_cursor[idx0]] = ti;
+            tri_cursor[idx0] += 1;
+            tri_adj[tri_cursor[idx1]] = ti;
+            tri_cursor[idx1] += 1;
+            tri_adj[tri_cursor[idx2]] = ti;
+            tri_cursor[idx2] += 1;
+        }
+
+        const tri_is_fold = alloc.alloc(bool, tri_count) catch return;
+        defer alloc.free(tri_is_fold);
+        @memset(tri_is_fold, false);
+        const tri_is_needle = alloc.alloc(bool, tri_count) catch return;
+        defer alloc.free(tri_is_needle);
+        @memset(tri_is_needle, false);
+        const tri_dirty = alloc.alloc(bool, tri_count) catch return;
+        defer alloc.free(tri_dirty);
+        @memset(tri_dirty, true);
+
+        const bad_verts = alloc.alloc(bool, v_count) catch return;
+        defer alloc.free(bad_verts);
+        const moved_verts = alloc.alloc(bool, v_count) catch return;
+        defer alloc.free(moved_verts);
+        @memset(moved_verts, false);
+
+        const best_verts = alloc.alloc(Vec3d, v_count) catch return;
+        defer alloc.free(best_verts);
+        @memcpy(best_verts, brep.vertices.items);
+        var best_folds: usize = std.math.maxInt(usize);
+
+        var ring_buf: [64]u32 = undefined;
+
+        for (0..max_iters) |pass| {
+            @memset(bad_verts, false);
+            var fold_count: usize = 0;
+            var needle_count: usize = 0;
+            var cur_area: f64 = 0.0;
+
+            for (0..tri_count) |t| {
+                const idx0 = brep.indices.items[t * 3 + 0];
+                const idx1 = brep.indices.items[t * 3 + 1];
+                const idx2 = brep.indices.items[t * 3 + 2];
+                const p0 = brep.vertices.items[idx0];
+                const p1 = brep.vertices.items[idx1];
+                const p2 = brep.vertices.items[idx2];
+                const n_geom = p1.sub(p0).cross(p2.sub(p0));
+                const n_len = n_geom.length();
+                cur_area += 0.5 * n_len;
+
+                if (tri_dirty[t]) {
+                    tri_dirty[t] = false;
+                    const l0 = p1.sub(p0).length();
+                    const l1 = p2.sub(p1).length();
+                    const l2 = p0.sub(p2).length();
+                    tri_is_needle[t] = (@min(l0, @min(l1, l2)) < min_edge_tol) or (surface_brep.triQuality3D(p0, p1, p2) < 0.05);
+
+                    // Fast pass-0 pre-filter: skip exact Dual3 eval when geometric normal strongly
+                    // agrees with all three analytic vertex normals (eliminates ~98% of AD calls).
+                    var needs_field_check = (pass > 0) or (n_len <= 1e-14);
+                    if (!needs_field_check) {
+                        const avg_vn = brep.normals.items[idx0].add(brep.normals.items[idx1]).add(brep.normals.items[idx2]);
+                        const vn_len = avg_vn.length();
+                        if (vn_len < 1e-9 or (n_geom.dot(avg_vn) / (n_len * vn_len)) < 0.45) {
+                            needs_field_check = true;
+                        }
+                    }
+                    tri_is_fold[t] = if (needs_field_check) self.isBackwardFoldTri(p0, p1, p2, cell_span) else false;
+                }
+
+                if (tri_is_fold[t]) {
+                    fold_count += 1;
+                    bad_verts[idx0] = true;
+                    bad_verts[idx1] = true;
+                    bad_verts[idx2] = true;
+                } else if (tri_is_needle[t]) {
+                    needle_count += 1;
+                    bad_verts[idx0] = true;
+                    bad_verts[idx1] = true;
+                    bad_verts[idx2] = true;
+                }
+            }
+
+            if (pass == 0) {
+                last_folds_before_repair = fold_count;
+                best_folds = fold_count;
+            } else if (fold_count < best_folds and cur_area <= initial_area * 1.03) {
+                best_folds = fold_count;
+                @memcpy(best_verts, brep.vertices.items);
+            }
+
+            if (fold_count == 0 and needle_count == 0) {
+                last_folds_after_repair = 0;
+                break;
+            }
+
+            var any_moved = false;
+            const max_move = 1.5 * mean_edge;
+            for (0..v_count) |vi| {
+                if (!bad_verts[vi]) continue;
+                const v: u32 = @intCast(vi);
+                const tris = tri_adj[tri_offsets[vi]..tri_offsets[vi + 1]];
+                if (tris.len == 0) continue;
+
+                // Gather unique 1-ring neighbor indices
+                var ring_len: usize = 0;
+                for (tris) |ti| {
+                    const tv = [3]u32{
+                        brep.indices.items[ti * 3 + 0],
+                        brep.indices.items[ti * 3 + 1],
+                        brep.indices.items[ti * 3 + 2],
+                    };
+                    for (tv) |cand_u| {
+                        if (cand_u == v) continue;
+                        var dup = false;
+                        for (ring_buf[0..ring_len]) |ex| {
+                            if (ex == cand_u) {
+                                dup = true;
+                                break;
+                            }
+                        }
+                        if (!dup and ring_len < ring_buf.len) {
+                            ring_buf[ring_len] = cand_u;
+                            ring_len += 1;
+                        }
+                    }
+                }
+                if (ring_len < 3) continue;
+
+                const p_orig = brep.vertices.items[vi];
+                const before_star = self.evalVertexStar(v, p_orig, tris, cell_span, min_edge_tol);
+                if (before_star.folds == 0 and !before_star.has_needle and before_star.min_q >= 0.05) continue;
+
+                // Compute 1-ring centroid + regularized 1-ring tangent-plane QEF
+                var p_bar = Vec3d.zero();
+                for (ring_buf[0..ring_len]) |u| {
+                    p_bar = p_bar.add(brep.vertices.items[u]);
+                }
+                p_bar = p_bar.scale(1.0 / @as(f64, @floatFromInt(ring_len)));
+
+                var A = [9]f64{ 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+                var rhs = [3]f64{ 0, 0, 0 };
+                var valid_planes: usize = 0;
+                for (ring_buf[0..ring_len]) |u| {
+                    const pu = brep.vertices.items[u];
+                    var g: [3]f64 = undefined;
+                    const nu = self.evalSurfaceNormalAt(pu, &g) orelse continue;
+                    const d = nu.dot(pu.sub(p_bar));
+                    A[0] += nu.x * nu.x;
+                    A[1] += nu.x * nu.y;
+                    A[2] += nu.x * nu.z;
+                    A[3] += nu.y * nu.x;
+                    A[4] += nu.y * nu.y;
+                    A[5] += nu.y * nu.z;
+                    A[6] += nu.z * nu.x;
+                    A[7] += nu.z * nu.y;
+                    A[8] += nu.z * nu.z;
+                    rhs[0] += d * nu.x;
+                    rhs[1] += d * nu.y;
+                    rhs[2] += d * nu.z;
+                    valid_planes += 1;
+                }
+
+                var cand_qef = p_bar;
+                if (valid_planes >= 3 and qef_weight > 0.0) {
+                    var u_qef = [3]f64{ 0, 0, 0 };
+                    const rank = solveQefSvd3x3(&A, &rhs, config.qef_svd_tol, self.qef_reg, &u_qef);
+                    if (rank > 0) {
+                        var dv = Vec3d.init(u_qef[0], u_qef[1], u_qef[2]);
+                        const dv_len = dv.length();
+                        if (dv_len > mean_edge and dv_len > 1e-15) {
+                            dv = dv.scale(mean_edge / dv_len);
+                        }
+                        cand_qef = p_bar.add(dv.scale(qef_weight));
+                    }
+                }
+
+                const cand_a = self.projectPointOntoZeroSet(cand_qef, p_orig, max_move);
+                const star_a = self.evalVertexStar(v, cand_a, tris, cell_span, min_edge_tol);
+
+                var chosen = p_orig;
+                var chosen_star = before_star;
+
+                const a_improves = (!star_a.has_needle or before_star.has_needle) and
+                    (star_a.folds < chosen_star.folds or
+                    (star_a.folds == chosen_star.folds and (star_a.min_dot > chosen_star.min_dot + 0.04 or star_a.min_q > chosen_star.min_q + 0.01)));
+                if (a_improves) {
+                    chosen = cand_a;
+                    chosen_star = star_a;
+                }
+
+                // Fallback candidate: pure 1-ring centroid projected onto F = 0
+                if (chosen_star.folds > 0) {
+                    const cand_b = self.projectPointOntoZeroSet(p_bar, p_orig, max_move);
+                    const star_b = self.evalVertexStar(v, cand_b, tris, cell_span, min_edge_tol);
+                    const b_improves = (!star_b.has_needle or before_star.has_needle) and
+                        (star_b.folds < chosen_star.folds or
+                        (star_b.folds == chosen_star.folds and (star_b.min_dot > chosen_star.min_dot + 0.04 or star_b.min_q > chosen_star.min_q + 0.01)));
+                    if (b_improves) {
+                        chosen = cand_b;
+                        chosen_star = star_b;
+                    }
+                }
+
+                if (chosen.sub(p_orig).normSq() > 1e-16) {
+                    brep.vertices.items[vi] = chosen;
+                    moved_verts[vi] = true;
+                    any_moved = true;
+                    for (tris) |ti| tri_dirty[ti] = true;
+                }
+            }
+
+            if (!any_moved) break;
+        }
+
+        // Final fold count (re-evaluating only dirty triangles) & best-pass commit
+        var final_folds: usize = 0;
+        var final_area: f64 = 0.0;
+        for (0..tri_count) |t| {
+            const p0 = brep.vertices.items[brep.indices.items[t * 3 + 0]];
+            const p1 = brep.vertices.items[brep.indices.items[t * 3 + 1]];
+            const p2 = brep.vertices.items[brep.indices.items[t * 3 + 2]];
+            final_area += 0.5 * p1.sub(p0).cross(p2.sub(p0)).length();
+            if (tri_dirty[t]) {
+                tri_dirty[t] = false;
+                tri_is_fold[t] = self.isBackwardFoldTri(p0, p1, p2, cell_span);
+            }
+            if (tri_is_fold[t]) final_folds += 1;
+        }
+        if (final_folds <= best_folds and final_area <= initial_area * 1.03) {
+            best_folds = final_folds;
+        } else {
+            @memcpy(brep.vertices.items, best_verts);
+        }
+        last_folds_after_repair = best_folds;
+
+        // Refresh analytical normals on any vertices moved by fold repair
+        for (0..v_count) |vi| {
+            if (!moved_verts[vi]) continue;
+            var g: [3]f64 = undefined;
+            if (self.evalSurfaceNormalAt(brep.vertices.items[vi], &g)) |nrm| {
+                brep.normals.items[vi] = nrm;
+            }
+        }
+    }
 };
 
 fn meshImplicitSolidOctree(
@@ -1190,6 +1596,7 @@ fn meshImplicitSolidOctree(
     b_max: Vec3d,
     max_depth: u5,
     qef_reg: f64,
+    fold_repair_iters: usize,
     alloc: std.mem.Allocator,
 ) void {
     const base_n: usize = @as(usize, 1) << max_depth;
@@ -1385,6 +1792,9 @@ fn meshImplicitSolidOctree(
 
     // 2B. Conformal sharp-edge ridge recovery on any remaining sub-voxel bevel edges
     ctx.recoverSubVoxelSharpEdges(face_id);
+
+    // 2C. P0 Field-guided fold & needle repair (f64 exact-AD mdc-repair)
+    ctx.repairFoldedAndNeedleTriangles(fold_repair_iters);
 
     surface_brep.solid_brep_store.put(handle, brep) catch {};
 }

@@ -101,7 +101,7 @@ const TAG_ATTRS: Record<string, string[]> = {
   loft: ['id', 'continuity', 'cap-ends', 'stations'],
   fillet: ['id', 'edge-predicate', 'radius', 'radius-expr'],
   implicit: ['id', 'region'],
-  domain: ['xmin', 'xmax', 'ymin', 'ymax', 'zmin', 'zmax', 'octree-depth', 'qef-reg'],
+  domain: ['xmin', 'xmax', 'ymin', 'ymax', 'zmin', 'zmax', 'quality', 'octree-depth', 'qef-reg', 'fold-repair', 'fold-repair-iters'],
   def: ['name', 'expr'],
   field: ['expr'],
   csg: ['id'],

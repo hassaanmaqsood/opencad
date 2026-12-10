@@ -2282,6 +2282,7 @@ fn constructImplicitSolid(ev: *DocumentEvaluator, node: *const XmlNode) !u64 {
     var domain_bbox = [6]f64{ -45.0, -45.0, 0.0, 45.0, 45.0, 16.0 };
     var parsed_depth: u5 = config.default_octree_depth;
     var qef_reg: f64 = config.default_qef_reg;
+    var fold_repair_iters: usize = if (config.fold_repair_enabled) config.fold_repair_iters else 0;
 
     if (node.findChild("domain")) |d_node| {
         if (d_node.getAttr("xmin")) |s| domain_bbox[0] = ev.evaluateExpression(s, .residual) catch -45.0;
@@ -2290,12 +2291,35 @@ fn constructImplicitSolid(ev: *DocumentEvaluator, node: *const XmlNode) !u64 {
         if (d_node.getAttr("xmax")) |s| domain_bbox[3] = ev.evaluateExpression(s, .residual) catch 45.0;
         if (d_node.getAttr("ymax")) |s| domain_bbox[4] = ev.evaluateExpression(s, .residual) catch 45.0;
         if (d_node.getAttr("zmax")) |s| domain_bbox[5] = ev.evaluateExpression(s, .residual) catch 16.0;
+        if (d_node.getAttr("quality")) |q_str| {
+            if (std.mem.eql(u8, q_str, "draft")) {
+                parsed_depth = @intCast(std.math.clamp(@as(u32, 4), @as(u32, config.min_octree_depth), @as(u32, config.max_octree_depth)));
+                fold_repair_iters = 4;
+            } else if (std.mem.eql(u8, q_str, "standard")) {
+                parsed_depth = config.default_octree_depth;
+                fold_repair_iters = config.fold_repair_iters;
+            } else if (std.mem.eql(u8, q_str, "fine")) {
+                parsed_depth = @intCast(std.math.clamp(@as(u32, 6), @as(u32, config.min_octree_depth), @as(u32, config.max_octree_depth)));
+                fold_repair_iters = 12;
+            }
+        }
         if (d_node.getAttr("octree-depth")) |s| {
             const d_val = std.fmt.parseInt(u32, s, 10) catch @as(u32, config.default_octree_depth);
             parsed_depth = @intCast(std.math.clamp(d_val, @as(u32, config.min_octree_depth), @as(u32, config.max_octree_depth)));
         }
         if (d_node.getAttr("qef-reg")) |s| {
             qef_reg = std.fmt.parseFloat(f64, s) catch config.default_qef_reg;
+        }
+        if (d_node.getAttr("fold-repair")) |s| {
+            if (std.mem.eql(u8, s, "false") or std.mem.eql(u8, s, "0")) {
+                fold_repair_iters = 0;
+            } else if (std.mem.eql(u8, s, "true") or std.mem.eql(u8, s, "1")) {
+                if (fold_repair_iters == 0) fold_repair_iters = config.fold_repair_iters;
+            }
+        }
+        if (d_node.getAttr("fold-repair-iters")) |s| {
+            const it_val = std.fmt.parseInt(usize, s, 10) catch fold_repair_iters;
+            fold_repair_iters = @min(it_val, 16);
         }
     }
 
@@ -2346,7 +2370,7 @@ fn constructImplicitSolid(ev: *DocumentEvaluator, node: *const XmlNode) !u64 {
     const expr_h = autodiff.registerCompiledExpression(compiled);
     if (expr_h == 0) return error.CompileFailed;
 
-    const solid_h = implicit_field.solid_implicit_field_WithParams(expr_h, &domain_bbox, parsed_depth, qef_reg);
+    const solid_h = implicit_field.solid_implicit_field_WithOptions(expr_h, &domain_bbox, parsed_depth, qef_reg, fold_repair_iters);
     if (solid_h == 0 or implicit_field.last_implicit_status != 0) {
         return error.ImplicitGradZero;
     }

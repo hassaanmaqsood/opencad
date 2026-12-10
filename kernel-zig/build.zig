@@ -21,6 +21,10 @@ const ImplicitConfig = struct {
     sharp_edge_recovery_sdf_tol: f64 = 0.04,
     singularity_probe_delta_mm: f64 = 0.015,
     singularity_neighbor_threshold: f64 = 0.5,
+    fold_repair_enabled: bool = true,
+    fold_repair_iters: usize = 8,
+    fold_repair_qef_weight: f64 = 0.1,
+    fold_repair_needle_fraction: f64 = 0.01,
 };
 
 const TessellationConfig = struct {
@@ -79,6 +83,9 @@ fn loadPrecompileConfig(b: *std.Build, config_rel_path: []const u8) PrecompileCo
     cfg.implicit.qef_crease_trust_margin = std.math.clamp(cfg.implicit.qef_crease_trust_margin, cfg.implicit.qef_smooth_trust_margin, 0.75);
     cfg.implicit.qef_crease_gauss_newton_iters = std.math.clamp(cfg.implicit.qef_crease_gauss_newton_iters, 0, 12);
     cfg.implicit.qef_surface_newton_iters = std.math.clamp(cfg.implicit.qef_surface_newton_iters, 0, 24);
+    cfg.implicit.fold_repair_iters = std.math.clamp(cfg.implicit.fold_repair_iters, 0, 16);
+    cfg.implicit.fold_repair_qef_weight = std.math.clamp(cfg.implicit.fold_repair_qef_weight, 0.0, 1.0);
+    cfg.implicit.fold_repair_needle_fraction = std.math.clamp(cfg.implicit.fold_repair_needle_fraction, 0.001, 0.25);
     cfg.tessellation.sliver_cleanup_passes = std.math.clamp(cfg.tessellation.sliver_cleanup_passes, 0, 16);
     cfg.viewport.crease_normals_angle_deg = std.math.clamp(cfg.viewport.crease_normals_angle_deg, 5.0, 85.0);
     cfg.wasm.initial_memory_pages = std.math.clamp(cfg.wasm.initial_memory_pages, 64, 512);
@@ -109,6 +116,10 @@ fn createBuildConfigOptions(b: *std.Build, cfg: PrecompileConfig) *std.Build.Ste
     opts.addOption(f64, "sharp_edge_recovery_sdf_tol", cfg.implicit.sharp_edge_recovery_sdf_tol);
     opts.addOption(f64, "singularity_probe_delta_mm", cfg.implicit.singularity_probe_delta_mm);
     opts.addOption(f64, "singularity_neighbor_threshold", cfg.implicit.singularity_neighbor_threshold);
+    opts.addOption(bool, "fold_repair_enabled", cfg.implicit.fold_repair_enabled);
+    opts.addOption(usize, "fold_repair_iters", cfg.implicit.fold_repair_iters);
+    opts.addOption(f64, "fold_repair_qef_weight", cfg.implicit.fold_repair_qef_weight);
+    opts.addOption(f64, "fold_repair_needle_fraction", cfg.implicit.fold_repair_needle_fraction);
 
     opts.addOption(f32, "default_chord_tol_mm", cfg.tessellation.default_chord_tol_mm);
     opts.addOption(f32, "default_angle_tol_rad", cfg.tessellation.default_angle_tol_rad);

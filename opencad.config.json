@@ -20,7 +20,11 @@
     "sharp_edge_recovery_cos_threshold": 0.75,
     "sharp_edge_recovery_sdf_tol": 0.04,
     "singularity_probe_delta_mm": 0.015,
-    "singularity_neighbor_threshold": 0.5
+    "singularity_neighbor_threshold": 0.5,
+    "fold_repair_enabled": true,
+    "fold_repair_iters": 8,
+    "fold_repair_qef_weight": 0.1,
+    "fold_repair_needle_fraction": 0.01
   },
   "tessellation": {
     "default_chord_tol_mm": 0.05,
