@@ -1786,7 +1786,7 @@ def eval_cdml(xml_string: str, imports_map: Optional[Dict[str, str]] = None) -> 
             linker.define(store, "env", "memory", mem)
 
     if mem is None:
-        mem = wasmtime.SharedMemory(engine, wasmtime.MemoryType(wasmtime.Limits(128, 2048), shared=True))
+        mem = wasmtime.SharedMemory(engine, wasmtime.MemoryType(wasmtime.Limits(128, 4096), shared=True))
         linker.define(store, "env", "memory", mem)
 
     instance = linker.instantiate(store, module)

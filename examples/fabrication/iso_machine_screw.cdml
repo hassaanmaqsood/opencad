@@ -72,10 +72,10 @@
     <!-- ISO 60-degree trapezoidal thread tooth profile in XZ plane -->
     <sketch id="sk_tooth" chart="ch_xz">
       <vars>
-        <point2d id="t0" u="ref(r_root)" v="0.04 * ref(pitch)" fixed="true"/>
-        <point2d id="t1" u="ref(r_maj)"  v="0.44 * ref(pitch)" fixed="true"/>
-        <point2d id="t2" u="ref(r_maj)"  v="0.56 * ref(pitch)" fixed="true"/>
-        <point2d id="t3" u="ref(r_root)" v="0.96 * ref(pitch)" fixed="true"/>
+        <point2d id="t0" u="ref(r_root)" v="0.08 * ref(pitch)" fixed="true"/>
+        <point2d id="t1" u="ref(r_maj)"  v="0.43 * ref(pitch)" fixed="true"/>
+        <point2d id="t2" u="ref(r_maj)"  v="0.57 * ref(pitch)" fixed="true"/>
+        <point2d id="t3" u="ref(r_root)" v="0.92 * ref(pitch)" fixed="true"/>
       </vars>
       <wire id="w_tooth" closed="true" role="outer">
         <line p0="t0" p1="t1"/>
@@ -117,7 +117,7 @@
     </sketch>
 
     <brep id="solid_core">
-      <sweep id="sw_core" sketch="sk_core" cap-ends="true">
+      <sweep id="sw_core" sketch="sk_core" cap-ends="true" stations="64">
         <trajectory>
           <translate x="0" y="0" z-expr="(ref(screw_l) + 0.5) * v"/>
         </trajectory>

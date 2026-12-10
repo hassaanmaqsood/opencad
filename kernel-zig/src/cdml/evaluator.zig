@@ -630,6 +630,7 @@ pub fn cdml_eval_document(xml_ptr: [*]const u8, xml_len: usize) u32 {
     }
 
     ev.syncVarValues() catch {};
+    tess_export.freeDynamicExportBuffers();
 
     // 6. Process <body> and <exports> (§4–§12)
     return executeBodyAndExports(ev);
@@ -656,6 +657,7 @@ pub fn cdml_set_var(id_ptr: [*]const u8, id_len: usize, value_f64: f64) u32 {
     }
 
     ev.syncVarValues() catch {};
+    tess_export.freeDynamicExportBuffers();
 
     for (ev.asserts.items) |asrt| {
         const val = ev.evaluateExpression(asrt.expr_str, .residual) catch 0.0;
@@ -669,6 +671,7 @@ pub fn cdml_set_var(id_ptr: [*]const u8, id_len: usize, value_f64: f64) u32 {
                 } else |_| {}
             }
             ev.syncVarValues() catch {};
+    tess_export.freeDynamicExportBuffers();
             setDiagnostic(types.ERR_ASSERT_VIOLATED, asrt.id, asrt.error_msg, asrt.line);
             return types.ERR_ASSERT_VIOLATED;
         }
@@ -698,6 +701,7 @@ pub fn executeBodyAndExports(ev: *DocumentEvaluator) u32 {
     const root = ev.root_node orelse return types.ERR_XML_SYNTAX;
     const alloc = ev.allocator;
     ev.syncVarValues() catch {};
+    tess_export.freeDynamicExportBuffers();
 
     // CDML v1.1: Pre-bind built-in global datum charts XY, XZ, YZ (zero boilerplate)
     if (!ev.charts.contains("XY")) {
@@ -849,12 +853,9 @@ pub fn executeBodyAndExports(ev: *DocumentEvaluator) u32 {
         }
     }
 
-    // Reset previous document/iteration export lengths so models without explicit <step>/<stl> tags
-    // never serve stale geometry from an earlier model or pre-slider evaluation.
-    tess_export.export_step_len = 0;
-    tess_export.export_step_is_heap = false;
-    tess_export.export_stl_len = 0;
-    tess_export.export_stl_is_heap = false;
+    // Reset previous document/iteration export buffers so models without explicit <step>/<stl> tags
+    // never serve stale geometry or retain oversized spillover allocations.
+    tess_export.freeDynamicExportBuffers();
 
     // Process <exports>: tessellate to 0x0F0000, step, stl (§14.1)
     if (root.findChild("exports")) |exp_node| {

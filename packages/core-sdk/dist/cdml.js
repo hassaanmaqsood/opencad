@@ -1506,7 +1506,7 @@ export async function evalCDML(xmlString, importsMap) {
         }
         const wasmBytes = fsMod.readFileSync(wasmPath);
         const wasmModule = await WebAssembly.compile(wasmBytes);
-        const mem = new WebAssembly.Memory({ initial: 128, maximum: 2048, shared: true });
+        const mem = new WebAssembly.Memory({ initial: 128, maximum: 4096, shared: true });
         const importObj = {
             env: { memory: mem },
             opencad: {
@@ -1521,7 +1521,7 @@ export async function evalCDML(xmlString, importsMap) {
             instance = await WebAssembly.instantiate(wasmModule, importObj);
         }
         catch {
-            const unsharedMem = new WebAssembly.Memory({ initial: 128, maximum: 2048, shared: false });
+            const unsharedMem = new WebAssembly.Memory({ initial: 128, maximum: 4096, shared: false });
             instance = await WebAssembly.instantiate(wasmModule, {
                 ...importObj,
                 env: { memory: unsharedMem },

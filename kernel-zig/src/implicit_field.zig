@@ -315,6 +315,7 @@ const OctreeContext = struct {
     any_negative_sampled: bool = false,
     clip_prune_expr: ?*const autodiff.Expression = null,
     clip_prune_pad: f64 = 0.0,
+    smooth_medial_mode: bool = false,
 
     inline fn cellDiag(self: *const OctreeContext) f64 {
         return @max(1e-12, @sqrt(self.dx * self.dx + self.dy * self.dy + self.dz * self.dz));
@@ -500,7 +501,7 @@ const OctreeContext = struct {
         var lo_f = f_a;
         var hi_f = f_b;
 
-        if (self.expr_ptr != null) {
+        if (self.expr_ptr != null and !self.smooth_medial_mode) {
             // Single SIMD4 5-way N-ary step narrows the bracket 5x in 1 batched call before fast secant polish
             const dp = hi_p.sub(lo_p);
             if (dp.normSq() >= 1e-16 * cd2) {
@@ -536,7 +537,8 @@ const OctreeContext = struct {
             }
         }
 
-        const polish_iters: usize = if (self.expr_ptr != null) 6 else 12;
+        const polish_iters: usize = if (self.smooth_medial_mode) 4 else if (self.expr_ptr != null) 6 else 12;
+        const stop_f: f64 = if (self.smooth_medial_mode) 1e-6 * cd else 1e-9 * cd;
         for (0..polish_iters) |iter| {
             const denom = hi_f - lo_f;
             var t: f64 = if (@abs(denom) > 1e-15) -lo_f / denom else 0.5;
@@ -549,7 +551,7 @@ const OctreeContext = struct {
                 lo_p.z + t * (hi_p.z - lo_p.z),
             );
             const mid_f = self.evalBoundedPoint(mid_p.x, mid_p.y, mid_p.z);
-            if (@abs(mid_f) < 1e-9 * cd or hi_p.sub(lo_p).normSq() < 1e-16 * cd2) return mid_p;
+            if (@abs(mid_f) < stop_f or hi_p.sub(lo_p).normSq() < 1e-16 * cd2) return mid_p;
             if ((lo_f <= 0.0 and mid_f <= 0.0) or (lo_f > 0.0 and mid_f > 0.0)) {
                 lo_p = mid_p;
                 lo_f = mid_f;
@@ -687,7 +689,7 @@ const OctreeContext = struct {
         // On Rank >= 2 sharp creases, run multi-plane active-crease Gauss-Newton re-linearization
         // by probing each crossing branch from dual_v so curved ridges snap onto BOTH intersecting
         // surfaces simultaneously instead of sliding sideways onto a single face.
-        if (qef_rank >= 2 and config.qef_crease_gauss_newton_iters > 0) {
+        if (!self.smooth_medial_mode and qef_rank >= 2 and config.qef_crease_gauss_newton_iters > 0) {
             for (0..config.qef_crease_gauss_newton_iters) |_| {
                 var A2 = [9]f64{ 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 };
                 var r2 = [3]f64{ 0.0, 0.0, 0.0 };
@@ -749,11 +751,21 @@ const OctreeContext = struct {
         const cd = self.cellDiag();
         const max_step = 0.35 * @max(self.dx, @max(self.dy, self.dz));
         var cur_f = self.evalBoundedPoint(dual_v.x, dual_v.y, dual_v.z);
-        const newton_trigger: f64 = if (qef_rank >= 2) config.qef_crease_surface_fallback_tol * @max(cd, 1e-9) else 1e-9 * cd;
+        const newton_trigger: f64 = if (self.smooth_medial_mode)
+            1e-5 * cd
+        else if (qef_rank >= 2)
+            config.qef_crease_surface_fallback_tol * @max(cd, 1e-9)
+        else
+            1e-9 * cd;
+        const max_newton_iters: usize = if (self.smooth_medial_mode)
+            @min(config.qef_surface_newton_iters, 3)
+        else
+            config.qef_surface_newton_iters;
+        const newton_stop: f64 = if (self.smooth_medial_mode) 1e-6 * cd else 1e-9 * cd;
 
         if (@abs(cur_f) >= newton_trigger) {
-            for (0..config.qef_surface_newton_iters) |_| {
-                if (@abs(cur_f) < 1e-9 * cd) break;
+            for (0..max_newton_iters) |_| {
+                if (@abs(cur_f) < newton_stop) break;
                 var g_step: [3]f64 = undefined;
                 const raw_f_v = self.evalGradExpr(dual_v.x, dual_v.y, dual_v.z, &g_step);
                 const d_dom_v = self.domainBoxSdf(dual_v.x, dual_v.y, dual_v.z);
@@ -795,7 +807,7 @@ const OctreeContext = struct {
         // Compute final vertex normal: on Rank >= 2 creases, use the balanced average of crossing normals
         // so adjacent face normals are not biased toward whichever side of the crease dual_v landed on.
         var v_grad: [3]f64 = undefined;
-        const final_nrm = if (qef_rank >= 2)
+        const final_nrm = if (!self.smooth_medial_mode and qef_rank >= 2)
             avg_nrm
         else if (self.evalSurfaceNormalAt(dual_v, &v_grad)) |n|
             n
@@ -885,7 +897,7 @@ const OctreeContext = struct {
         const cell_max = self.cornerPos(ix + 1, iy + 1, iz + 1);
 
         if (!(any_pos and any_neg)) {
-            if (any_pos and !any_neg and self.max_depth < 6) {
+            if (!self.smooth_medial_mode and any_pos and !any_neg and self.max_depth < 6) {
                 const c_mid = cell_min.add(cell_max).scale(0.5);
                 if (self.evalBoundedPoint(c_mid.x, c_mid.y, c_mid.z) <= 0.0) {
                     self.thin_sheet_missed_cells += 1;
@@ -987,7 +999,7 @@ const OctreeContext = struct {
             }
 
             if (crossing_count == 0) continue;
-            if (self.max_depth < 6 and crossing_count >= 2) {
+            if (!self.smooth_medial_mode and self.max_depth < 6 and crossing_count >= 2) {
                 var has_opp = false;
                 for (0..crossing_count) |a_k| {
                     for (a_k + 1..crossing_count) |b_k| {
@@ -1916,18 +1928,29 @@ fn evalHalfThickAndGrad(
     eps_expr_opt: ?*const autodiff.Expression,
     p: Vec3d,
 ) struct { h_eff: f64, grad: Vec3d } {
-    var gh: [3]f64 = undefined;
-    const h_val = h_expr.evalGrad3(p.x, p.y, p.z, &gh);
+    var gh = [3]f64{ 0.0, 0.0, 0.0 };
+    const h_val = if (h_expr.instructions.len == 1 and h_expr.instructions[0] == .Const)
+        h_expr.instructions[0].Const
+    else
+        h_expr.evalGrad3(p.x, p.y, p.z, &gh);
+
     var eps_val: f64 = 0.0;
     var ge = [3]f64{ 0.0, 0.0, 0.0 };
     if (eps_expr_opt) |ee| {
-        eps_val = ee.evalGrad3(p.x, p.y, p.z, &ge);
+        if (ee.instructions.len == 1 and ee.instructions[0] == .Const) {
+            eps_val = ee.instructions[0].Const;
+        } else {
+            eps_val = ee.evalGrad3(p.x, p.y, p.z, &ge);
+        }
     }
     const h_sq = h_val * h_val - eps_val * eps_val;
     if (!(h_sq > 0.0) or !std.math.isFinite(h_sq)) {
         return .{ .h_eff = 0.0, .grad = Vec3d.zero() };
     }
     const h_eff = @sqrt(h_sq);
+    if (gh[0] == 0.0 and gh[1] == 0.0 and gh[2] == 0.0 and ge[0] == 0.0 and ge[1] == 0.0 and ge[2] == 0.0) {
+        return .{ .h_eff = h_eff, .grad = Vec3d.zero() };
+    }
     const inv_he = 1.0 / @max(1e-18, h_eff);
     return .{
         .h_eff = h_eff,
@@ -1969,9 +1992,12 @@ fn tryMeshMedialOffsetShell(
     const base_cd = @max(1e-12, @sqrt((span_x / base_n_f) * (span_x / base_n_f) + (span_y / base_n_f) * (span_y / base_n_f) + (span_z / base_n_f) * (span_z / base_n_f)));
 
     // 1. Select candidate whose median physical thickness t_phys = 2 * h_eff / ||grad g||
-    //    is sub-voxel (< 1.6 * base_cell_diag) inside the clip envelope.
+    //    is sub-voxel (< 1.6 * base_cell_diag) inside the clip envelope, and measure tangent turning
+    //    angle to auto-size medial resolution for high-frequency lattices.
     var best_cand_idx: ?usize = null;
     var best_med_t: f64 = 1.6 * base_cd;
+    var best_q25_cos: f64 = 1.0;
+    const base_dx_step = @max(span_x, @max(span_y, span_z)) / base_n_f;
 
     for (cands, 0..) |*cand, ci| {
         const clip_opt: ?*const autodiff.Expression = if (cand.clip_expr) |*ce| ce else null;
@@ -1981,6 +2007,8 @@ fn tryMeshMedialOffsetShell(
         var near_cnt: usize = 0;
         var all_ts: [343]f64 = undefined;
         var all_cnt: usize = 0;
+        var cos_turns: [343]f64 = undefined;
+        var cos_cnt: usize = 0;
 
         for (0..7) |ix| {
             const fx = (@as(f64, @floatFromInt(ix)) + 0.5) / 7.0;
@@ -2010,6 +2038,19 @@ fn tryMeshMedialOffsetShell(
                     if (@abs(g_val) <= @max(2.5 * ht.h_eff, 0.75 * base_cd * g_len)) {
                         near_ts[near_cnt] = t_phys;
                         near_cnt += 1;
+
+                        const n1 = Vec3d.init(gg[0] / g_len, gg[1] / g_len, gg[2] / g_len);
+                        const ref_ax = if (@abs(n1.x) < 0.8) Vec3d.init(1.0, 0.0, 0.0) else Vec3d.init(0.0, 1.0, 0.0);
+                        const t_hat = ref_ax.cross(n1).normalize();
+                        const p2 = pt.add(t_hat.scale(base_dx_step));
+                        var gg2: [3]f64 = undefined;
+                        _ = cand.g_expr.evalGrad3(p2.x, p2.y, p2.z, &gg2);
+                        const gv2 = Vec3d.init(gg2[0], gg2[1], gg2[2]);
+                        const g2_len = gv2.length();
+                        if (g2_len > 1e-12 and std.math.isFinite(g2_len)) {
+                            cos_turns[cos_cnt] = n1.dot(gv2.scale(1.0 / g2_len));
+                            cos_cnt += 1;
+                        }
                     }
                 }
             }
@@ -2022,6 +2063,12 @@ fn tryMeshMedialOffsetShell(
         if (med_t > 0.0 and med_t < best_med_t) {
             best_med_t = med_t;
             best_cand_idx = ci;
+            if (cos_cnt > 0) {
+                std.sort.pdq(f64, cos_turns[0..cos_cnt], {}, std.sort.asc(f64));
+                best_q25_cos = cos_turns[cos_cnt / 4];
+            } else {
+                best_q25_cos = 1.0;
+            }
         }
     }
 
@@ -2032,8 +2079,7 @@ fn tryMeshMedialOffsetShell(
 
     // 2. Extract single-sided 2-manifold medial surface g(x) = 0 on uniform DC grid
     //    padded strictly outside [b_min, b_max] so grid-boundary quads get clipped cleanly by B_eff.
-    const d_med: u5 = @min(max_depth, 6);
-    const base_n: usize = @as(usize, 1) << d_med;
+    var d_med: u5 = @min(max_depth, 6);
     const min_span = @min(span_x, @min(span_y, span_z));
     const allow_tile = (d_med < 6) and (config.max_anisotropic_axis_multiplier > 1);
     const thresh = config.anisotropic_aspect_threshold;
@@ -2050,6 +2096,18 @@ fn tryMeshMedialOffsetShell(
     else
         1;
 
+    var custom_iso_n: ?usize = null;
+    if (rx == 1 and ry == 1 and rz == 1 and max_depth == 5) {
+        if (best_q25_cos < 0.55) {
+            d_med = 6;
+            custom_iso_n = 40;
+        } else if (best_q25_cos < 0.86) {
+            d_med = 6;
+            custom_iso_n = 36;
+        }
+    }
+
+    const base_n: usize = @as(usize, 1) << d_med;
     const base_cells = base_n * base_n * base_n;
     while (rx * ry * rz * base_cells > config.max_anisotropic_grid_cells) {
         const cx = if (rx > 1) span_x / @as(f64, @floatFromInt(rx)) else 1e30;
@@ -2064,28 +2122,37 @@ fn tryMeshMedialOffsetShell(
         } else break;
     }
 
-    const nx: usize = rx * base_n;
-    const ny: usize = ry * base_n;
-    const nz: usize = rz * base_n;
+    const nx: usize = if (custom_iso_n) |cn| cn else rx * base_n;
+    const ny: usize = if (custom_iso_n) |cn| cn else ry * base_n;
+    const nz: usize = if (custom_iso_n) |cn| cn else rz * base_n;
 
-    // Leave at least 3 cells on both sides of [b_min, b_max] with tiny irrational skew so axis-aligned
-    // medial planes (e.g. y = 0) never coincide with grid planes.
-    const interior_nx = @as(f64, @floatFromInt(if (nx > 8) nx - 6 else nx));
-    const interior_ny = @as(f64, @floatFromInt(if (ny > 8) ny - 6 else ny));
-    const interior_nz = @as(f64, @floatFromInt(if (nz > 8) nz - 6 else nz));
-    const raw_dx = span_x / interior_nx;
-    const raw_dy = span_y / interior_ny;
-    const raw_dz = span_z / interior_nz;
+    // Tighten padding dynamically (~2 cells per side) to maximize interior resolution
+    const raw_dx_est = span_x / @as(f64, @floatFromInt(if (nx > 6) nx - 4 else nx));
+    const raw_dy_est = span_y / @as(f64, @floatFromInt(if (ny > 6) ny - 4 else ny));
+    const raw_dz_est = span_z / @as(f64, @floatFromInt(if (nz > 6) nz - 4 else nz));
+    const min_raw_d = @max(1e-12, @min(raw_dx_est, @min(raw_dy_est, raw_dz_est)));
+    const pad_c: f64 = if (nx > 8 and ny > 8 and nz > 8)
+        @min(3.0, @max(2.25, 1.25 + 2.0 * best_med_t / min_raw_d))
+    else
+        1.75;
 
-    const pad_cells_lo: f64 = if (nx > 8) 3.00137 else 1.50137;
-    const pad_cells_hi: f64 = if (nx > 8) 3.00291 else 1.50291;
-    const pad_y_lo: f64 = if (ny > 8) 3.00173 else 1.50173;
-    const pad_y_hi: f64 = if (ny > 8) 3.00311 else 1.50311;
-    const pad_z_lo: f64 = if (nz > 8) 3.00197 else 1.50197;
-    const pad_z_hi: f64 = if (nz > 8) 3.00271 else 1.50271;
+    const int_nx = @max(1.0, @as(f64, @floatFromInt(nx)) - 2.0 * pad_c);
+    const int_ny = @max(1.0, @as(f64, @floatFromInt(ny)) - 2.0 * pad_c);
+    const int_nz = @max(1.0, @as(f64, @floatFromInt(nz)) - 2.0 * pad_c);
+    const raw_dx = span_x / int_nx;
+    const raw_dy = span_y / int_ny;
+    const raw_dz = span_z / int_nz;
 
-    const pad_min = Vec3d.init(b_min.x - pad_cells_lo * raw_dx, b_min.y - pad_y_lo * raw_dy, b_min.z - pad_z_lo * raw_dz);
-    const pad_max = Vec3d.init(b_max.x + pad_cells_hi * raw_dx, b_max.y + pad_y_hi * raw_dy, b_max.z + pad_z_hi * raw_dz);
+    const pad_min = Vec3d.init(
+        b_min.x - (pad_c + 0.00137) * raw_dx,
+        b_min.y - (pad_c + 0.00173) * raw_dy,
+        b_min.z - (pad_c + 0.00197) * raw_dz,
+    );
+    const pad_max = Vec3d.init(
+        b_max.x + (pad_c + 0.00291) * raw_dx,
+        b_max.y + (pad_c + 0.00311) * raw_dy,
+        b_max.z + (pad_c + 0.00271) * raw_dz,
+    );
     const med_dx = (pad_max.x - pad_min.x) / @as(f64, @floatFromInt(nx));
     const med_dy = (pad_max.y - pad_min.y) / @as(f64, @floatFromInt(ny));
     const med_dz = (pad_max.z - pad_min.z) / @as(f64, @floatFromInt(nz));
@@ -2153,6 +2220,7 @@ fn tryMeshMedialOffsetShell(
             .brep = &med_brep,
             .clip_prune_expr = clip_opt,
             .clip_prune_pad = @max(3.0 * med_cd, 2.5 * best_med_t),
+            .smooth_medial_mode = true,
         };
         defer med_ctx.corner_cache.deinit();
         defer med_ctx.edge_cache.deinit();
@@ -2319,13 +2387,13 @@ fn tryMeshMedialOffsetShell(
             var s = delta0;
             const s_lo = 0.1 * delta0;
             const s_hi = 3.0 * delta0;
-            for (0..4) |_| {
+            for (0..2) |_| {
                 const q = p.add(dir.scale(s));
                 var gg: [3]f64 = undefined;
                 const gv = g_e.evalGrad3(q.x, q.y, q.z, &gg);
                 const ht = evalHalfThickAndGrad(h_e, eps_e_opt, q);
                 const f_res = gv - sign * ht.h_eff;
-                if (@abs(f_res) <= 1e-12 * @max(ht.h_eff, 1e-9)) break;
+                if (@abs(f_res) <= 1e-4 * @max(ht.h_eff, 1e-9)) break;
                 const grad_f = Vec3d.init(gg[0], gg[1], gg[2]).sub(ht.grad.scale(sign));
                 const df_ds = grad_f.dot(dir);
                 if (@abs(df_ds) < 1e-12) break;
@@ -2336,8 +2404,19 @@ fn tryMeshMedialOffsetShell(
     };
 
     const tiny_b = 1e-12 * med_cd;
+    const far_pad_thresh = 2.5 * best_med_t + 1.5 * med_cd;
     for (0..med_v_count) |vi| {
         const pt = med_brep.vertices.items[vi];
+        const b_med = evalClipEff(clip_opt, b_min, b_max, pt);
+        if (b_med > far_pad_thresh) {
+            prism_pos[2 * vi] = pt;
+            prism_pos[2 * vi + 1] = pt;
+            prism_nrm[2 * vi] = med_v_nrm[vi];
+            prism_nrm[2 * vi + 1] = med_v_nrm[vi].scale(-1.0);
+            b_vals[2 * vi] = b_med;
+            b_vals[2 * vi + 1] = b_med;
+            continue;
+        }
         var gg: [3]f64 = undefined;
         _ = cand.g_expr.evalGrad3(pt.x, pt.y, pt.z, &gg);
         const gv = Vec3d.init(gg[0], gg[1], gg[2]);
@@ -3884,6 +3963,29 @@ test "Medial-offset shell: infinitesimally thin gyroid slab (wall_t = 0.001 mm) 
     const mesh = surface_brep.solid_brep_store.getPtr(h5).?;
     const vol = try assertWatertightAndVolume(mesh);
     try std.testing.expect(vol > 2.80 and vol < 3.15);
+    for (mesh.vertices.items) |v| {
+        try std.testing.expect(@abs(v.x) <= 15.72 and @abs(v.y) <= 15.72);
+        try std.testing.expect(v.z >= -0.22 and v.z <= 32.22);
+    }
+}
+
+test "Medial-offset shell: high-frequency TPMS (cell_size = 8 mm in 32 mm box) stays watertight and resolved" {
+    const hf_expr =
+        "r_intersect(abs_smooth(sin(2*3.141592653589793/8.0*x)*cos(2*3.141592653589793/8.0*y) + " ++
+        "sin(2*3.141592653589793/8.0*y)*cos(2*3.141592653589793/8.0*z) + " ++
+        "sin(2*3.141592653589793/8.0*z)*cos(2*3.141592653589793/8.0*x), 1e-4) - (0.5 * 2*3.141592653589793/8.0 * 1.2), " ++
+        "r_intersect(abs_smooth(x, 1e-3) - 15.7, r_intersect(abs_smooth(y, 1e-3) - 15.7, r_intersect(-0.2 - z, z - 32.2))))";
+    const expr_h = autodiff.expr_compile(hf_expr.ptr, hf_expr.len);
+    const bbox = [_]f64{ -16.0, -16.0, -0.5, 16.0, 16.0, 32.5 };
+
+    const h5 = solid_implicit_field_WithParams(expr_h, &bbox, 5, 1e-4);
+    try std.testing.expect(h5 != 0);
+    defer freeImplicitSolid(h5);
+
+    try std.testing.expect(last_thin_sheet_triggered);
+    const mesh = surface_brep.solid_brep_store.getPtr(h5).?;
+    const vol = try assertWatertightAndVolume(mesh);
+    try std.testing.expect(vol > 8_000.0 and vol < 14_000.0);
     for (mesh.vertices.items) |v| {
         try std.testing.expect(@abs(v.x) <= 15.72 and @abs(v.y) <= 15.72);
         try std.testing.expect(v.z >= -0.22 and v.z <= 32.22);

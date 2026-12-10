@@ -4060,12 +4060,14 @@ fn getCsgMaxBisectDepth(other_h: u64) u8 {
     if (other_h == 0) return 0;
     const tag = other_h >> 62;
     if (tag == 0b10) return 16;
-    if (tag == 0b01) return 2;
+    if (tag == 0b01) return 6;
     if (solid_brep_store.getPtr(other_h)) |brep| {
         const tri_count = brep.indices.items.len / 3;
-        return if (tri_count <= 512) 10 else 2;
+        if (tri_count <= 12_000) return 10;
+        if (tri_count <= 40_000) return 6;
+        return 3;
     }
-    return 2;
+    return 4;
 }
 
 fn getCsgSeamTargetEdge(other_h: u64) f64 {
@@ -4081,8 +4083,9 @@ fn getCsgSeamTargetEdge(other_h: u64) f64 {
         }
     }
     if (solid_brep_store.getPtr(other_h)) |brep| {
-        if (brep.vertices.items.len > 0) {
-            if (brep.indices.items.len / 3 > 512) return 4.0;
+        const tri_count = brep.indices.items.len / 3;
+        if (brep.vertices.items.len > 0 and tri_count > 0) {
+            if (tri_count > 40_000) return 4.0;
             var bmin = Vec3d.init(1e30, 1e30, 1e30);
             var bmax = Vec3d.init(-1e30, -1e30, -1e30);
             if (brep.getOrBuildBvh()) |bvh| {
@@ -4102,7 +4105,21 @@ fn getCsgSeamTargetEdge(other_h: u64) f64 {
             const sy = bmax.y - bmin.y;
             const sz = bmax.z - bmin.z;
             const min_dim = @max(1.0, @min(sx, @min(sy, sz)));
-            return std.math.clamp(min_dim / 10.0, 0.9, 2.2);
+
+            // Sample up to 64 triangles of `brep` to size seam bisection to fine B-Rep features (e.g. thread pitch)
+            const stride = @max(@as(usize, 1), tri_count / 64);
+            var edge_sum: f64 = 0.0;
+            var edge_n: usize = 0;
+            var ti: usize = 0;
+            while (ti < tri_count and edge_n < 192) : (ti += stride) {
+                const pa = brep.vertices.items[brep.indices.items[ti * 3 + 0]];
+                const pb = brep.vertices.items[brep.indices.items[ti * 3 + 1]];
+                const pc = brep.vertices.items[brep.indices.items[ti * 3 + 2]];
+                edge_sum += pb.sub(pa).length() + pc.sub(pb).length() + pa.sub(pc).length();
+                edge_n += 3;
+            }
+            const mean_edge = if (edge_n > 0) edge_sum / @as(f64, @floatFromInt(edge_n)) else min_dim / 10.0;
+            return std.math.clamp(@min(min_dim / 10.0, mean_edge * 0.85), 0.35, 2.2);
         }
     }
     return 1.5;

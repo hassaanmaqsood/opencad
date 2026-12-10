@@ -39,11 +39,11 @@
     "coplanar_dist_tol_mm": 0.0001
   },
   "viewport": {
-    "crease_normals_angle_deg": 35.0,
+    "crease_normals_angle_deg": 48.0,
     "default_wireframe": false
   },
   "wasm": {
     "initial_memory_pages": 128,
-    "max_memory_pages": 2048
+    "max_memory_pages": 4096
   }
 }

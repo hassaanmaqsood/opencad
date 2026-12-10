@@ -34,6 +34,21 @@ pub fn freeDynamicTessBuffer() void {
     export_stl_len = 0;
 }
 
+pub fn freeDynamicExportBuffers() void {
+    if (dynamic_step_buf) |buf| {
+        memory.persistent_allocator.free(buf);
+        dynamic_step_buf = null;
+    }
+    if (dynamic_stl_buf) |buf| {
+        memory.persistent_allocator.free(buf);
+        dynamic_stl_buf = null;
+    }
+    export_step_is_heap = false;
+    export_stl_is_heap = false;
+    export_step_len = 0;
+    export_stl_len = 0;
+}
+
 // Shared memory scratch export storage + Tier-2 spillover state
 pub var export_step_len: usize = 0;
 pub var export_stl_len: usize = 0;

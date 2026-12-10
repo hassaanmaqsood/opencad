@@ -5,7 +5,7 @@ const ImplicitConfig = struct {
     min_octree_depth: u5 = 2,
     max_octree_depth: u5 = 6,
     anisotropic_aspect_threshold: f64 = 2.0,
-    max_anisotropic_axis_multiplier: usize = 2,
+    max_anisotropic_axis_multiplier: usize = 4,
     max_anisotropic_grid_cells: usize = 131_072,
     default_qef_reg: f64 = 1e-4,
     qef_svd_tol: f64 = 0.05,
@@ -42,13 +42,13 @@ const StepExportConfig = struct {
 };
 
 const ViewportConfig = struct {
-    crease_normals_angle_deg: f32 = 35.0,
+    crease_normals_angle_deg: f32 = 48.0,
     default_wireframe: bool = false,
 };
 
 const WasmConfig = struct {
     initial_memory_pages: u32 = 128,
-    max_memory_pages: u32 = 2048,
+    max_memory_pages: u32 = 4096,
 };
 
 const PrecompileConfig = struct {
@@ -60,12 +60,15 @@ const PrecompileConfig = struct {
 };
 
 fn loadPrecompileConfig(b: *std.Build, config_rel_path: []const u8) PrecompileConfig {
-    const raw = b.root.root_dir.handle.readFileAlloc(b.graph.io, config_rel_path, b.allocator, .limited(64 * 1024)) catch {
+    const raw = b.root.root_dir.handle.readFileAlloc(b.graph.io, config_rel_path, b.allocator, .limited(64 * 1024)) catch
+        std.Io.Dir.cwd().readFileAlloc(b.graph.io, config_rel_path, b.allocator, .limited(64 * 1024)) catch |err| {
+        std.log.warn("loadPrecompileConfig: could not read '{s}' ({s}); using defaults", .{ config_rel_path, @errorName(err) });
         return .{};
     };
     const parsed = std.json.parseFromSlice(PrecompileConfig, b.allocator, raw, .{
         .ignore_unknown_fields = true,
-    }) catch {
+    }) catch |err| {
+        std.log.warn("loadPrecompileConfig: JSON parse failed for '{s}' ({s}); using defaults", .{ config_rel_path, @errorName(err) });
         return .{};
     };
     var cfg = parsed.value;
