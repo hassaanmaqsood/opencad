@@ -5,6 +5,8 @@ All notable changes to OpenCAD, the Zig/WASM kernel, CDML v1.0, Studio, and docu
 ## Unreleased / December 2026
 
 ### Added
+- **Interval-Driven Tape Shortening & Adaptive Octree Dual Contouring (`kernel-zig/src/autodiff.zig`, `kernel-zig/src/implicit_field.zig`, `kernel-zig/src/cdml/evaluator.zig`):** Zero-allocation RPN sub-tape shortening (`evalIntervalAndShorten`), flat-arena adaptive octree (`AdaptiveOctreeBuilder`) with Ju et al. (2002) crack-free mixed-depth dual walk (`cellProc`/`faceProc`/`edgeProc`) scaling up to effective depth `8` ($256^3$) on sharp creases, and optional `<domain>` knobs (`quality="draft|standard|adaptive|fine"`, `adapt-tol`, `max-depth`, `fold-repair`, `fold-repair-iters`).
+- **Web Studio CDML Linter, Auto-Fix, Autocomplete & Horizontal Scrolling (`web-app/src/cdml_editor.ts`):** Real-time CodeMirror 6 CDML v1.1 diagnostics with 1-click quick-fixes, `Fix` button (`Ctrl/Cmd+Shift+F`), context-aware tag/attribute/math completions, and non-wrapping horizontal scrolling.
 - **In-Kernel Analytical HLR, SVG/DXF Vector Export & 3D Part-Edge Extraction (`kernel-zig/src/hlr/mod.zig`):** Pure-Zig arena-backed port of `a3drlib` with $O(1)$ edge hashing, 192-bit `TopoId` $\to$ `EDGE_BREP_EXPLICIT` seam tagging (eliminating 66–80% of interior mesh diagonals while recovering $G^1$ tangent fillet seams), and explicit `edge_mask` + `include_hidden` toggles (`hlr_project_active_svg`, `hlr_project_active_dxf`, `hlr_extract_part_edges`).
 - **CDML v1.1 Ergonomics & Bijective Compact Syntax (`CDML-C`):** Pre-bound `XY`/`XZ`/`YZ` datum frames, shorthand `<chart base="..." offset="..."/>`, inline `<polyline pts="..."/>`, natural comparison `<assert>` + XML-safe `lt`/`le`/`gt`/`ge` operators, XML 1.0 entity decoding, `<variant-set>`, hardened `autodiff.zig` intrinsics (`r_subtract`, variadic `r_union`/`r_intersect`, associative $C^\infty$ `r_smooth_union`/`r_smooth_intersect`, continuous `fold_tri`, `min`/`max`/`clamp`/`mix`/`smoothstep`/`tan`/`atan2`, `pi`/`tau`/`e`, 1-arg `abs_smooth`), and transparent `CDML-C` lowering (`kernel-zig/src/cdml/compact.zig`).
 - **External Geometry Importers (`kernel-zig/src/import/`):** Unified binary asset bridge (`cdml_register_asset`) + `<import format="stl|obj|svg|dxf|step" as="..."/>` covering Binary/ASCII STL, Wavefront OBJ (with Generalized Winding Numbers & Meyer discrete curvature), SVG/DXF 2D profiles (with explicit `units`/`dpi`/`layer`), and ISO 10303-21 STEP AP214 B-Rep ingestion.
@@ -16,18 +18,21 @@ All notable changes to OpenCAD, the Zig/WASM kernel, CDML v1.0, Studio, and docu
 - **Documentation Guides & Announcements:** Added [Getting Started by Platform](/guide/getting-started), [CDML Tricks & Recipes](/guide/recipes) with live embedded Studio iframes, [Announcements](/announcements/), and this Changelog.
 
 ### Changed
+- **SIMD4 Batch Evaluation & Flat Cell Storage (`kernel-zig/src/autodiff.zig`, `kernel-zig/src/implicit_field.zig`, `kernel-zig/build.zig`):** Added `@Vector(4, f64)` `evalScalarBatch4` with WASM `simd128`, 1-step SIMD4 5-way N-ary root-finding bracket narrowing, flat `flat_cell_comp` arrays replacing `cell_processed`/`cell_corner_comp` HashMaps, and shared adaptive corner/edge caches (`1.66×` faster adaptive TPMS meshing).
 - **Implicit Meshing Performance:** Added flat dense corner cache, shared sign-changing `edge_cache`, packed `u32` cell corner component map, `Div`-gated singularity probing, smooth-quad diagonal short-circuit, and lazy on-demand `levelSetCurvature`.
 - **Higher Default Resolution:** Upgraded 13 implicit & TPMS examples to `octree-depth="5"` and raised `max_anisotropic_axis_multiplier` to `4` (capped by `max_anisotropic_grid_cells = 131072`).
 - **Orthotic Insole (`examples/biomedical/orthotic_insole.cdml`):** Simplified to a clean solid sculpted footbed with `foot_side` (`+1` Right / `-1` Left) mirror toggle, arch support, heel cup, and toe taper at `octree-depth="5"`.
 
 ### Fixed
+- **Field-Guided Implicit Fold & Needle Repair (`kernel-zig/src/implicit_field.zig`):** Added `f64` exact-AD post-DC fold & needle repair (`repairFoldedAndNeedleTriangles`) with vertex-normal pre-filtering and dirty-triangle tracking (~0% overhead on `tpms_core`, cutting backward folds `34 → 17` and eliminating all needles on `ball_valve_plug`), plus graceful zero-gradient tie nudging (`evalSurfaceNormalWithTieNudge`).
+- **Watertight CSG Seam Stitching & Coplanar Needle Cleanup (`kernel-zig/src/surface_brep.zig`):** Added adaptive grazing endpoint snapping in `findEdgeZeroCrossing`, 3-pass conformal T-junction & seam edge splitting, guarded mutual-nearest seam snapping, and coplanar needle-sliver edge flips (`stitchAndCleanCsgMesh`) — reducing total open edges across the 22-model suite by **68.0%** (`60,317 → 19,317`, with `tpms_rib_bracket` reaching `0` open edges).
 - **CSG Adaptive Refinement:** Added interval-pruned longest-edge bisection in `clipAndEmitCsgTriangle` so coarse B-Rep cap faces cleanly cut small implicit holes and periodic slots.
 - **Curved-Hole Wedge Flaps:** Guarded `recoverSubVoxelSharpEdges` with unpolished 2-plane error and local normal-discontinuity checks so smooth cylindrical bores no longer split into inward flaps.
 - **Comb Thin-Slot Sampling:** 4× anisotropic tiling ensures all 11 warp dent slots in `loom_heddle_comb_jig.cdml` generate complete vertical walls.
 - **Documentation Image Links:** Fixed malformed Markdown image links in [Mathematical Foundations](/guide/math-foundations).
 
 ### Known Issues
-- **Hybrid CSG Hairline & Needle Artifacts:** Subtracting `<implicit>` holes/slots from coarse `<brep>` faces still leaves non-conformal T-junction boundary edges and occasional needle/sliver triangles around cut collars (visible when zoomed in inside Studio WebGL and as hairline spikes in `a3drlib` HLR SVG/PNG renders). Pure `<brep>` models are unaffected; tracked in Roadmap Track 1.
+- **Residual Hybrid CSG Seam Edges:** Watertight seam stitching reduced open boundary edges by 68% across the 22-model suite (and to `0` on `tpms_rib_bracket` and all pure `<brep>`/`<implicit>` models), though complex hybrid `<csg>` intersections (e.g. `vented_brake_rotor`, `loom_heddle_comb_jig`, `tpms_metamaterial_core`) still retain residual open seam edges and occasional coplanar slivers around steep cut collars. Tracked in Roadmap Track 1.
 
 ---
 
