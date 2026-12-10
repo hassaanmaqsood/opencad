@@ -233,6 +233,7 @@ pub fn build(b: *std.Build) void {
     const wasm_features = std.Target.wasm.Feature;
     wasm_target_query.cpu_features_add.addFeature(@intFromEnum(wasm_features.atomics));
     wasm_target_query.cpu_features_add.addFeature(@intFromEnum(wasm_features.bulk_memory));
+    wasm_target_query.cpu_features_add.addFeature(@intFromEnum(wasm_features.simd128));
     const wasm_target = b.resolveTargetQuery(wasm_target_query);
 
     const wasm_targets = [_]struct {

@@ -1451,6 +1451,237 @@ pub const Expression = struct {
         return if (sp > 0) stack[sp - 1] else 0.0;
     }
 
+    /// Evaluates the expression at 4 3D points simultaneously using `@Vector(4, f64)` SIMD lanes,
+    /// amortizing bytecode dispatch 4x and lowering directly to WASM SIMD128 / native SIMD.
+    pub fn evalScalarBatch4(
+        self: *const Expression,
+        xs: @Vector(4, f64),
+        ys: @Vector(4, f64),
+        zs: @Vector(4, f64),
+    ) @Vector(4, f64) {
+        const V4 = @Vector(4, f64);
+        const zero: V4 = @splat(0.0);
+        const one: V4 = @splat(1.0);
+        var stack: [256]V4 = undefined;
+        var sp: usize = 0;
+
+        for (self.instructions) |inst| {
+            switch (inst) {
+                .Const => |c| {
+                    stack[sp] = @splat(c);
+                    sp += 1;
+                },
+                .Var => |idx| {
+                    stack[sp] = switch (idx) {
+                        0 => xs,
+                        1 => ys,
+                        2 => zs,
+                        else => zero,
+                    };
+                    sp += 1;
+                },
+                .Add => {
+                    sp -= 1;
+                    stack[sp - 1] += stack[sp];
+                },
+                .Sub => {
+                    sp -= 1;
+                    stack[sp - 1] -= stack[sp];
+                },
+                .Mul => {
+                    sp -= 1;
+                    stack[sp - 1] *= stack[sp];
+                },
+                .Div => {
+                    sp -= 1;
+                    stack[sp - 1] /= stack[sp];
+                },
+                .Pow => {
+                    sp -= 1;
+                    const p = stack[sp];
+                    const a = stack[sp - 1];
+                    // Fast path when all 4 lanes share p == 2.0 (very common in SDFs)
+                    if (p[0] == 2.0 and p[1] == 2.0 and p[2] == 2.0 and p[3] == 2.0) {
+                        stack[sp - 1] = a * a;
+                    } else if (p[0] == 0.5 and p[1] == 0.5 and p[2] == 0.5 and p[3] == 0.5) {
+                        stack[sp - 1] = @sqrt(@max(a, zero));
+                    } else {
+                        var res: V4 = undefined;
+                        inline for (0..4) |lane| {
+                            const pl = p[lane];
+                            const al = a[lane];
+                            res[lane] = if (pl == 2.0) al * al else if (pl == 0.5) (if (al >= 0.0) @sqrt(al) else std.math.nan(f64)) else if (pl == 1.0) al else if (pl == 0.0) 1.0 else std.math.pow(f64, al, pl);
+                        }
+                        stack[sp - 1] = res;
+                    }
+                },
+                .Sin => {
+                    const a = stack[sp - 1];
+                    stack[sp - 1] = .{ @sin(a[0]), @sin(a[1]), @sin(a[2]), @sin(a[3]) };
+                },
+                .Cos => {
+                    const a = stack[sp - 1];
+                    stack[sp - 1] = .{ @cos(a[0]), @cos(a[1]), @cos(a[2]), @cos(a[3]) };
+                },
+                .Exp => {
+                    const a = stack[sp - 1];
+                    stack[sp - 1] = .{ @exp(a[0]), @exp(a[1]), @exp(a[2]), @exp(a[3]) };
+                },
+                .Log => {
+                    const a = stack[sp - 1];
+                    var res: V4 = undefined;
+                    inline for (0..4) |lane| {
+                        res[lane] = if (a[lane] > 0.0) @log(a[lane]) else std.math.nan(f64);
+                    }
+                    stack[sp - 1] = res;
+                },
+                .Sqrt => {
+                    const a = stack[sp - 1];
+                    var res: V4 = undefined;
+                    inline for (0..4) |lane| {
+                        res[lane] = if (a[lane] >= 0.0) @sqrt(a[lane]) else std.math.nan(f64);
+                    }
+                    stack[sp - 1] = res;
+                },
+                .AbsSmooth => {
+                    sp -= 1;
+                    const eps = stack[sp];
+                    const u = stack[sp - 1];
+                    stack[sp - 1] = @sqrt(u * u + eps * eps);
+                },
+                .Abs => {
+                    stack[sp - 1] = @abs(stack[sp - 1]);
+                },
+                .RUnion => {
+                    sp -= 1;
+                    const v = stack[sp];
+                    const u = stack[sp - 1];
+                    stack[sp - 1] = u + v - @sqrt(u * u + v * v);
+                },
+                .RIntersect => {
+                    sp -= 1;
+                    const v = stack[sp];
+                    const u = stack[sp - 1];
+                    stack[sp - 1] = u + v + @sqrt(u * u + v * v);
+                },
+                .RSmoothUnion => {
+                    const k = stack[sp - 1];
+                    const v = stack[sp - 2];
+                    const u = stack[sp - 3];
+                    sp -= 2;
+                    stack[sp - 1] = .{
+                        Interval.sminScalar(u[0], v[0], k[0]),
+                        Interval.sminScalar(u[1], v[1], k[1]),
+                        Interval.sminScalar(u[2], v[2], k[2]),
+                        Interval.sminScalar(u[3], v[3], k[3]),
+                    };
+                },
+                .RSmoothIntersect => {
+                    const k = stack[sp - 1];
+                    const v = stack[sp - 2];
+                    const u = stack[sp - 3];
+                    sp -= 2;
+                    stack[sp - 1] = .{
+                        -Interval.sminScalar(-u[0], -v[0], k[0]),
+                        -Interval.sminScalar(-u[1], -v[1], k[1]),
+                        -Interval.sminScalar(-u[2], -v[2], k[2]),
+                        -Interval.sminScalar(-u[3], -v[3], k[3]),
+                    };
+                },
+                .FoldTri => {
+                    sp -= 1;
+                    const p = @abs(stack[sp]);
+                    const u = stack[sp - 1];
+                    var res: V4 = undefined;
+                    inline for (0..4) |lane| {
+                        res[lane] = if (p[lane] > 1e-15) Interval.foldTriScalar(u[lane], p[lane]) else 0.0;
+                    }
+                    stack[sp - 1] = res;
+                },
+                .Min => {
+                    sp -= 1;
+                    stack[sp - 1] = @min(stack[sp - 1], stack[sp]);
+                },
+                .Max => {
+                    sp -= 1;
+                    stack[sp - 1] = @max(stack[sp - 1], stack[sp]);
+                },
+                .Tan => {
+                    const a = stack[sp - 1];
+                    stack[sp - 1] = .{ @tan(a[0]), @tan(a[1]), @tan(a[2]), @tan(a[3]) };
+                },
+                .Atan2 => {
+                    sp -= 1;
+                    const b = stack[sp];
+                    const a = stack[sp - 1];
+                    stack[sp - 1] = .{
+                        std.math.atan2(a[0], b[0]),
+                        std.math.atan2(a[1], b[1]),
+                        std.math.atan2(a[2], b[2]),
+                        std.math.atan2(a[3], b[3]),
+                    };
+                },
+                .Lt => {
+                    sp -= 1;
+                    stack[sp - 1] = @select(f64, stack[sp - 1] < stack[sp], one, zero);
+                },
+                .Gt => {
+                    sp -= 1;
+                    stack[sp - 1] = @select(f64, stack[sp - 1] > stack[sp], one, zero);
+                },
+                .Le => {
+                    sp -= 1;
+                    stack[sp - 1] = @select(f64, stack[sp - 1] <= stack[sp], one, zero);
+                },
+                .Ge => {
+                    sp -= 1;
+                    stack[sp - 1] = @select(f64, stack[sp - 1] >= stack[sp], one, zero);
+                },
+                .And => {
+                    sp -= 1;
+                    const a = stack[sp - 1];
+                    const b = stack[sp];
+                    var res: V4 = undefined;
+                    inline for (0..4) |lane| res[lane] = if (a[lane] != 0.0 and b[lane] != 0.0) 1.0 else 0.0;
+                    stack[sp - 1] = res;
+                },
+                .Or => {
+                    sp -= 1;
+                    const a = stack[sp - 1];
+                    const b = stack[sp];
+                    var res: V4 = undefined;
+                    inline for (0..4) |lane| res[lane] = if (a[lane] != 0.0 or b[lane] != 0.0) 1.0 else 0.0;
+                    stack[sp - 1] = res;
+                },
+                .FieldSample => {
+                    const def_val = stack[sp - 1];
+                    const z = stack[sp - 2];
+                    const y = stack[sp - 3];
+                    const x = stack[sp - 4];
+                    const slot_f = stack[sp - 5];
+                    sp -= 4;
+                    var res: V4 = undefined;
+                    inline for (0..4) |lane| {
+                        const slot_id: u32 = @intFromFloat(@max(0.0, slot_f[lane]));
+                        res[lane] = sampleFieldTrilinearScalar(slot_id, x[lane], y[lane], z[lane], def_val[lane]);
+                    }
+                    stack[sp - 1] = res;
+                },
+                .Probe => |id| {
+                    stack[sp] = @splat(getProbeValue(id) orelse 0.0);
+                    sp += 1;
+                },
+                .FromId => |target_h64| {
+                    const match = current_topo_id.matchesId(target_h64);
+                    stack[sp] = @splat(if (match) 1.0 else 0.0);
+                    sp += 1;
+                },
+            }
+        }
+
+        return if (sp > 0) stack[sp - 1] else zero;
+    }
+
     pub fn evalDual(self: *const Expression, vars: []const Dual) Dual {
         var stack: [256]Dual = undefined;
         var sp: usize = 0;

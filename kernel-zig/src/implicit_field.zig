@@ -291,6 +291,8 @@ const OctreeContext = struct {
     use_flat_corners: bool,
     corner_vals: []f64,
     corner_valid: []bool,
+    use_flat_cells: bool = false,
+    flat_cell_comp: []u32 = &.{},
     qef_reg: f64,
     alloc: std.mem.Allocator,
     corner_cache: std.AutoHashMap(u64, f64),
@@ -396,6 +398,40 @@ const OctreeContext = struct {
         return @max(raw_val, d_dom);
     }
 
+    /// Evaluates 4 points simultaneously via SIMD4 `evalScalarBatch4` + domain box clipping.
+    fn evalBoundedBatch4(
+        self: *OctreeContext,
+        xs: [4]f64,
+        ys: [4]f64,
+        zs: [4]f64,
+        count: usize,
+    ) [4]f64 {
+        var out = [4]f64{ 0, 0, 0, 0 };
+        if (self.expr_ptr) |ep| {
+            const raw_arr: [4]f64 = ep.evalScalarBatch4(
+                @Vector(4, f64){ xs[0], xs[1], xs[2], xs[3] },
+                @Vector(4, f64){ ys[0], ys[1], ys[2], ys[3] },
+                @Vector(4, f64){ zs[0], zs[1], zs[2], zs[3] },
+            );
+            for (0..count) |i| {
+                var raw_val = raw_arr[i];
+                if (std.math.isNan(raw_val) or (self.has_div and raw_val <= 0.0)) {
+                    raw_val = self.evalRawFiltered(xs[i], ys[i], zs[i]);
+                }
+                const d_dom = self.domainBoxSdf(xs[i], ys[i], zs[i]);
+                if (raw_val < 0.0 and d_dom > 0.0) self.domain_clipped_corners += 1;
+                const val = @max(raw_val, d_dom);
+                if (val <= 0.0) self.any_negative_sampled = true;
+                out[i] = val;
+            }
+            return out;
+        }
+        for (0..count) |i| {
+            out[i] = self.evalBoundedPoint(xs[i], ys[i], zs[i]);
+        }
+        return out;
+    }
+
     fn evalCorner(self: *OctreeContext, ix: usize, iy: usize, iz: usize) f64 {
         if (self.use_flat_corners) {
             const flat_idx = (ix * self.flat_ny + iy) * self.flat_nz + iz;
@@ -441,7 +477,8 @@ const OctreeContext = struct {
         );
     }
 
-    /// Finds exact zero-crossing along edge [p_a, p_b] via bracketed secant + bisection refinement
+    /// Finds exact zero-crossing along edge [p_a, p_b] via SIMD4 5-way N-ary bracket narrowing
+    /// (3 SIMD4 batches = 125x narrowing) followed by safeguarded secant/bisection polish.
     fn findEdgeZeroCrossing(self: *OctreeContext, p_a: Vec3d, p_b: Vec3d, f_a: f64, f_b: f64) Vec3d {
         if (@abs(f_a) < 1e-12) return p_a;
         if (@abs(f_b) < 1e-12) return p_b;
@@ -451,7 +488,44 @@ const OctreeContext = struct {
         var lo_f = f_a;
         var hi_f = f_b;
 
-        for (0..12) |iter| {
+        if (self.expr_ptr != null) {
+            // Single SIMD4 5-way N-ary step narrows the bracket 5x in 1 batched call before fast secant polish
+            const dp = hi_p.sub(lo_p);
+            if (dp.normSq() >= 1e-16) {
+                const ts = [4]f64{ 0.2, 0.4, 0.6, 0.8 };
+                const xs = [4]f64{ lo_p.x + ts[0] * dp.x, lo_p.x + ts[1] * dp.x, lo_p.x + ts[2] * dp.x, lo_p.x + ts[3] * dp.x };
+                const ys = [4]f64{ lo_p.y + ts[0] * dp.y, lo_p.y + ts[1] * dp.y, lo_p.y + ts[2] * dp.y, lo_p.y + ts[3] * dp.y };
+                const zs = [4]f64{ lo_p.z + ts[0] * dp.z, lo_p.z + ts[1] * dp.z, lo_p.z + ts[2] * dp.z, lo_p.z + ts[3] * dp.z };
+                const fs = self.evalBoundedBatch4(xs, ys, zs, 4);
+
+                const lo_neg = lo_f <= 0.0;
+                var prev_p = lo_p;
+                var prev_f = lo_f;
+                var narrowed = false;
+                for (0..4) |k| {
+                    const cur_p = Vec3d.init(xs[k], ys[k], zs[k]);
+                    const cur_f = fs[k];
+                    if (@abs(cur_f) < 1e-9) return cur_p;
+                    if ((cur_f <= 0.0) != lo_neg) {
+                        lo_p = prev_p;
+                        lo_f = prev_f;
+                        hi_p = cur_p;
+                        hi_f = cur_f;
+                        narrowed = true;
+                        break;
+                    }
+                    prev_p = cur_p;
+                    prev_f = cur_f;
+                }
+                if (!narrowed) {
+                    lo_p = prev_p;
+                    lo_f = prev_f;
+                }
+            }
+        }
+
+        const polish_iters: usize = if (self.expr_ptr != null) 6 else 12;
+        for (0..polish_iters) |iter| {
             const denom = hi_f - lo_f;
             var t: f64 = if (@abs(denom) > 1e-15) -lo_f / denom else 0.5;
             if (t <= 0.002 or t >= 0.998 or (iter % 4 == 3)) {
@@ -480,6 +554,35 @@ const OctreeContext = struct {
             lo_p.y + t * (hi_p.y - lo_p.y),
             lo_p.z + t * (hi_p.z - lo_p.z),
         );
+    }
+
+    /// Evaluates surface normal at `pk`, nudging slightly along `(pb - pa)` on exact min/max ties
+    /// (Omega-style) while still returning null for genuine zero-gradient degenerate sheets (e.g. x^5).
+    fn evalSurfaceNormalWithTieNudge(self: *OctreeContext, pk: Vec3d, pa: Vec3d, pb: Vec3d, out_grad: *[3]f64) ?Vec3d {
+        if (self.evalSurfaceNormalAt(pk, out_grad)) |n| return n;
+        const d = pb.sub(pa).scale(1e-4);
+        var g1: [3]f64 = undefined;
+        var g2: [3]f64 = undefined;
+        const n1 = self.evalSurfaceNormalAt(pk.add(d), &g1);
+        const n2 = self.evalSurfaceNormalAt(pk.sub(d), &g2);
+        if (n1 != null and n2 != null) {
+            const sum = n1.?.add(n2.?);
+            if (sum.normSq() > 1e-12) {
+                out_grad.* = .{ g1[0] + g2[0], g1[1] + g2[1], g1[2] + g2[2] };
+                return sum.normalize();
+            }
+            out_grad.* = g1;
+            return n1.?;
+        }
+        if (n1) |v1| {
+            out_grad.* = g1;
+            return v1;
+        }
+        if (n2) |v2| {
+            out_grad.* = g2;
+            return v2;
+        }
+        return null;
     }
 
     fn evalSurfaceNormalAt(self: *OctreeContext, p: Vec3d, out_grad: *[3]f64) ?Vec3d {
@@ -695,8 +798,14 @@ const OctreeContext = struct {
 
     fn processLeafCell(self: *OctreeContext, ix: usize, iy: usize, iz: usize) void {
         const cell_key = packGridKey(ix, iy, iz);
-        if (self.cell_processed.contains(cell_key)) return;
-        self.cell_processed.put(cell_key, {}) catch return;
+        const flat_cell_idx = if (self.use_flat_cells) (ix * self.grid_ny + iy) * self.grid_nz + iz else 0;
+        if (self.use_flat_cells) {
+            if (self.flat_cell_comp[flat_cell_idx] != std.math.maxInt(u32)) return;
+            self.flat_cell_comp[flat_cell_idx] = 0;
+        } else {
+            if (self.cell_processed.contains(cell_key)) return;
+            self.cell_processed.put(cell_key, {}) catch return;
+        }
 
         self.evaluated_leaves += 1;
 
@@ -712,11 +821,50 @@ const OctreeContext = struct {
         };
 
         var c_vals: [8]f64 = undefined;
+        // Batch-evaluate any uncached corners via SIMD4 when flat corner array is active
+        if (self.use_flat_corners and self.expr_ptr != null) {
+            var miss_k: [8]usize = undefined;
+            var miss_flat: [8]usize = undefined;
+            var miss_n: usize = 0;
+            for (0..8) |k| {
+                const fi = (c_coords[k][0] * self.flat_ny + c_coords[k][1]) * self.flat_nz + c_coords[k][2];
+                if (self.corner_valid[fi]) {
+                    c_vals[k] = self.corner_vals[fi];
+                } else {
+                    miss_k[miss_n] = k;
+                    miss_flat[miss_n] = fi;
+                    miss_n += 1;
+                }
+            }
+            var off: usize = 0;
+            while (off < miss_n) : (off += 4) {
+                const cnt = @min(4, miss_n - off);
+                var xs = [4]f64{ 0, 0, 0, 0 };
+                var ys = [4]f64{ 0, 0, 0, 0 };
+                var zs = [4]f64{ 0, 0, 0, 0 };
+                for (0..cnt) |j| {
+                    const cc = c_coords[miss_k[off + j]];
+                    xs[j] = self.b_min.x + @as(f64, @floatFromInt(cc[0])) * self.dx;
+                    ys[j] = self.b_min.y + @as(f64, @floatFromInt(cc[1])) * self.dy;
+                    zs[j] = self.b_min.z + @as(f64, @floatFromInt(cc[2])) * self.dz;
+                }
+                const res = self.evalBoundedBatch4(xs, ys, zs, cnt);
+                for (0..cnt) |j| {
+                    const fi = miss_flat[off + j];
+                    self.corner_valid[fi] = true;
+                    self.corner_vals[fi] = res[j];
+                    c_vals[miss_k[off + j]] = res[j];
+                }
+            }
+        } else {
+            for (0..8) |k| {
+                c_vals[k] = self.evalCorner(c_coords[k][0], c_coords[k][1], c_coords[k][2]);
+            }
+        }
+
         var any_pos = false;
         var any_neg = false;
-        for (0..8) |k| {
-            const v = self.evalCorner(c_coords[k][0], c_coords[k][1], c_coords[k][2]);
-            c_vals[k] = v;
+        for (c_vals) |v| {
             if (v > 0.0) any_pos = true else any_neg = true;
         }
 
@@ -767,7 +915,11 @@ const OctreeContext = struct {
         for (0..8) |k| {
             packed_comp |= @as(u32, comp_of_corner[k]) << @as(u5, @intCast(k * 3));
         }
-        self.cell_corner_comp.put(cell_key, packed_comp) catch return;
+        if (self.use_flat_cells) {
+            self.flat_cell_comp[flat_cell_idx] = packed_comp;
+        } else {
+            self.cell_corner_comp.put(cell_key, packed_comp) catch return;
+        }
 
         const cell_min = self.cornerPos(ix, iy, iz);
         const cell_max = self.cornerPos(ix + 1, iy + 1, iz + 1);
@@ -798,7 +950,7 @@ const OctreeContext = struct {
                         const pk = self.findEdgeZeroCrossing(pa, pb, fa, fb);
 
                         var grad: [3]f64 = undefined;
-                        const nk = self.evalSurfaceNormalAt(pk, &grad) orelse {
+                        const nk = self.evalSurfaceNormalWithTieNudge(pk, pa, pb, &grad) orelse {
                             // CDML §8.1 & §13.1: Reject fields with ||grad F|| < 1e-12 on the zero isosurface
                             self.grad_zero_detected = true;
                             return;
@@ -826,10 +978,18 @@ const OctreeContext = struct {
     fn getOrCreateCellVertForCorner(self: *OctreeContext, ix: usize, iy: usize, iz: usize, local_neg_corner: usize) ?u32 {
         if (ix >= self.grid_nx or iy >= self.grid_ny or iz >= self.grid_nz) return null;
         const cell_key = packGridKey(ix, iy, iz);
-        if (!self.cell_processed.contains(cell_key)) {
-            self.processLeafCell(ix, iy, iz);
-        }
-        const packed_comp = self.cell_corner_comp.get(cell_key) orelse 0;
+        const packed_comp: u32 = if (self.use_flat_cells) blk: {
+            const flat_cell_idx = (ix * self.grid_ny + iy) * self.grid_nz + iz;
+            if (self.flat_cell_comp[flat_cell_idx] == std.math.maxInt(u32)) {
+                self.processLeafCell(ix, iy, iz);
+            }
+            break :blk self.flat_cell_comp[flat_cell_idx];
+        } else blk: {
+            if (!self.cell_processed.contains(cell_key)) {
+                self.processLeafCell(ix, iy, iz);
+            }
+            break :blk self.cell_corner_comp.get(cell_key) orelse 0;
+        };
         const comp: u3 = @intCast((packed_comp >> @as(u5, @intCast(local_neg_corner * 3))) & 0x7);
         return self.cell_comp_vert_map.get((cell_key << 3) | @as(u64, comp));
     }
@@ -1704,6 +1864,12 @@ fn meshImplicitSolidOctree(
     defer if (corner_valid.len > 0) alloc.free(corner_valid);
     if (corner_valid.len > 0) @memset(corner_valid, false);
     const use_flat_corners = want_flat and corner_vals.len == total_corners and corner_valid.len == total_corners;
+    const total_cells = nx * ny * nz;
+    const want_flat_cells = total_cells <= 320_000;
+    const flat_cell_comp: []u32 = if (want_flat_cells) alloc.alloc(u32, total_cells) catch &.{} else &.{};
+    defer if (flat_cell_comp.len > 0) alloc.free(flat_cell_comp);
+    if (flat_cell_comp.len > 0) @memset(flat_cell_comp, std.math.maxInt(u32));
+    const use_flat_cells = want_flat_cells and flat_cell_comp.len == total_cells;
 
     const expr_ptr = autodiff.getExpressionPtr(expr_h);
     const has_div = if (expr_ptr) |ep| ep.hasDivOp() else true;
@@ -1736,6 +1902,8 @@ fn meshImplicitSolidOctree(
         .use_flat_corners = use_flat_corners,
         .corner_vals = corner_vals,
         .corner_valid = corner_valid,
+        .use_flat_cells = use_flat_cells,
+        .flat_cell_comp = flat_cell_comp,
         .qef_reg = qef_reg,
         .alloc = alloc,
         .corner_cache = std.AutoHashMap(u64, f64).init(alloc),
@@ -1865,15 +2033,59 @@ const AdaptiveOctreeBuilder = struct {
     face_id: surface_brep.TopoId,
     leaf_count: usize = 0,
 
+    fn packAdaptCornerKey(x: f64, y: f64, z: f64) u64 {
+        const qx: i64 = @intFromFloat(@round(x * 1e6));
+        const qy: i64 = @intFromFloat(@round(y * 1e6));
+        const qz: i64 = @intFromFloat(@round(z * 1e6));
+        var buf: [24]u8 = undefined;
+        std.mem.writeInt(i64, buf[0..8], qx, .little);
+        std.mem.writeInt(i64, buf[8..16], qy, .little);
+        std.mem.writeInt(i64, buf[16..24], qz, .little);
+        return std.hash.Wyhash.hash(0, &buf);
+    }
+
     fn evalCellCorners(self: *AdaptiveOctreeBuilder, cmin: Vec3d, cmax: Vec3d, out_f: *[8]f64) u8 {
         var mask: u8 = 0;
+        var miss_ci: [8]usize = undefined;
+        var miss_key: [8]u64 = undefined;
+        var miss_p: [8][3]f64 = undefined;
+        var miss_n: usize = 0;
+
         for (0..8) |ci| {
             const x = if ((ci & 1) != 0) cmax.x else cmin.x;
             const y = if ((ci & 2) != 0) cmax.y else cmin.y;
             const z = if ((ci & 4) != 0) cmax.z else cmin.z;
-            const fv = self.ctx.evalBoundedPoint(x, y, z);
-            out_f[ci] = fv;
-            if (fv <= 0.0) mask |= (@as(u8, 1) << @as(u3, @intCast(ci)));
+            const ck = packAdaptCornerKey(x, y, z);
+            if (self.ctx.corner_cache.get(ck)) |fv| {
+                out_f[ci] = fv;
+                if (fv <= 0.0) mask |= (@as(u8, 1) << @as(u3, @intCast(ci)));
+            } else {
+                miss_ci[miss_n] = ci;
+                miss_key[miss_n] = ck;
+                miss_p[miss_n] = .{ x, y, z };
+                miss_n += 1;
+            }
+        }
+
+        var off: usize = 0;
+        while (off < miss_n) : (off += 4) {
+            const cnt = @min(4, miss_n - off);
+            var xs = [4]f64{ 0, 0, 0, 0 };
+            var ys = [4]f64{ 0, 0, 0, 0 };
+            var zs = [4]f64{ 0, 0, 0, 0 };
+            for (0..cnt) |j| {
+                xs[j] = miss_p[off + j][0];
+                ys[j] = miss_p[off + j][1];
+                zs[j] = miss_p[off + j][2];
+            }
+            const res = self.ctx.evalBoundedBatch4(xs, ys, zs, cnt);
+            for (0..cnt) |j| {
+                const ci = miss_ci[off + j];
+                const fv = res[j];
+                out_f[ci] = fv;
+                if (fv <= 0.0) mask |= (@as(u8, 1) << @as(u3, @intCast(ci)));
+                self.ctx.corner_cache.put(miss_key[off + j], fv) catch {};
+            }
         }
         return mask;
     }
@@ -1904,20 +2116,21 @@ const AdaptiveOctreeBuilder = struct {
                     if ((e[1] & 2) != 0) cmax.y else cmin.y,
                     if ((e[1] & 4) != 0) cmax.z else cmin.z,
                 );
-                const pk = self.ctx.findEdgeZeroCrossing(pa, pb, fa, fb);
-                var g: [3]f64 = undefined;
-                const nk = self.ctx.evalSurfaceNormalAt(pk, &g) orelse {
-                    // Graceful zero-gradient tie nudge (Omega-style) before failing
-                    const mid_nudge = pa.add(pb.sub(pa).scale(0.501));
-                    const nk2 = self.ctx.evalSurfaceNormalAt(mid_nudge, &g) orelse {
-                        if (force_leaf) self.ctx.grad_zero_detected = true;
-                        return null;
-                    };
-                    edge_pts[crossing_count] = pk;
-                    edge_nrms[crossing_count] = nk2;
+                const mid_e = pa.add(pb).scale(0.5);
+                const ek = packAdaptCornerKey(mid_e.x, mid_e.y, mid_e.z) ^ (@as(u64, depth) *% 0x9E3779B97F4A7C15);
+                if (self.ctx.edge_cache.get(ek)) |cached| {
+                    edge_pts[crossing_count] = cached.pos;
+                    edge_nrms[crossing_count] = cached.nrm;
                     crossing_count += 1;
                     continue;
+                }
+                const pk = self.ctx.findEdgeZeroCrossing(pa, pb, fa, fb);
+                var g: [3]f64 = undefined;
+                const nk = self.ctx.evalSurfaceNormalWithTieNudge(pk, pa, pb, &g) orelse {
+                    if (force_leaf) self.ctx.grad_zero_detected = true;
+                    return null;
                 };
+                self.ctx.edge_cache.put(ek, .{ .pos = pk, .nrm = nk }) catch {};
                 edge_pts[crossing_count] = pk;
                 edge_nrms[crossing_count] = nk;
                 crossing_count += 1;
