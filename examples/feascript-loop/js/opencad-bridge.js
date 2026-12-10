@@ -44,7 +44,7 @@ export class OpenCadBridge {
         let wasmBytes = bytes;
         let memory;
         if (canShare) {
-          memory = new WebAssembly.Memory({ initial: 128, maximum: 2048, shared: true });
+          memory = new WebAssembly.Memory({ initial: 128, maximum: 4096, shared: true });
         } else {
           // Patch WASM import section ("env"."memory" kind=0x02 flag=0x03 -> flag=0x01) so plain WebAssembly.Memory works without COOP/COEP
           const u8 = new Uint8Array(bytes.slice(0));
@@ -56,7 +56,7 @@ export class OpenCadBridge {
             }
           }
           wasmBytes = u8.buffer;
-          memory = new WebAssembly.Memory({ initial: 128, maximum: 2048, shared: false });
+          memory = new WebAssembly.Memory({ initial: 128, maximum: 4096, shared: false });
         }
         const { instance } = await WebAssembly.instantiate(wasmBytes, {
           env: {

@@ -147,9 +147,10 @@ let cachedDagNodes: CadFeatureNode[] = getDefaultDemoFeatureDag();
 let cachedRollbackIndex: number = cachedDagNodes.length - 1;
 let activeSlice: CadTessellatedSolidSlice | null = null;
 
-function createSharedWasmMemory(): WebAssembly.Memory {
-  const initial = OPENCAD_CONFIG.wasm.initialMemoryPages;
-  const maximum = OPENCAD_CONFIG.wasm.maxMemoryPages;
+function createSharedWasmMemory(
+  initial: number = OPENCAD_CONFIG.wasm.initialMemoryPages,
+  maximum: number = OPENCAD_CONFIG.wasm.maxMemoryPages
+): WebAssembly.Memory {
   try {
     return new WebAssembly.Memory({ initial, maximum, shared: true });
   } catch (err) {
@@ -168,7 +169,7 @@ function createSharedWasmMemory(): WebAssembly.Memory {
   }
 }
 
-export const sharedWasmMemory = createSharedWasmMemory();
+export let sharedWasmMemory = createSharedWasmMemory();
 
 // Global unhandled error listeners in worker scope
 self.addEventListener('error', (e: ErrorEvent) => {
@@ -211,12 +212,17 @@ function getCandidateWasmUrls(filename: string): string[] {
   return [...new Set(list)];
 }
 
+function withWasmCacheKey(url: string): string {
+  const sep = url.includes('?') ? '&' : '?';
+  return `${url}${sep}pages=${OPENCAD_CONFIG.wasm.maxMemoryPages}`;
+}
+
 async function ensureCanary(): Promise<WebAssembly.Instance | null> {
   if (canaryInstance) return canaryInstance;
   const candidates = getCandidateWasmUrls('ext_field_canary.wasm');
   for (const url of candidates) {
     try {
-      const resp = await fetch(url);
+      const resp = await fetch(withWasmCacheKey(url), { cache: 'no-cache' });
       if (resp.ok) {
         const buf = await resp.arrayBuffer();
         const mod = await WebAssembly.compile(buf);
@@ -247,7 +253,7 @@ async function ensureKernelWasm(): Promise<boolean> {
     const candidates = getCandidateWasmUrls('cad_kernel.wasm');
     for (const url of candidates) {
       try {
-        const resp = await fetch(url);
+        const resp = await fetch(withWasmCacheKey(url), { cache: 'no-cache' });
         if (resp.ok) {
           const buf = await resp.arrayBuffer();
           const ok = await initWasm(buf);
@@ -380,9 +386,8 @@ function readTessellationFromSharedMemory() {
  * Initializes an optional WebAssembly binary conforming to cad_kernel.h.
  */
 async function initWasm(wasmBinary: ArrayBuffer): Promise<boolean> {
-  try {
-    const module = await WebAssembly.compile(wasmBinary);
-    wasmInstance = await WebAssembly.instantiate(module, {
+  const instantiateWithCurrentMem = async (module: WebAssembly.Module): Promise<WebAssembly.Instance> => {
+    return WebAssembly.instantiate(module, {
       env: {
         memory: sharedWasmMemory,
         abort: () => console.error('Wasm aborted'),
@@ -394,6 +399,23 @@ async function initWasm(wasmBinary: ArrayBuffer): Promise<boolean> {
         cmd_write: () => {},
       },
     });
+  };
+
+  try {
+    const module = await WebAssembly.compile(wasmBinary);
+    try {
+      wasmInstance = await instantiateWithCurrentMem(module);
+    } catch (err: any) {
+      const msg = String(err?.message || err);
+      const isMaxMismatch = err instanceof WebAssembly.LinkError && /maximum/i.test(msg);
+      if (!isMaxMismatch) throw err;
+      const m = msg.match(/declared maximum\s+(\d+)/i);
+      const fallbackMax = m ? parseInt(m[1], 10) : 2048;
+      console.warn(`[cad.worker] WASM memory max mismatch (${msg}); retrying with max=${fallbackMax} pages.`);
+      sharedWasmMemory = createSharedWasmMemory(OPENCAD_CONFIG.wasm.initialMemoryPages, fallbackMax);
+      (self as any).__openCadSharedMemory = sharedWasmMemory;
+      wasmInstance = await instantiateWithCurrentMem(module);
+    }
     wasmExports = wasmInstance.exports as unknown as WasmExports;
     if (wasmExports.cad_kernel_init) {
       wasmExports.cad_kernel_init();

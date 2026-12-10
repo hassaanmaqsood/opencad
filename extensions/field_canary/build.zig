@@ -28,7 +28,7 @@ pub fn build(b: *std.Build) void {
     wasm.export_memory = true;
     wasm.shared_memory = true;
     wasm.initial_memory = 128 * 65536;
-    wasm.max_memory = 2048 * 65536;
+    wasm.max_memory = 4096 * 65536;
 
     b.installArtifact(wasm);
 }
