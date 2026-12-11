@@ -2565,6 +2565,36 @@ pub export fn cdml_get_active_solid() u64 {
     return 0;
 }
 
+pub export fn get_instance_pack_template_count() u32 {
+    return @intCast(tess_export.active_pack_headers.items.len / 8);
+}
+
+pub export fn get_instance_pack_header_ptr() ?[*]const u32 {
+    if (tess_export.active_pack_headers.items.len == 0) return null;
+    return tess_export.active_pack_headers.items.ptr;
+}
+
+pub export fn get_instance_pack_total_tris() u32 {
+    if (implicit_field.periodic_pack_store.getPtr(tess_export.active_tess_solid_h)) |pk| {
+        return @intCast(@min(pk.total_tris, @as(u64, std.math.maxInt(u32))));
+    }
+    return 0;
+}
+
+pub export fn get_instance_pack_total_verts() u32 {
+    if (implicit_field.periodic_pack_store.getPtr(tess_export.active_tess_solid_h)) |pk| {
+        return @intCast(@min(pk.total_verts, @as(u64, std.math.maxInt(u32))));
+    }
+    return 0;
+}
+
+pub export fn get_instance_pack_bbox_ptr() ?[*]const f64 {
+    if (implicit_field.periodic_pack_store.getPtr(tess_export.active_tess_solid_h)) |pk| {
+        return &pk.bbox;
+    }
+    return null;
+}
+
 // ============================================================================
 // CDML v1.0 Kernel ABI Exports (CDML §2a, §3, §10, §12, §13, §14)
 // ============================================================================

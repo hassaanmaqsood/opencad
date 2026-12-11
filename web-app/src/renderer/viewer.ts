@@ -277,7 +277,8 @@ export class CadViewer {
 
   public fitCameraToMesh(force: boolean = true): void {
     const geom = this.meshManager.solidMesh.geometry;
-    if (!geom || !geom.attributes.position || geom.attributes.position.count === 0) return;
+    const hasInstances = !!this.meshManager.instancedGroup;
+    if (!geom || (!hasInstances && (!geom.attributes.position || geom.attributes.position.count === 0))) return;
 
     if (!force && this.hasInitialCameraFit) return;
 

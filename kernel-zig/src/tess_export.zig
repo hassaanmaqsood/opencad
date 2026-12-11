@@ -4,6 +4,7 @@ const config = @import("config.zig");
 const memory = @import("memory.zig");
 const memory_map = @import("memory_map.zig");
 const surface_brep = @import("surface_brep.zig");
+const implicit_field = @import("implicit_field.zig");
 const c_abi = @import("c_abi.zig");
 const nurbs = @import("geom/nurbs.zig");
 
@@ -14,6 +15,8 @@ pub const BRepSolid = surface_brep.BRepSolid;
 var dynamic_tess_buf: ?[]align(8) u8 = null;
 var dynamic_step_buf: ?[]align(8) u8 = null;
 var dynamic_stl_buf: ?[]align(8) u8 = null;
+pub var active_tess_solid_h: u64 = 0;
+pub var active_pack_headers: std.ArrayList(u32) = .empty;
 
 pub fn freeDynamicTessBuffer() void {
     if (dynamic_tess_buf) |buf| {
@@ -28,6 +31,9 @@ pub fn freeDynamicTessBuffer() void {
         memory.persistent_allocator.free(buf);
         dynamic_stl_buf = null;
     }
+    active_pack_headers.deinit(memory.persistent_allocator);
+    active_pack_headers = .empty;
+    active_tess_solid_h = 0;
     export_step_is_heap = false;
     export_stl_is_heap = false;
     export_step_len = 0;
@@ -408,10 +414,31 @@ pub fn solid_tessellate(
     // Ensure lazy CSG handles are materialized before sliver cleanup & refinement
     _ = getSolidMesh(solid_h);
 
+    active_tess_solid_h = solid_h;
+    active_pack_headers.clearRetainingCapacity();
+    if (implicit_field.periodic_pack_store.getPtr(solid_h)) |pack| {
+        for (pack.templates.items) |tpl| {
+            const inst_cnt: u32 = @intCast(tpl.instances.len / 4);
+            if (inst_cnt == 0 or tpl.indices.len == 0 or tpl.positions.len == 0) continue;
+            active_pack_headers.appendSlice(memory.persistent_allocator, &[_]u32{
+                @intCast(@intFromPtr(tpl.positions.ptr)),
+                @intCast(tpl.positions.len),
+                @intCast(@intFromPtr(tpl.normals.ptr)),
+                @intCast(tpl.normals.len),
+                @intCast(@intFromPtr(tpl.indices.ptr)),
+                @intCast(tpl.indices.len),
+                @intCast(@intFromPtr(tpl.instances.ptr)),
+                inst_cnt,
+            }) catch {};
+        }
+    }
+
     if (surface_brep.solid_brep_store.getPtr(solid_h)) |mut_mesh| {
-        cleanMeshSlivers(mut_mesh);
-        refineCurvedMeshToTolerance(mut_mesh, last_chord_tol, last_angle_tol);
-        cleanMeshSlivers(mut_mesh);
+        if (!mut_mesh.is_exact_medial_shell) {
+            cleanMeshSlivers(mut_mesh);
+            refineCurvedMeshToTolerance(mut_mesh, last_chord_tol, last_angle_tol);
+            cleanMeshSlivers(mut_mesh);
+        }
     }
 
     const mesh = getSolidMesh(solid_h) orelse return;
@@ -1608,14 +1635,20 @@ fn storeStlOutput(out_items: []const u8) u32 {
 pub fn solid_export_stl(solid_h: u64, binary: bool, out_buf: *std.ArrayList(u8)) u32 {
     _ = getSolidMesh(solid_h);
     if (surface_brep.solid_brep_store.getPtr(solid_h)) |mut_mesh| {
-        cleanMeshSlivers(mut_mesh);
+        if (!mut_mesh.is_exact_medial_shell) {
+            cleanMeshSlivers(mut_mesh);
+        }
     }
     const mesh = getSolidMesh(solid_h) orelse return 0;
     const alloc = memory.getAllocator();
 
     out_buf.clearRetainingCapacity();
 
-    const tri_count = mesh.indices.items.len / 3;
+    const base_tri_count = mesh.indices.items.len / 3;
+    const pack_opt = implicit_field.periodic_pack_store.getPtr(solid_h);
+    const include_pack = if (pack_opt) |pk| pk.total_tris <= 400_000 else false;
+    const tri_count = base_tri_count + if (include_pack) @as(usize, @intCast(pack_opt.?.total_tris)) else 0;
+    if (tri_count == 0) return 0;
 
     if (binary) {
         // Standard Binary STL: 80-byte header + u32 tri_count + 50 * tri_count bytes
@@ -1630,53 +1663,55 @@ pub fn solid_export_stl(solid_h: u64, binary: bool, out_buf: *std.ArrayList(u8))
         std.mem.writeInt(u32, out_buf.items[80..][0..4], @intCast(tri_count), .little);
 
         var cur: usize = 84;
-        for (0..tri_count) |t| {
+        const writeBinTri = struct {
+            fn put(buf: []u8, c_ptr: *usize, p0: Vec3d, p1: Vec3d, p2: Vec3d) void {
+                const n = p1.sub(p0).cross(p2.sub(p0)).normalize();
+                const vals = [12]f32{
+                    @floatCast(n.x), @floatCast(n.y), @floatCast(n.z),
+                    @floatCast(p0.x), @floatCast(p0.y), @floatCast(p0.z),
+                    @floatCast(p1.x), @floatCast(p1.y), @floatCast(p1.z),
+                    @floatCast(p2.x), @floatCast(p2.y), @floatCast(p2.z),
+                };
+                for (vals, 0..) |v, k| {
+                    std.mem.writeInt(u32, buf[c_ptr.* + k * 4 ..][0..4], @bitCast(v), .little);
+                }
+                std.mem.writeInt(u16, buf[c_ptr.* + 48 ..][0..2], 0, .little);
+                c_ptr.* += 50;
+            }
+        }.put;
+
+        for (0..base_tri_count) |t| {
             const idx0 = mesh.indices.items[t * 3];
             const idx1 = mesh.indices.items[t * 3 + 1];
             const idx2 = mesh.indices.items[t * 3 + 2];
-
-            const p0 = mesh.vertices.items[idx0];
-            const p1 = mesh.vertices.items[idx1];
-            const p2 = mesh.vertices.items[idx2];
-
-            // Face normal
-            const e1 = p1.sub(p0);
-            const e2 = p2.sub(p0);
-            const n = e1.cross(e2).normalize();
-
-            // Normal (12 bytes)
-            std.mem.writeInt(u32, out_buf.items[cur..][0..4], @bitCast(@as(f32, @floatCast(n.x))), .little);
-            std.mem.writeInt(u32, out_buf.items[cur + 4 ..][0..4], @bitCast(@as(f32, @floatCast(n.y))), .little);
-            std.mem.writeInt(u32, out_buf.items[cur + 8 ..][0..4], @bitCast(@as(f32, @floatCast(n.z))), .little);
-            cur += 12;
-
-            // V1 (12 bytes)
-            std.mem.writeInt(u32, out_buf.items[cur..][0..4], @bitCast(@as(f32, @floatCast(p0.x))), .little);
-            std.mem.writeInt(u32, out_buf.items[cur + 4 ..][0..4], @bitCast(@as(f32, @floatCast(p0.y))), .little);
-            std.mem.writeInt(u32, out_buf.items[cur + 8 ..][0..4], @bitCast(@as(f32, @floatCast(p0.z))), .little);
-            cur += 12;
-
-            // V2 (12 bytes)
-            std.mem.writeInt(u32, out_buf.items[cur..][0..4], @bitCast(@as(f32, @floatCast(p1.x))), .little);
-            std.mem.writeInt(u32, out_buf.items[cur + 4 ..][0..4], @bitCast(@as(f32, @floatCast(p1.y))), .little);
-            std.mem.writeInt(u32, out_buf.items[cur + 8 ..][0..4], @bitCast(@as(f32, @floatCast(p1.z))), .little);
-            cur += 12;
-
-            // V3 (12 bytes)
-            std.mem.writeInt(u32, out_buf.items[cur..][0..4], @bitCast(@as(f32, @floatCast(p2.x))), .little);
-            std.mem.writeInt(u32, out_buf.items[cur + 4 ..][0..4], @bitCast(@as(f32, @floatCast(p2.y))), .little);
-            std.mem.writeInt(u32, out_buf.items[cur + 8 ..][0..4], @bitCast(@as(f32, @floatCast(p2.z))), .little);
-            cur += 12;
-
-            // Attribute byte count = 0 (2 bytes)
-            std.mem.writeInt(u16, out_buf.items[cur..][0..2], 0, .little);
-            cur += 2;
+            writeBinTri(out_buf.items, &cur, mesh.vertices.items[idx0], mesh.vertices.items[idx1], mesh.vertices.items[idx2]);
+        }
+        if (include_pack) {
+            for (pack_opt.?.templates.items) |tpl| {
+                const inst_cnt = tpl.instances.len / 4;
+                const tpl_tris = tpl.indices.len / 3;
+                for (0..inst_cnt) |ii| {
+                    const tx: f64 = tpl.instances[ii * 4 + 0];
+                    const ty: f64 = tpl.instances[ii * 4 + 1];
+                    const tz: f64 = tpl.instances[ii * 4 + 2];
+                    const shift = Vec3d.init(tx, ty, tz);
+                    for (0..tpl_tris) |t| {
+                        const a = tpl.indices[t * 3 + 0];
+                        const b = tpl.indices[t * 3 + 1];
+                        const c = tpl.indices[t * 3 + 2];
+                        const p0 = Vec3d.init(tpl.positions[a * 3 + 0], tpl.positions[a * 3 + 1], tpl.positions[a * 3 + 2]).add(shift);
+                        const p1 = Vec3d.init(tpl.positions[b * 3 + 0], tpl.positions[b * 3 + 1], tpl.positions[b * 3 + 2]).add(shift);
+                        const p2 = Vec3d.init(tpl.positions[c * 3 + 0], tpl.positions[c * 3 + 1], tpl.positions[c * 3 + 2]).add(shift);
+                        writeBinTri(out_buf.items, &cur, p0, p1, p2);
+                    }
+                }
+            }
         }
     } else {
         // Standard ASCII STL
         out_buf.appendSlice(alloc, "solid OpenCAD_Model\n") catch return 0;
 
-        for (0..tri_count) |t| {
+        for (0..base_tri_count) |t| {
             const idx0 = mesh.indices.items[t * 3];
             const idx1 = mesh.indices.items[t * 3 + 1];
             const idx2 = mesh.indices.items[t * 3 + 2];
@@ -1695,6 +1730,33 @@ pub fn solid_export_stl(solid_h: u64, binary: bool, out_buf: *std.ArrayList(u8))
             out_buf.print(alloc, "      vertex {d:.6} {d:.6} {d:.6}\n", .{ p1.x, p1.y, p1.z }) catch return 0;
             out_buf.print(alloc, "      vertex {d:.6} {d:.6} {d:.6}\n", .{ p2.x, p2.y, p2.z }) catch return 0;
             out_buf.appendSlice(alloc, "    endloop\n  endfacet\n") catch return 0;
+        }
+        if (include_pack) {
+            for (pack_opt.?.templates.items) |tpl| {
+                const inst_cnt = tpl.instances.len / 4;
+                const tpl_tris = tpl.indices.len / 3;
+                for (0..inst_cnt) |ii| {
+                    const tx: f64 = tpl.instances[ii * 4 + 0];
+                    const ty: f64 = tpl.instances[ii * 4 + 1];
+                    const tz: f64 = tpl.instances[ii * 4 + 2];
+                    const shift = Vec3d.init(tx, ty, tz);
+                    for (0..tpl_tris) |t| {
+                        const a = tpl.indices[t * 3 + 0];
+                        const b = tpl.indices[t * 3 + 1];
+                        const c = tpl.indices[t * 3 + 2];
+                        const p0 = Vec3d.init(tpl.positions[a * 3 + 0], tpl.positions[a * 3 + 1], tpl.positions[a * 3 + 2]).add(shift);
+                        const p1 = Vec3d.init(tpl.positions[b * 3 + 0], tpl.positions[b * 3 + 1], tpl.positions[b * 3 + 2]).add(shift);
+                        const p2 = Vec3d.init(tpl.positions[c * 3 + 0], tpl.positions[c * 3 + 1], tpl.positions[c * 3 + 2]).add(shift);
+                        const n = p1.sub(p0).cross(p2.sub(p0)).normalize();
+                        out_buf.print(alloc, "  facet normal {d:.6} {d:.6} {d:.6}\n", .{ n.x, n.y, n.z }) catch return 0;
+                        out_buf.appendSlice(alloc, "    outer loop\n") catch return 0;
+                        out_buf.print(alloc, "      vertex {d:.6} {d:.6} {d:.6}\n", .{ p0.x, p0.y, p0.z }) catch return 0;
+                        out_buf.print(alloc, "      vertex {d:.6} {d:.6} {d:.6}\n", .{ p1.x, p1.y, p1.z }) catch return 0;
+                        out_buf.print(alloc, "      vertex {d:.6} {d:.6} {d:.6}\n", .{ p2.x, p2.y, p2.z }) catch return 0;
+                        out_buf.appendSlice(alloc, "    endloop\n  endfacet\n") catch return 0;
+                    }
+                }
+            }
         }
 
         out_buf.appendSlice(alloc, "endsolid OpenCAD_Model\n") catch return 0;

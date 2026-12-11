@@ -362,6 +362,8 @@ pub const BRepSolid = struct {
     triangle_curvatures: std.ArrayList(FaceCurvature) = .empty,
     genus: usize = 0,
     shells: usize = 1,
+    is_exact_medial_shell: bool = false,
+    exact_volume_override: ?f64 = null,
     bvh: ?*BrepBvh = null,
     allocator: std.mem.Allocator,
 
@@ -407,6 +409,8 @@ pub const BRepSolid = struct {
         copy.feature_hash = self.feature_hash;
         copy.genus = self.genus;
         copy.shells = self.shells;
+        copy.is_exact_medial_shell = self.is_exact_medial_shell;
+        copy.exact_volume_override = self.exact_volume_override;
         try copy.vertices.appendSlice(allocator, self.vertices.items);
         try copy.normals.appendSlice(allocator, self.normals.items);
         try copy.indices.appendSlice(allocator, self.indices.items);
@@ -438,6 +442,7 @@ pub const BRepSolid = struct {
     /// Computes exact enclosed volume via the discrete Divergence Theorem:
     /// V = | (1/6) * sum_t p0_t . (p1_t x p2_t) |
     pub fn computeEnclosedVolume(self: *const BRepSolid) f64 {
+        if (self.exact_volume_override) |vol| return vol;
         const tri_count = self.indices.items.len / 3;
         var sum6: f64 = 0.0;
         for (0..tri_count) |t| {

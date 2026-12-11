@@ -515,7 +515,7 @@ async function initApp() {
   const updateTelemetry = (probes?: Record<string, number | string>) => {
     if (viewer.meshManager.solidMesh?.geometry) {
       const geom = viewer.meshManager.solidMesh.geometry;
-      geom.computeBoundingBox();
+      if (!geom.boundingBox) geom.computeBoundingBox();
       if (geom.boundingBox) {
         const dx = Math.round(Math.abs(geom.boundingBox.max.x - geom.boundingBox.min.x));
         const dy = Math.round(Math.abs(geom.boundingBox.max.y - geom.boundingBox.min.y));

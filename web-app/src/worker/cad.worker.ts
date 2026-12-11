@@ -349,37 +349,155 @@ function parseExportsFromXml(xml: string): string[] {
   return exports;
 }
 
+function readInstancePackFromWasm() {
+  if (!wasmExports) return null;
+  const getCnt = (wasmExports as any).get_instance_pack_template_count;
+  const getHdrPtr = (wasmExports as any).get_instance_pack_header_ptr;
+  const getTotalTris = (wasmExports as any).get_instance_pack_total_tris;
+  const getTotalVerts = (wasmExports as any).get_instance_pack_total_verts;
+  const getBboxPtr = (wasmExports as any).get_instance_pack_bbox_ptr;
+  if (!getCnt || !getHdrPtr) return null;
+
+  const tplCount = getCnt() >>> 0;
+  if (tplCount === 0) return null;
+  const hdrPtr = getHdrPtr() >>> 0;
+  if (!hdrPtr) return null;
+
+  const hdr = new Uint32Array(sharedWasmMemory.buffer, hdrPtr, tplCount * 8);
+  const templates: Array<{
+    positions: Float32Array;
+    normals: Float32Array;
+    indices: Uint32Array;
+    instances: Float32Array;
+  }> = [];
+
+  for (let i = 0; i < tplCount; i++) {
+    const base = i * 8;
+    const posPtr = hdr[base + 0] >>> 0;
+    const posLen = hdr[base + 1] >>> 0;
+    const nrmPtr = hdr[base + 2] >>> 0;
+    const nrmLen = hdr[base + 3] >>> 0;
+    const idxPtr = hdr[base + 4] >>> 0;
+    const idxLen = hdr[base + 5] >>> 0;
+    const instPtr = hdr[base + 6] >>> 0;
+    const instCnt = hdr[base + 7] >>> 0;
+    if (!posPtr || !posLen || !nrmPtr || !idxPtr || !idxLen || !instPtr || !instCnt) continue;
+    templates.push({
+      positions: new Float32Array(sharedWasmMemory.buffer, posPtr, posLen).slice(),
+      normals: new Float32Array(sharedWasmMemory.buffer, nrmPtr, nrmLen).slice(),
+      indices: new Uint32Array(sharedWasmMemory.buffer, idxPtr, idxLen).slice(),
+      instances: new Float32Array(sharedWasmMemory.buffer, instPtr, instCnt * 4).slice(),
+    });
+  }
+  if (templates.length === 0) return null;
+
+  const bboxPtr = getBboxPtr ? (getBboxPtr() >>> 0) : 0;
+  const bbox = bboxPtr ? new Float64Array(sharedWasmMemory.buffer, bboxPtr, 6).slice() : new Float64Array(6);
+  const totalTris = getTotalTris ? (getTotalTris() >>> 0) : 0;
+  const totalVerts = getTotalVerts ? (getTotalVerts() >>> 0) : 0;
+  return { templates, bbox, totalTris, totalVerts };
+}
+
 function readTessellationFromSharedMemory() {
   const ctrlView = new DataView(sharedWasmMemory.buffer, 0x0F0000, 128);
   const solidId = ctrlView.getUint32(0x00, true);
-  const vertexCount = ctrlView.getUint32(0x04, true);
-  const triangleCount = ctrlView.getUint32(0x08, true);
+  const baseVertexCount = ctrlView.getUint32(0x04, true);
+  const baseTriangleCount = ctrlView.getUint32(0x08, true);
   const posOffset = ctrlView.getUint32(0x0C, true);
   const nrmOffset = ctrlView.getUint32(0x10, true);
   const idxOffset = ctrlView.getUint32(0x14, true);
   const genCounter = ctrlView.getUint32(0x1C, true);
 
-  if (vertexCount === 0 || triangleCount === 0) {
+  const pack = readInstancePackFromWasm();
+  if (baseTriangleCount === 0 && !pack) {
     return null;
   }
 
-  const positions = new Float32Array(sharedWasmMemory.buffer, posOffset, vertexCount * 3).slice();
-  const normals = new Float32Array(sharedWasmMemory.buffer, nrmOffset, vertexCount * 3).slice();
-  const indices = new Uint32Array(sharedWasmMemory.buffer, idxOffset, triangleCount * 3).slice();
+  const positions = baseVertexCount > 0 && baseTriangleCount > 0
+    ? new Float32Array(sharedWasmMemory.buffer, posOffset, baseVertexCount * 3).slice()
+    : new Float32Array(0);
+  const normals = baseVertexCount > 0 && baseTriangleCount > 0
+    ? new Float32Array(sharedWasmMemory.buffer, nrmOffset, baseVertexCount * 3).slice()
+    : new Float32Array(0);
+  const indices = baseVertexCount > 0 && baseTriangleCount > 0
+    ? new Uint32Array(sharedWasmMemory.buffer, idxOffset, baseTriangleCount * 3).slice()
+    : new Uint32Array(0);
 
   // True CAD feature edges are generated client-side via EdgesGeometry with 38-deg dihedral threshold
   const edgeVertices = new Float32Array(0);
 
   return {
     solidId,
-    vertexCount,
-    triangleCount,
+    vertexCount: baseVertexCount + (pack?.totalVerts ?? 0),
+    triangleCount: baseTriangleCount + (pack?.totalTris ?? 0),
     positions,
     normals,
     indices,
     edgeVertices,
     genCounter,
+    instanceTemplates: pack?.templates,
+    bbox: pack?.bbox,
   };
+}
+
+let cachedInstanceMeshForStl: ReturnType<typeof readTessellationFromSharedMemory> | null = null;
+
+function buildBinaryStlFromCdmlMesh(mesh: NonNullable<ReturnType<typeof readTessellationFromSharedMemory>>): Uint8Array<ArrayBuffer> {
+  let totalTris = mesh.indices.length / 3;
+  if (mesh.instanceTemplates) {
+    for (const tpl of mesh.instanceTemplates) {
+      totalTris += (tpl.indices.length / 3) * (tpl.instances.length / 4);
+    }
+  }
+  const buf = new ArrayBuffer(84 + totalTris * 50);
+  const out = new Uint8Array(buf);
+  const hdrMsg = 'OpenCAD Watertight Binary STL Export (Instanced Lattice)';
+  for (let i = 0; i < hdrMsg.length; i++) out[i] = hdrMsg.charCodeAt(i);
+  const dv = new DataView(out.buffer);
+  dv.setUint32(80, totalTris >>> 0, true);
+  let cur = 84;
+  const writeTri = (
+    x0: number, y0: number, z0: number,
+    x1: number, y1: number, z1: number,
+    x2: number, y2: number, z2: number
+  ) => {
+    const ux = x1 - x0, uy = y1 - y0, uz = z1 - z0;
+    const vx = x2 - x0, vy = y2 - y0, vz = z2 - z0;
+    let nx = uy * vz - uz * vy;
+    let ny = uz * vx - ux * vz;
+    let nz = ux * vy - uy * vx;
+    const nl = Math.hypot(nx, ny, nz);
+    if (nl > 1e-12) { nx /= nl; ny /= nl; nz /= nl; }
+    dv.setFloat32(cur + 0, nx, true); dv.setFloat32(cur + 4, ny, true); dv.setFloat32(cur + 8, nz, true);
+    dv.setFloat32(cur + 12, x0, true); dv.setFloat32(cur + 16, y0, true); dv.setFloat32(cur + 20, z0, true);
+    dv.setFloat32(cur + 24, x1, true); dv.setFloat32(cur + 28, y1, true); dv.setFloat32(cur + 32, z1, true);
+    dv.setFloat32(cur + 36, x2, true); dv.setFloat32(cur + 40, y2, true); dv.setFloat32(cur + 44, z2, true);
+    dv.setUint16(cur + 48, 0, true);
+    cur += 50;
+  };
+  const baseTris = mesh.indices.length / 3;
+  for (let t = 0; t < baseTris; t++) {
+    const a = mesh.indices[t * 3] * 3, b = mesh.indices[t * 3 + 1] * 3, c = mesh.indices[t * 3 + 2] * 3;
+    writeTri(mesh.positions[a], mesh.positions[a+1], mesh.positions[a+2], mesh.positions[b], mesh.positions[b+1], mesh.positions[b+2], mesh.positions[c], mesh.positions[c+1], mesh.positions[c+2]);
+  }
+  if (mesh.instanceTemplates) {
+    for (const tpl of mesh.instanceTemplates) {
+      const instCnt = tpl.instances.length / 4;
+      const tCnt = tpl.indices.length / 3;
+      for (let ii = 0; ii < instCnt; ii++) {
+        const tx = tpl.instances[ii * 4], ty = tpl.instances[ii * 4 + 1], tz = tpl.instances[ii * 4 + 2];
+        for (let t = 0; t < tCnt; t++) {
+          const a = tpl.indices[t * 3] * 3, b = tpl.indices[t * 3 + 1] * 3, c = tpl.indices[t * 3 + 2] * 3;
+          writeTri(
+            tpl.positions[a] + tx, tpl.positions[a+1] + ty, tpl.positions[a+2] + tz,
+            tpl.positions[b] + tx, tpl.positions[b+1] + ty, tpl.positions[b+2] + tz,
+            tpl.positions[c] + tx, tpl.positions[c+1] + ty, tpl.positions[c+2] + tz
+          );
+        }
+      }
+    }
+  }
+  return out;
 }
 
 /**
@@ -605,7 +723,25 @@ self.onmessage = async (e: MessageEvent) => {
       }
 
       const mesh = readTessellationFromSharedMemory();
-      if (mesh && mesh.indices.length >= 3) {
+      if (mesh && mesh.instanceTemplates && mesh.instanceTemplates.length > 0) {
+        cachedInstanceMeshForStl = {
+          ...mesh,
+          positions: mesh.positions.slice(),
+          normals: mesh.normals.slice(),
+          indices: mesh.indices.slice(),
+          edgeVertices: mesh.edgeVertices.slice(),
+          instanceTemplates: mesh.instanceTemplates.map((t) => ({
+            positions: t.positions.slice(),
+            normals: t.normals.slice(),
+            indices: t.indices.slice(),
+            instances: t.instances.slice(),
+          })),
+          bbox: mesh.bbox ? mesh.bbox.slice() : undefined,
+        };
+      } else {
+        cachedInstanceMeshForStl = null;
+      }
+      if (mesh && (!mesh.instanceTemplates || mesh.instanceTemplates.length === 0) && mesh.indices.length >= 3 && mesh.triangleCount <= 150000) {
         const edgeCounts = new Map<string, number>();
         for (let i = 0; i < mesh.indices.length; i += 3) {
           const a = mesh.indices[i], b = mesh.indices[i + 1], c = mesh.indices[i + 2];
@@ -650,6 +786,22 @@ self.onmessage = async (e: MessageEvent) => {
       const exports = parseExportsFromXml(data.xml);
 
       if (mesh) {
+        const transferList: Transferable[] = [
+          mesh.positions.buffer,
+          mesh.normals.buffer,
+          mesh.indices.buffer,
+          mesh.edgeVertices.buffer,
+        ];
+        const wireTemplates = mesh.instanceTemplates?.map((tpl) => {
+          transferList.push(tpl.positions.buffer, tpl.normals.buffer, tpl.indices.buffer, tpl.instances.buffer);
+          return {
+            positions: tpl.positions.buffer,
+            normals: tpl.normals.buffer,
+            indices: tpl.indices.buffer,
+            instances: tpl.instances.buffer,
+          };
+        });
+        if (mesh.bbox) transferList.push(mesh.bbox.buffer);
         self.postMessage({
           type: 'CDML_EVALUATED',
           requestId: reqId,
@@ -663,11 +815,13 @@ self.onmessage = async (e: MessageEvent) => {
             vertexCount: mesh.vertexCount,
             triangleCount: mesh.triangleCount,
             solidId: mesh.solidId,
+            instanceTemplates: wireTemplates,
+            bbox: mesh.bbox?.buffer,
           },
           vars,
           probes,
           exports,
-        }, [mesh.positions.buffer, mesh.normals.buffer, mesh.indices.buffer, mesh.edgeVertices.buffer]);
+        }, transferList);
       } else {
         self.postMessage({
           type: 'CDML_EVALUATED',
@@ -748,6 +902,24 @@ self.onmessage = async (e: MessageEvent) => {
     }
 
     const mesh = readTessellationFromSharedMemory();
+    if (mesh && mesh.instanceTemplates && mesh.instanceTemplates.length > 0) {
+      cachedInstanceMeshForStl = {
+        ...mesh,
+        positions: mesh.positions.slice(),
+        normals: mesh.normals.slice(),
+        indices: mesh.indices.slice(),
+        edgeVertices: mesh.edgeVertices.slice(),
+        instanceTemplates: mesh.instanceTemplates.map((t) => ({
+          positions: t.positions.slice(),
+          normals: t.normals.slice(),
+          indices: t.indices.slice(),
+          instances: t.instances.slice(),
+        })),
+        bbox: mesh.bbox ? mesh.bbox.slice() : undefined,
+      };
+    } else {
+      cachedInstanceMeshForStl = null;
+    }
     const requestedProbes = data.probeIds as string[] | undefined;
     const probeIds = requestedProbes && requestedProbes.length > 0 ? requestedProbes : lastActiveProbeIds;
     const probes: Record<string, number> = {};
@@ -764,6 +936,22 @@ self.onmessage = async (e: MessageEvent) => {
     }
 
     if (mesh) {
+      const transferList: Transferable[] = [
+        mesh.positions.buffer,
+        mesh.normals.buffer,
+        mesh.indices.buffer,
+        mesh.edgeVertices.buffer,
+      ];
+      const wireTemplates = mesh.instanceTemplates?.map((tpl) => {
+        transferList.push(tpl.positions.buffer, tpl.normals.buffer, tpl.indices.buffer, tpl.instances.buffer);
+        return {
+          positions: tpl.positions.buffer,
+          normals: tpl.normals.buffer,
+          indices: tpl.indices.buffer,
+          instances: tpl.instances.buffer,
+        };
+      });
+      if (mesh.bbox) transferList.push(mesh.bbox.buffer);
       self.postMessage({
         type: 'CDML_VAR_UPDATED',
         requestId: reqId,
@@ -777,9 +965,11 @@ self.onmessage = async (e: MessageEvent) => {
           vertexCount: mesh.vertexCount,
           triangleCount: mesh.triangleCount,
           solidId: mesh.solidId,
+          instanceTemplates: wireTemplates,
+          bbox: mesh.bbox?.buffer,
         },
         probes,
-      }, [mesh.positions.buffer, mesh.normals.buffer, mesh.indices.buffer, mesh.edgeVertices.buffer]);
+      }, transferList);
     } else {
       self.postMessage({
         type: 'CDML_VAR_UPDATED',
@@ -831,10 +1021,12 @@ self.onmessage = async (e: MessageEvent) => {
         stlLen = (((wasmExports as any).solid_export_stl?.(activeH, true) ?? 0) >>> 0);
       }
     }
-    const stlPtr = ((wasmExports as any).get_stl_ptr?.() ?? 0) >>> 0;
+    let stlPtr = ((wasmExports as any).get_stl_ptr?.() ?? 0) >>> 0;
     let stlBuf = new Uint8Array(0);
     if (stlPtr && stlLen > 0) {
       stlBuf = new Uint8Array(sharedWasmMemory.buffer, stlPtr, stlLen).slice();
+    } else if (cachedInstanceMeshForStl) {
+      stlBuf = buildBinaryStlFromCdmlMesh(cachedInstanceMeshForStl);
     }
     self.postMessage({ type: 'CDML_STL_EXPORTED', requestId: reqId, stlBuf: stlBuf.buffer }, [stlBuf.buffer]);
     return;

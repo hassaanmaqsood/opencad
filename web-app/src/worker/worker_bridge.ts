@@ -111,6 +111,17 @@ export class CadWorkerBridge {
           data.mesh.normals = new Float32Array(data.mesh.normals);
           data.mesh.indices = new Uint32Array(data.mesh.indices);
           data.mesh.edgeVertices = new Float32Array(data.mesh.edgeVertices);
+          if (Array.isArray(data.mesh.instanceTemplates)) {
+            data.mesh.instanceTemplates = data.mesh.instanceTemplates.map((t: any) => ({
+              positions: new Float32Array(t.positions),
+              normals: new Float32Array(t.normals),
+              indices: new Uint32Array(t.indices),
+              instances: new Float32Array(t.instances),
+            }));
+          }
+          if (data.mesh.bbox) {
+            data.mesh.bbox = new Float64Array(data.mesh.bbox);
+          }
         }
         pending.resolve(data);
       }
@@ -126,6 +137,17 @@ export class CadWorkerBridge {
           data.mesh.normals = new Float32Array(data.mesh.normals);
           data.mesh.indices = new Uint32Array(data.mesh.indices);
           data.mesh.edgeVertices = new Float32Array(data.mesh.edgeVertices);
+          if (Array.isArray(data.mesh.instanceTemplates)) {
+            data.mesh.instanceTemplates = data.mesh.instanceTemplates.map((t: any) => ({
+              positions: new Float32Array(t.positions),
+              normals: new Float32Array(t.normals),
+              indices: new Uint32Array(t.indices),
+              instances: new Float32Array(t.instances),
+            }));
+          }
+          if (data.mesh.bbox) {
+            data.mesh.bbox = new Float64Array(data.mesh.bbox);
+          }
         }
         pending.resolve(data);
       }

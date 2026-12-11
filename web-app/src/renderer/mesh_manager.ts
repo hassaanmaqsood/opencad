@@ -16,6 +16,7 @@ export class MeshManager {
   public highlightFaceMesh: THREE.Mesh;
   public highlightEdgeLines: THREE.LineSegments;
   public instancedMesh: THREE.InstancedMesh | null = null;
+  public instancedGroup: THREE.Group | null = null;
   public lodGroup: THREE.LOD | null = null;
   public diffGroup: THREE.Group | null = null;
   public suppressSelectionVisuals: boolean = true;
@@ -93,6 +94,18 @@ export class MeshManager {
     return this.currentBuffers?.metadata.triangleCount ?? this.currentSlice?.metadata.triangleCount ?? 0;
   }
 
+  private clearInstancedGroup(): void {
+    if (this.instancedGroup) {
+      this.group.remove(this.instancedGroup);
+      this.instancedGroup.traverse((child) => {
+        const im = child as THREE.InstancedMesh;
+        if ((im as any).isMesh && im.geometry) im.geometry.dispose();
+        if ((im as any).isInstancedMesh && typeof im.dispose === 'function') im.dispose();
+      });
+      this.instancedGroup = null;
+    }
+  }
+
   public updateFromCdmlMesh(mesh: {
     positions: Float32Array;
     normals: Float32Array;
@@ -100,16 +113,24 @@ export class MeshManager {
     edgeVertices?: Float32Array;
     vertexCount: number;
     triangleCount: number;
+    instanceTemplates?: Array<{
+      positions: Float32Array;
+      normals: Float32Array;
+      indices: Uint32Array;
+      instances: Float32Array;
+    }>;
+    bbox?: Float64Array;
   }): void {
+    const hasInstances = Array.isArray(mesh.instanceTemplates) && mesh.instanceTemplates.length > 0;
     const rawBuffers: CadMeshRawBuffers = {
       positions: mesh.positions,
       normals: mesh.normals,
       indices: mesh.indices,
-      triangleToFaceId: new Uint32Array(mesh.triangleCount),
+      triangleToFaceId: new Uint32Array(mesh.indices.length / 3),
       edgeVertices: mesh.edgeVertices || new Float32Array(0),
       edgeIds: new Uint32Array((mesh.edgeVertices?.length ?? 0) / 6),
       metadata: {
-        solidType: 'cdml',
+        solidType: hasInstances ? 'cdml-instanced' : 'cdml',
         vertexCount: mesh.vertexCount,
         triangleCount: mesh.triangleCount,
         edgeCount: (mesh.edgeVertices?.length ?? 0) / 6,
@@ -118,12 +139,63 @@ export class MeshManager {
       },
     };
     this.updateGeometry(rawBuffers);
+
+    if (hasInstances && mesh.instanceTemplates) {
+      this.clearInstancedGroup();
+      const ig = new THREE.Group();
+      ig.name = 'cad-periodic-instanced-group';
+      const dummy = new THREE.Matrix4();
+
+      for (const tpl of mesh.instanceTemplates) {
+        const instCount = Math.floor(tpl.instances.length / 4);
+        if (instCount === 0 || tpl.positions.length === 0 || tpl.indices.length === 0) continue;
+
+        const tplGeom = new THREE.BufferGeometry();
+        tplGeom.setAttribute('position', new THREE.BufferAttribute(tpl.positions, 3));
+        tplGeom.setAttribute('normal', new THREE.BufferAttribute(tpl.normals, 3));
+        tplGeom.setIndex(new THREE.BufferAttribute(tpl.indices, 1));
+        tplGeom.computeBoundingBox();
+        tplGeom.computeBoundingSphere();
+
+        const im = new THREE.InstancedMesh(tplGeom, this.defaultSolidMaterial, instCount);
+        im.frustumCulled = false;
+        for (let i = 0; i < instCount; i++) {
+          dummy.makeTranslation(tpl.instances[i * 4], tpl.instances[i * 4 + 1], tpl.instances[i * 4 + 2]);
+          im.setMatrixAt(i, dummy);
+        }
+        im.instanceMatrix.needsUpdate = true;
+        ig.add(im);
+      }
+
+      this.instancedGroup = ig;
+      this.group.add(ig);
+
+      const solidGeom = this.solidMesh.geometry;
+      if (mesh.positions.length === 0 || mesh.indices.length === 0) {
+        this.solidMesh.visible = false;
+      }
+      if (mesh.bbox && mesh.bbox.length >= 6) {
+        const bb = new THREE.Box3(
+          new THREE.Vector3(mesh.bbox[0], mesh.bbox[1], mesh.bbox[2]),
+          new THREE.Vector3(mesh.bbox[3], mesh.bbox[4], mesh.bbox[5])
+        );
+        solidGeom.boundingBox = bb;
+        solidGeom.computeBoundingBox = () => {};
+        solidGeom.boundingSphere = bb.getBoundingSphere(new THREE.Sphere());
+        solidGeom.computeBoundingSphere = () => {};
+        const center = new THREE.Vector3();
+        bb.getCenter(center);
+        this.group.position.set(-center.x, -center.y, -center.z);
+        this.group.updateMatrixWorld(true);
+      }
+    }
   }
 
   /**
    * Updates Three.js geometries from flat buffers transferred from the Web Worker.
    */
   public updateGeometry(buffers: CadMeshRawBuffers): void {
+    this.clearInstancedGroup();
     if (this.instancedMesh) {
       this.group.remove(this.instancedMesh);
       this.instancedMesh.dispose();
@@ -150,14 +222,23 @@ export class MeshManager {
     this.setHighlightedEdge(null);
 
     // Construct Solid BufferGeometry with crisp creased normals for sharp CAD features
-    const baseGeometry = new THREE.BufferGeometry();
-    baseGeometry.setAttribute(
-      'position',
-      new THREE.BufferAttribute(buffers.positions, 3)
-    );
-    baseGeometry.setIndex(new THREE.BufferAttribute(buffers.indices, 1));
-
-    const solidGeometry = toCreasedNormals(baseGeometry, OPENCAD_CONFIG.viewport.creaseNormalsAngleRad);
+    let solidGeometry: THREE.BufferGeometry;
+    if (buffers.positions.length === 0 || buffers.indices.length === 0) {
+      solidGeometry = new THREE.BufferGeometry();
+    } else if (buffers.metadata.triangleCount > 150000) {
+      solidGeometry = new THREE.BufferGeometry();
+      solidGeometry.setAttribute('position', new THREE.BufferAttribute(buffers.positions, 3));
+      solidGeometry.setAttribute('normal', new THREE.BufferAttribute(buffers.normals, 3));
+      solidGeometry.setIndex(new THREE.BufferAttribute(buffers.indices, 1));
+    } else {
+      const baseGeometry = new THREE.BufferGeometry();
+      baseGeometry.setAttribute(
+        'position',
+        new THREE.BufferAttribute(buffers.positions, 3)
+      );
+      baseGeometry.setIndex(new THREE.BufferAttribute(buffers.indices, 1));
+      solidGeometry = toCreasedNormals(baseGeometry, OPENCAD_CONFIG.viewport.creaseNormalsAngleRad);
+    }
     solidGeometry.computeBoundingBox();
     solidGeometry.computeBoundingSphere();
 
@@ -189,6 +270,7 @@ export class MeshManager {
    * Updates Three.js geometries from a CadTessellatedSolidSlice (Wave 3 persistent CadTopoId).
    */
   public updateFromSlice(slice: CadTessellatedSolidSlice): void {
+    this.clearInstancedGroup();
     if (this.instancedMesh) {
       this.group.remove(this.instancedMesh);
       this.instancedMesh.dispose();

@@ -37,12 +37,45 @@ pub const ImplicitSolid = struct {
     qef_reg: f64 = config.default_qef_reg,
 };
 
+pub const PeriodicTemplate = struct {
+    positions: []f32,
+    normals: []f32,
+    indices: []u32,
+    instances: []f32, // [tx, ty, tz, t_scale] x inst_cnt
+    allocator: std.mem.Allocator,
+
+    pub fn deinit(self: *PeriodicTemplate) void {
+        self.allocator.free(self.positions);
+        self.allocator.free(self.normals);
+        self.allocator.free(self.indices);
+        self.allocator.free(self.instances);
+    }
+};
+
+pub const PeriodicInstancePack = struct {
+    templates: std.ArrayList(PeriodicTemplate) = .empty,
+    total_tris: u64 = 0,
+    total_verts: u64 = 0,
+    bbox: [6]f64 = .{ 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 },
+    allocator: std.mem.Allocator,
+
+    pub fn deinit(self: *PeriodicInstancePack) void {
+        for (self.templates.items) |*t| t.deinit();
+        self.templates.deinit(self.allocator);
+    }
+};
+
 var next_implicit_id: u32 = 1;
 pub var implicit_store: std.AutoHashMap(u64, ImplicitSolid) = std.AutoHashMap(u64, ImplicitSolid).init(memory.persistent_allocator);
+pub var periodic_pack_store: std.AutoHashMap(u64, PeriodicInstancePack) = std.AutoHashMap(u64, PeriodicInstancePack).init(memory.persistent_allocator);
 
 pub fn freeImplicitSolid(handle: u64) void {
     if (implicit_store.fetchRemove(handle)) |kv| {
         autodiff.expr_free(kv.value.scalar_expr_h);
+    }
+    if (periodic_pack_store.fetchRemove(handle)) |pkv| {
+        var pack = pkv.value;
+        pack.deinit();
     }
     surface_brep.solid_free(handle);
 }
@@ -1962,6 +1995,1877 @@ fn evalHalfThickAndGrad(
     };
 }
 
+const Offset1D = struct {
+    fn pushSheet(
+        p: Vec3d,
+        n_dir: Vec3d,
+        delta0: f64,
+        sign: f64,
+        g_e: *const autodiff.Expression,
+        h_e: *const autodiff.Expression,
+        eps_e_opt: ?*const autodiff.Expression,
+    ) Vec3d {
+        const dir = n_dir.scale(sign);
+        if (!(delta0 > 0.0) or !std.math.isFinite(delta0)) return p;
+        var s = delta0;
+        const s_lo = 0.1 * delta0;
+        const s_hi = 3.0 * delta0;
+        for (0..2) |_| {
+            const q = p.add(dir.scale(s));
+            var gg: [3]f64 = undefined;
+            const gv = g_e.evalGrad3(q.x, q.y, q.z, &gg);
+            const ht = evalHalfThickAndGrad(h_e, eps_e_opt, q);
+            const f_res = gv - sign * ht.h_eff;
+            if (@abs(f_res) <= 1e-4 * @max(ht.h_eff, 1e-9)) break;
+            const grad_f = Vec3d.init(gg[0], gg[1], gg[2]).sub(ht.grad.scale(sign));
+            const df_ds = grad_f.dot(dir);
+            if (@abs(df_ds) < 1e-12) break;
+            s = std.math.clamp(s - f_res / df_ds, s_lo, s_hi);
+        }
+        return p.add(dir.scale(s));
+    }
+};
+
+const PrismClipContext = struct {
+    brep: *BRepSolid,
+    remap: []u32,
+    is_sbnd: ?*std.ArrayList(bool) = null,
+    cuts: *std.AutoHashMap(u64, u32),
+    rim_cuts: ?*std.AutoHashMap(u64, u32) = null,
+    p_pos: []const Vec3d,
+    p_nrm: []const Vec3d,
+    bv: []const f64,
+    g_e: *const autodiff.Expression,
+    h_e: *const autodiff.Expression,
+    eps_opt: ?*const autodiff.Expression,
+    c_opt: ?*const autodiff.Expression,
+    d_min: Vec3d,
+    d_max: Vec3d,
+    cd: f64,
+    alloc: std.mem.Allocator,
+
+    fn mapInside(self: *PrismClipContext, pk: u32) !u32 {
+        if (self.remap[pk] != std.math.maxInt(u32)) return self.remap[pk];
+        const idx: u32 = @intCast(self.brep.vertices.items.len);
+        try self.brep.vertices.append(self.alloc, self.p_pos[pk]);
+        try self.brep.normals.append(self.alloc, self.p_nrm[pk]);
+        if (self.is_sbnd) |sb| try sb.append(self.alloc, false);
+        self.remap[pk] = idx;
+        return idx;
+    }
+
+    fn cutEdge(self: *PrismClipContext, va: u32, vb: u32, for_rim: bool) !u32 {
+        const lo = @min(va, vb);
+        const hi = @max(va, vb);
+        const key = (@as(u64, lo) << 32) | @as(u64, hi);
+
+        if (for_rim) {
+            if (self.rim_cuts) |rc| {
+                if (rc.get(key)) |ex| return ex;
+            }
+        } else {
+            if (self.cuts.get(key)) |ex| return ex;
+        }
+
+        const same_sheet = ((va & 1) == (vb & 1));
+        var p: Vec3d = undefined;
+        var have_p = false;
+        if (for_rim) {
+            if (self.cuts.get(key)) |sheet_idx| {
+                p = self.brep.vertices.items[sheet_idx];
+                have_p = true;
+            }
+        }
+
+        const a_in = (self.bv[va] <= 0.0);
+        const pin = if (a_in) self.p_pos[va] else self.p_pos[vb];
+        const pout = if (a_in) self.p_pos[vb] else self.p_pos[va];
+        const edge_len = @max(1e-12 * self.cd, pout.sub(pin).length());
+
+        if (!have_p) {
+            var t0: f64 = 0.0;
+            var t1: f64 = 1.0;
+            for (0..16) |_| {
+                const tm = 0.5 * (t0 + t1);
+                const pm = pin.add(pout.sub(pin).scale(tm));
+                if (evalClipEff(self.c_opt, self.d_min, self.d_max, pm) <= 0.0) {
+                    t0 = tm;
+                } else {
+                    t1 = tm;
+                }
+            }
+            p = pin.add(pout.sub(pin).scale(0.5 * (t0 + t1)));
+            const p_bisect = p;
+
+            if (same_sheet) {
+                const sign: f64 = if ((va & 1) == 0) 1.0 else -1.0;
+                const max_step = 0.35 * edge_len;
+                for (0..4) |_| {
+                    var gg: [3]f64 = undefined;
+                    const gv = self.g_e.evalGrad3(p.x, p.y, p.z, &gg);
+                    const ht = evalHalfThickAndGrad(self.h_e, self.eps_opt, p);
+                    const f1 = gv - sign * ht.h_eff;
+                    const g1 = Vec3d.init(gg[0], gg[1], gg[2]).sub(ht.grad.scale(sign));
+
+                    const bg = evalClipEffGrad(self.c_opt, self.d_min, self.d_max, p, 1e-5 * self.cd);
+                    const g2 = bg.grad;
+                    const m11 = g1.normSq();
+                    const m12 = g1.dot(g2);
+                    const m22 = g2.normSq();
+                    const det = m11 * m22 - m12 * m12;
+                    if (!(m11 > 1e-24) or !(m22 > 1e-24) or !(det > 1e-16 * m11 * m22)) break;
+
+                    const a1 = (m22 * (-f1) - m12 * (-bg.val)) / det;
+                    const a2 = (-m12 * (-f1) + m11 * (-bg.val)) / det;
+                    var dp = g1.scale(a1).add(g2.scale(a2));
+                    const dp_len = dp.length();
+                    if (!std.math.isFinite(dp_len)) break;
+                    if (dp_len > max_step) dp = dp.scale(max_step / dp_len);
+                    const cand_p = p.add(dp);
+                    if (cand_p.sub(p_bisect).length() > 0.75 * self.cd) break;
+                    p = cand_p;
+                }
+                for (0..3) |_| {
+                    const bg = evalClipEffGrad(self.c_opt, self.d_min, self.d_max, p, 1e-5 * self.cd);
+                    if (bg.val <= 1e-6 * @min(self.cd, edge_len)) break;
+                    const g2 = bg.grad.normSq();
+                    if (!(g2 > 1e-24)) break;
+                    var push = bg.grad.scale(-bg.val / g2);
+                    if (push.length() > 0.75 * self.cd) push = push.scale((0.75 * self.cd) / push.length());
+                    p = p.add(push);
+                }
+            }
+        }
+
+        var nrm = self.p_nrm[va].add(self.p_nrm[vb]);
+        if (!for_rim and same_sheet) {
+            const sign: f64 = if ((va & 1) == 0) 1.0 else -1.0;
+            var gf: [3]f64 = undefined;
+            _ = self.g_e.evalGrad3(p.x, p.y, p.z, &gf);
+            const gfv = Vec3d.init(gf[0], gf[1], gf[2]).scale(sign);
+            if (gfv.normSq() > 1e-24) nrm = gfv;
+        } else {
+            const bg = evalClipEffGrad(self.c_opt, self.d_min, self.d_max, p, 1e-5 * self.cd);
+            if (bg.grad.normSq() > 1e-24) nrm = bg.grad;
+        }
+
+        if (nrm.normSq() > 1e-24) {
+            nrm = nrm.normalize();
+        } else {
+            nrm = Vec3d.init(0.0, 0.0, 1.0);
+        }
+
+        const idx: u32 = @intCast(self.brep.vertices.items.len);
+        try self.brep.vertices.append(self.alloc, p);
+        try self.brep.normals.append(self.alloc, nrm);
+        if (self.is_sbnd) |sb| try sb.append(self.alloc, same_sheet and !for_rim);
+        if (for_rim) {
+            if (self.rim_cuts) |rc| try rc.put(key, idx);
+        } else {
+            try self.cuts.put(key, idx);
+        }
+        return idx;
+    }
+
+    fn emitTri(self: *PrismClipContext, v0: u32, v1: u32, v2: u32, tid: surface_brep.TopoId) !void {
+        if (v0 == v1 or v1 == v2 or v2 == v0) return;
+        try self.brep.indices.appendSlice(self.alloc, &[_]u32{ v0, v1, v2 });
+        try self.brep.triangle_to_topo_id.append(self.alloc, tid);
+    }
+
+    fn clipSheetTri(self: *PrismClipContext, va: u32, vb: u32, vc: u32, tid: surface_brep.TopoId) !void {
+        const ina = (self.bv[va] <= 0.0);
+        const inb = (self.bv[vb] <= 0.0);
+        const inc = (self.bv[vc] <= 0.0);
+        const in_cnt: usize = @as(usize, @intFromBool(ina)) + @as(usize, @intFromBool(inb)) + @as(usize, @intFromBool(inc));
+
+        if (in_cnt == 0) {
+            return;
+        } else if (in_cnt == 3) {
+            try self.emitTri(try self.mapInside(va), try self.mapInside(vb), try self.mapInside(vc), tid);
+        } else if (in_cnt == 1) {
+            const rot: [3]u32 = if (ina) .{ va, vb, vc } else if (inb) .{ vb, vc, va } else .{ vc, va, vb };
+            try self.emitTri(try self.mapInside(rot[0]), try self.cutEdge(rot[0], rot[1], false), try self.cutEdge(rot[0], rot[2], false), tid);
+        } else {
+            const rot: [3]u32 = if (!inc) .{ va, vb, vc } else if (!ina) .{ vb, vc, va } else .{ vc, va, vb };
+            const m0 = try self.mapInside(rot[0]);
+            const m1 = try self.mapInside(rot[1]);
+            const c12 = try self.cutEdge(rot[1], rot[2], false);
+            const c02 = try self.cutEdge(rot[0], rot[2], false);
+            try self.emitTri(m0, m1, c12, tid);
+            try self.emitTri(m0, c12, c02, tid);
+        }
+    }
+
+    fn clipTetCap(self: *PrismClipContext, q: [4]u32, tid: surface_brep.TopoId) !void {
+        var in_arr: [4]u8 = undefined;
+        var out_arr: [4]u8 = undefined;
+        var in_n: usize = 0;
+        var out_n: usize = 0;
+        for (0..4) |k| {
+            if (self.bv[q[k]] <= 0.0) {
+                in_arr[in_n] = @intCast(k);
+                in_n += 1;
+            } else {
+                out_arr[out_n] = @intCast(k);
+                out_n += 1;
+            }
+        }
+        if (in_n == 0 or in_n == 4) return;
+        const split_rim = (self.rim_cuts != null);
+
+        if (in_n == 1) {
+            const ki = in_arr[0];
+            const o0 = out_arr[0];
+            var o1 = out_arr[1];
+            var o2 = out_arr[2];
+            if ((ki % 2) == 1) {
+                const tmp = o1;
+                o1 = o2;
+                o2 = tmp;
+            }
+            const c0 = try self.cutEdge(q[ki], q[o0], split_rim);
+            const c1 = try self.cutEdge(q[ki], q[o1], split_rim);
+            const c2 = try self.cutEdge(q[ki], q[o2], split_rim);
+            try self.emitTri(c0, c1, c2, tid);
+        } else if (in_n == 3) {
+            const ko = out_arr[0];
+            const in0 = in_arr[0];
+            var in1 = in_arr[1];
+            var in2 = in_arr[2];
+            if (((3 - ko) % 2) == 1) {
+                const tmp = in1;
+                in1 = in2;
+                in2 = tmp;
+            }
+            const c0 = try self.cutEdge(q[in0], q[ko], split_rim);
+            const c1 = try self.cutEdge(q[in1], q[ko], split_rim);
+            const c2 = try self.cutEdge(q[in2], q[ko], split_rim);
+            try self.emitTri(c0, c1, c2, tid);
+        } else {
+            const ka = in_arr[0];
+            const kb = in_arr[1];
+            var kc = out_arr[0];
+            var kd = out_arr[1];
+            const inv: usize = @as(usize, @intFromBool(ka > kc)) +
+                @as(usize, @intFromBool(ka > kd)) +
+                @as(usize, @intFromBool(kb > kc)) +
+                @as(usize, @intFromBool(kb > kd));
+            if ((inv % 2) == 1) {
+                const tmp = kc;
+                kc = kd;
+                kd = tmp;
+            }
+            const cAC = try self.cutEdge(q[ka], q[kc], split_rim);
+            const cAD = try self.cutEdge(q[ka], q[kd], split_rim);
+            const cBD = try self.cutEdge(q[kb], q[kd], split_rim);
+            const cBC = try self.cutEdge(q[kb], q[kc], split_rim);
+            try self.emitTri(cAC, cAD, cBD, tid);
+            try self.emitTri(cAC, cBD, cBC, tid);
+        }
+    }
+
+    fn clipPrism(self: *PrismClipContext, va: u32, vb: u32, vc: u32, sheet_tid: surface_brep.TopoId, rim_tid: surface_brep.TopoId) !void {
+        if (va == vb or vb == vc or vc == va) return;
+        const p_ids = [6]u32{ 2 * va, 2 * vb, 2 * vc, 2 * va + 1, 2 * vb + 1, 2 * vc + 1 };
+        var in_cnt: usize = 0;
+        for (p_ids) |pk| {
+            if (self.bv[pk] <= 0.0) in_cnt += 1;
+        }
+        if (in_cnt == 0) return;
+
+        if (in_cnt == 6) {
+            const tp0 = try self.mapInside(2 * va);
+            const tp1 = try self.mapInside(2 * vb);
+            const tp2 = try self.mapInside(2 * vc);
+            try self.emitTri(tp0, tp1, tp2, sheet_tid);
+
+            const bt0 = try self.mapInside(2 * va + 1);
+            const bt1 = try self.mapInside(2 * vb + 1);
+            const bt2 = try self.mapInside(2 * vc + 1);
+            try self.emitTri(bt0, bt2, bt1, sheet_tid);
+            return;
+        }
+
+        try self.clipSheetTri(2 * va, 2 * vb, 2 * vc, sheet_tid);
+        try self.clipSheetTri(2 * va + 1, 2 * vc + 1, 2 * vb + 1, sheet_tid);
+
+        const r: [3]u32 = if (va < vb and va < vc) .{ va, vb, vc } else if (vb < vc) .{ vb, vc, va } else .{ vc, va, vb };
+        const b0 = 2 * r[0] + 1;
+        const b1 = 2 * r[1] + 1;
+        const b2 = 2 * r[2] + 1;
+        const t0 = 2 * r[0];
+        const t1 = 2 * r[1];
+        const t2 = 2 * r[2];
+
+        const tets: [3][4]u32 = if (r[1] < r[2])
+            .{ .{ b0, b1, b2, t2 }, .{ b0, b1, t2, t1 }, .{ b0, t1, t2, t0 } }
+        else
+            .{ .{ b0, b1, b2, t1 }, .{ b0, t1, b2, t2 }, .{ b0, t1, t2, t0 } };
+
+        for (tets) |tet| {
+            try self.clipTetCap(tet, rim_tid);
+        }
+    }
+};
+
+const PeriodicPeriod = struct {
+    px: f64,
+    py: f64,
+    pz: f64,
+};
+
+fn detectPeriodicField(g_expr: *const autodiff.Expression, b_min: Vec3d, b_max: Vec3d) ?PeriodicPeriod {
+    const SymVal = union(enum) {
+        constant: f64,
+        affine: struct { axis: u2, scale: f64 },
+        other: void,
+    };
+    var stack: [256]SymVal = undefined;
+    var sp: usize = 0;
+    var min_w = [3]f64{ std.math.inf(f64), std.math.inf(f64), std.math.inf(f64) };
+
+    for (g_expr.instructions) |inst| {
+        const arity = inst.inputArity();
+        if (sp < arity) return null;
+        switch (inst) {
+            .Const => |c| {
+                if (sp >= stack.len) return null;
+                stack[sp] = .{ .constant = c };
+                sp += 1;
+            },
+            .Var => |vi| {
+                if (sp >= stack.len) return null;
+                stack[sp] = if (vi <= 2) .{ .affine = .{ .axis = @intCast(vi), .scale = 1.0 } } else .other;
+                sp += 1;
+            },
+            .Add => {
+                const b = stack[sp - 1];
+                const a = stack[sp - 2];
+                sp -= 2;
+                var res: SymVal = .other;
+                if (a == .constant and b == .constant) {
+                    res = .{ .constant = a.constant + b.constant };
+                } else if (a == .constant and b == .affine) {
+                    res = b;
+                } else if (b == .constant and a == .affine) {
+                    res = a;
+                } else if (a == .affine and b == .affine and a.affine.axis == b.affine.axis) {
+                    res = .{ .affine = .{ .axis = a.affine.axis, .scale = a.affine.scale + b.affine.scale } };
+                }
+                stack[sp] = res;
+                sp += 1;
+            },
+            .Sub => {
+                const b = stack[sp - 1];
+                const a = stack[sp - 2];
+                sp -= 2;
+                var res: SymVal = .other;
+                if (a == .constant and b == .constant) {
+                    res = .{ .constant = a.constant - b.constant };
+                } else if (a == .constant and b == .affine) {
+                    res = .{ .affine = .{ .axis = b.affine.axis, .scale = -b.affine.scale } };
+                } else if (b == .constant and a == .affine) {
+                    res = a;
+                } else if (a == .affine and b == .affine and a.affine.axis == b.affine.axis) {
+                    res = .{ .affine = .{ .axis = a.affine.axis, .scale = a.affine.scale - b.affine.scale } };
+                }
+                stack[sp] = res;
+                sp += 1;
+            },
+            .Mul => {
+                const b = stack[sp - 1];
+                const a = stack[sp - 2];
+                sp -= 2;
+                var res: SymVal = .other;
+                if (a == .constant and b == .constant) {
+                    res = .{ .constant = a.constant * b.constant };
+                } else if (a == .constant and b == .affine) {
+                    res = .{ .affine = .{ .axis = b.affine.axis, .scale = a.constant * b.affine.scale } };
+                } else if (b == .constant and a == .affine) {
+                    res = .{ .affine = .{ .axis = a.affine.axis, .scale = b.constant * a.affine.scale } };
+                }
+                stack[sp] = res;
+                sp += 1;
+            },
+            .Div => {
+                const b = stack[sp - 1];
+                const a = stack[sp - 2];
+                sp -= 2;
+                var res: SymVal = .other;
+                if (a == .constant and b == .constant and @abs(b.constant) > 1e-18) {
+                    res = .{ .constant = a.constant / b.constant };
+                } else if (a == .affine and b == .constant and @abs(b.constant) > 1e-18) {
+                    res = .{ .affine = .{ .axis = a.affine.axis, .scale = a.affine.scale / b.constant } };
+                }
+                stack[sp] = res;
+                sp += 1;
+            },
+            .Sin, .Cos => {
+                const a = stack[sp - 1];
+                sp -= 1;
+                if (a == .affine and @abs(a.affine.scale) > 1e-9 and std.math.isFinite(a.affine.scale)) {
+                    min_w[a.affine.axis] = @min(min_w[a.affine.axis], @abs(a.affine.scale));
+                }
+                stack[sp] = .other;
+                sp += 1;
+            },
+            .FoldTri => {
+                const per = stack[sp - 1];
+                const a = stack[sp - 2];
+                sp -= 2;
+                if (per == .constant and a == .affine and @abs(per.constant) > 1e-9 and @abs(a.affine.scale) > 1e-9) {
+                    const p_ax = @abs(per.constant) / @abs(a.affine.scale);
+                    const w_eq = (2.0 * std.math.pi) / p_ax;
+                    min_w[a.affine.axis] = @min(min_w[a.affine.axis], w_eq);
+                }
+                stack[sp] = .other;
+                sp += 1;
+            },
+            else => {
+                sp -= arity;
+                if (sp >= stack.len) return null;
+                stack[sp] = .other;
+                sp += 1;
+            },
+        }
+    }
+
+    for (min_w) |w| {
+        if (!std.math.isFinite(w) or !(w > 1e-9)) return null;
+    }
+
+    const px = (2.0 * std.math.pi) / min_w[0];
+    const py = (2.0 * std.math.pi) / min_w[1];
+    const pz = (2.0 * std.math.pi) / min_w[2];
+    const span_x = @max(1e-12, b_max.x - b_min.x);
+    const span_y = @max(1e-12, b_max.y - b_min.y);
+    const span_z = @max(1e-12, b_max.z - b_min.z);
+    if (@max(span_x / px, @max(span_y / py, span_z / pz)) < 1.75) return null;
+
+    // Numerically verify exact translation invariance along all 3 period vectors on 32 interior points
+    var idx_p: usize = 0;
+    while (idx_p < 32) : (idx_p += 1) {
+        const fx = @as(f64, @floatFromInt((idx_p * 7 + 3) % 32)) / 32.0;
+        const fy = @as(f64, @floatFromInt((idx_p * 13 + 5) % 32)) / 32.0;
+        const fz = @as(f64, @floatFromInt((idx_p * 19 + 11) % 32)) / 32.0;
+        const p = Vec3d.init(b_min.x + fx * span_x, b_min.y + fy * span_y, b_min.z + fz * span_z);
+        const g0 = g_expr.evalScalar(&[3]f64{ p.x, p.y, p.z });
+        if (!std.math.isFinite(g0)) return null;
+        const tol = 1e-7 * @max(1.0, @abs(g0));
+        if (@abs(g_expr.evalScalar(&[3]f64{ p.x + px, p.y, p.z }) - g0) > tol) return null;
+        if (@abs(g_expr.evalScalar(&[3]f64{ p.x, p.y + py, p.z }) - g0) > tol) return null;
+        if (@abs(g_expr.evalScalar(&[3]f64{ p.x, p.y, p.z + pz }) - g0) > tol) return null;
+    }
+
+    return .{ .px = px, .py = py, .pz = pz };
+}
+
+const UnitMedialVert = struct {
+    pos: Vec3d,
+    nrm: Vec3d,
+    inv_glen: f64,
+};
+
+const UnitMedialTri = struct {
+    v: [3]u32,
+    s: [3][3]i8,
+};
+
+const PeriodicMedialCell = struct {
+    verts: std.ArrayList(UnitMedialVert) = .empty,
+    tris: std.ArrayList(UnitMedialTri) = .empty,
+    unit_area_over_g: f64 = 0.0,
+    unit_z_moment_over_g: f64 = 0.0,
+    px: f64,
+    py: f64,
+    pz: f64,
+    n_u: usize,
+    alloc: std.mem.Allocator,
+
+    fn deinit(self: *PeriodicMedialCell) void {
+        self.verts.deinit(self.alloc);
+        self.tris.deinit(self.alloc);
+    }
+};
+
+fn extractPeriodicMedialCell(
+    g_expr: *const autodiff.Expression,
+    per: PeriodicPeriod,
+    n_u: usize,
+    qef_reg: f64,
+    alloc: std.mem.Allocator,
+) !PeriodicMedialCell {
+    var cell = PeriodicMedialCell{
+        .px = per.px,
+        .py = per.py,
+        .pz = per.pz,
+        .n_u = n_u,
+        .alloc = alloc,
+    };
+    errdefer cell.deinit();
+
+    const dux = per.px / @as(f64, @floatFromInt(n_u));
+    const duy = per.py / @as(f64, @floatFromInt(n_u));
+    const duz = per.pz / @as(f64, @floatFromInt(n_u));
+    const cd = @max(1e-12, @sqrt(dux * dux + duy * duy + duz * duz));
+    const cd2 = cd * cd;
+
+    const total_corners = n_u * n_u * n_u;
+    const corner_vals = try alloc.alloc(f64, total_corners);
+    defer alloc.free(corner_vals);
+
+    var ci: usize = 0;
+    while (ci < total_corners) {
+        const cnt = @min(4, total_corners - ci);
+        var xs = [4]f64{ 0, 0, 0, 0 };
+        var ys = [4]f64{ 0, 0, 0, 0 };
+        var zs = [4]f64{ 0, 0, 0, 0 };
+        for (0..cnt) |j| {
+            const idx = ci + j;
+            const iz = idx % n_u;
+            const iy = (idx / n_u) % n_u;
+            const ix = idx / (n_u * n_u);
+            xs[j] = @as(f64, @floatFromInt(ix)) * dux;
+            ys[j] = @as(f64, @floatFromInt(iy)) * duy;
+            zs[j] = @as(f64, @floatFromInt(iz)) * duz;
+        }
+        const res: [4]f64 = g_expr.evalScalarBatch4(
+            @Vector(4, f64){ xs[0], xs[1], xs[2], xs[3] },
+            @Vector(4, f64){ ys[0], ys[1], ys[2], ys[3] },
+            @Vector(4, f64){ zs[0], zs[1], zs[2], zs[3] },
+        );
+        for (0..cnt) |j| corner_vals[ci + j] = res[j];
+        ci += cnt;
+    }
+
+    const EdgeCross = struct { valid: bool = false, pos: Vec3d = Vec3d.zero(), nrm: Vec3d = Vec3d.zero() };
+    const edge_cross = try alloc.alloc(EdgeCross, total_corners * 3);
+    defer alloc.free(edge_cross);
+    @memset(edge_cross, EdgeCross{});
+
+    // Up to 4 manifold components per cell, plus packed component map for corners 0..7
+    const cell_comp_vert = try alloc.alloc(u32, total_corners * 4);
+    defer alloc.free(cell_comp_vert);
+    @memset(cell_comp_vert, std.math.maxInt(u32));
+    const cell_packed_comp = try alloc.alloc(u32, total_corners);
+    defer alloc.free(cell_packed_comp);
+    @memset(cell_packed_comp, 0);
+
+    const edges = [12][2]usize{
+        .{ 0, 1 }, .{ 2, 3 }, .{ 4, 5 }, .{ 6, 7 },
+        .{ 0, 2 }, .{ 1, 3 }, .{ 4, 6 }, .{ 5, 7 },
+        .{ 0, 4 }, .{ 1, 5 }, .{ 2, 6 }, .{ 3, 7 },
+    };
+    const axis_dirs = [3]Vec3d{
+        Vec3d.init(dux, 0.0, 0.0),
+        Vec3d.init(0.0, duy, 0.0),
+        Vec3d.init(0.0, 0.0, duz),
+    };
+
+    const stop_f = 1e-6 * cd;
+    for (0..n_u) |ix| {
+        for (0..n_u) |iy| {
+            for (0..n_u) |iz| {
+                const cell_idx = (ix * n_u + iy) * n_u + iz;
+                const c_coords = [8][3]usize{
+                    .{ ix, iy, iz },
+                    .{ ix + 1, iy, iz },
+                    .{ ix, iy + 1, iz },
+                    .{ ix + 1, iy + 1, iz },
+                    .{ ix, iy, iz + 1 },
+                    .{ ix + 1, iy, iz + 1 },
+                    .{ ix, iy + 1, iz + 1 },
+                    .{ ix + 1, iy + 1, iz + 1 },
+                };
+                var c_vals: [8]f64 = undefined;
+                var any_pos = false;
+                var any_neg = false;
+                for (0..8) |k| {
+                    const wx = c_coords[k][0] % n_u;
+                    const wy = c_coords[k][1] % n_u;
+                    const wz = c_coords[k][2] % n_u;
+                    const v = corner_vals[(wx * n_u + wy) * n_u + wz];
+                    c_vals[k] = v;
+                    if (v > 0.0) any_pos = true else any_neg = true;
+                }
+                if (!(any_pos and any_neg)) continue;
+
+                var comp_of_corner = [8]u3{ 0, 0, 0, 0, 0, 0, 0, 0 };
+                var visited = [8]bool{ false, false, false, false, false, false, false, false };
+                var comp_count: u3 = 0;
+                for (0..8) |start_k| {
+                    if (c_vals[start_k] <= 0.0 and !visited[start_k] and comp_count < 4) {
+                        var stack: [8]usize = undefined;
+                        var sp: usize = 0;
+                        stack[sp] = start_k;
+                        sp += 1;
+                        visited[start_k] = true;
+                        comp_of_corner[start_k] = comp_count;
+                        while (sp > 0) {
+                            sp -= 1;
+                            const cur = stack[sp];
+                            for (edges) |e| {
+                                const nb: ?usize = if (e[0] == cur) e[1] else if (e[1] == cur) e[0] else null;
+                                if (nb) |n_idx| {
+                                    if (c_vals[n_idx] <= 0.0 and !visited[n_idx]) {
+                                        visited[n_idx] = true;
+                                        comp_of_corner[n_idx] = comp_count;
+                                        stack[sp] = n_idx;
+                                        sp += 1;
+                                    }
+                                }
+                            }
+                        }
+                        comp_count += 1;
+                    }
+                }
+                if (comp_count == 0) continue;
+
+                var packed_c: u32 = 0;
+                for (0..8) |k| packed_c |= @as(u32, comp_of_corner[k]) << @as(u5, @intCast(k * 3));
+                cell_packed_comp[cell_idx] = packed_c;
+
+                const cell_min = Vec3d.init(@as(f64, @floatFromInt(ix)) * dux, @as(f64, @floatFromInt(iy)) * duy, @as(f64, @floatFromInt(iz)) * duz);
+                const cell_max = Vec3d.init(@as(f64, @floatFromInt(ix + 1)) * dux, @as(f64, @floatFromInt(iy + 1)) * duy, @as(f64, @floatFromInt(iz + 1)) * duz);
+
+                for (0..comp_count) |comp_i| {
+                    var edge_pts: [12]Vec3d = undefined;
+                    var edge_nrms: [12]Vec3d = undefined;
+                    var crossing_count: usize = 0;
+
+                    for (edges, 0..) |e, ei| {
+                        const fa = c_vals[e[0]];
+                        const fb = c_vals[e[1]];
+                        if (!((fa <= 0.0 and fb > 0.0) or (fa > 0.0 and fb <= 0.0))) continue;
+                        const neg_corner = if (fa <= 0.0) e[0] else e[1];
+                        if (comp_of_corner[neg_corner] != @as(u3, @intCast(comp_i))) continue;
+
+                        const axis: usize = ei / 4;
+                        const cc0 = c_coords[e[0]];
+                        const wx = cc0[0] % n_u;
+                        const wy = cc0[1] % n_u;
+                        const wz = cc0[2] % n_u;
+                        const e_slot = ((wx * n_u + wy) * n_u + wz) * 3 + axis;
+
+                        if (!edge_cross[e_slot].valid) {
+                            const pa = Vec3d.init(@as(f64, @floatFromInt(wx)) * dux, @as(f64, @floatFromInt(wy)) * duy, @as(f64, @floatFromInt(wz)) * duz);
+                            const pb = pa.add(axis_dirs[axis]);
+                            var lo_p = pa;
+                            var hi_p = pb;
+                            var lo_f = fa;
+                            var hi_f = fb;
+                            var pk = pa.add(pb).scale(0.5);
+                            if (@abs(fa) < 1e-12 * cd) {
+                                pk = pa;
+                            } else if (@abs(fb) < 1e-12 * cd) {
+                                pk = pb;
+                            } else {
+                                for (0..4) |iter| {
+                                    const denom = hi_f - lo_f;
+                                    var t: f64 = if (@abs(denom) > 1e-15) -lo_f / denom else 0.5;
+                                    if (t <= 0.002 or t >= 0.998 or (iter % 4 == 3)) t = 0.5;
+                                    const mid_p = Vec3d.init(
+                                        lo_p.x + t * (hi_p.x - lo_p.x),
+                                        lo_p.y + t * (hi_p.y - lo_p.y),
+                                        lo_p.z + t * (hi_p.z - lo_p.z),
+                                    );
+                                    const mid_f = g_expr.evalScalar(&[3]f64{ mid_p.x, mid_p.y, mid_p.z });
+                                    pk = mid_p;
+                                    if (@abs(mid_f) < stop_f or hi_p.sub(lo_p).normSq() < 1e-16 * cd2) break;
+                                    if ((lo_f <= 0.0 and mid_f <= 0.0) or (lo_f > 0.0 and mid_f > 0.0)) {
+                                        lo_p = mid_p;
+                                        lo_f = mid_f;
+                                    } else {
+                                        hi_p = mid_p;
+                                        hi_f = mid_f;
+                                    }
+                                }
+                            }
+                            var gg: [3]f64 = undefined;
+                            _ = g_expr.evalGrad3(pk.x, pk.y, pk.z, &gg);
+                            var gv = Vec3d.init(gg[0], gg[1], gg[2]);
+                            if (gv.normSq() < 1e-24) {
+                                const nudge = pb.sub(pa).scale(1e-4);
+                                var g1: [3]f64 = undefined;
+                                var g2: [3]f64 = undefined;
+                                _ = g_expr.evalGrad3(pk.x + nudge.x, pk.y + nudge.y, pk.z + nudge.z, &g1);
+                                _ = g_expr.evalGrad3(pk.x - nudge.x, pk.y - nudge.y, pk.z - nudge.z, &g2);
+                                gv = Vec3d.init(g1[0] + g2[0], g1[1] + g2[1], g1[2] + g2[2]);
+                            }
+                            if (gv.normSq() < 1e-24) return error.DegenerateGradient;
+                            edge_cross[e_slot] = .{ .valid = true, .pos = pk, .nrm = gv.normalize() };
+                        }
+
+                        const off = Vec3d.init(
+                            if (cc0[0] == n_u) per.px else 0.0,
+                            if (cc0[1] == n_u) per.py else 0.0,
+                            if (cc0[2] == n_u) per.pz else 0.0,
+                        );
+                        edge_pts[crossing_count] = edge_cross[e_slot].pos.add(off);
+                        edge_nrms[crossing_count] = edge_cross[e_slot].nrm;
+                        crossing_count += 1;
+                    }
+                    if (crossing_count == 0) continue;
+
+                    var mass_pt = Vec3d.zero();
+                    var avg_nrm = Vec3d.zero();
+                    for (0..crossing_count) |k| {
+                        mass_pt = mass_pt.add(edge_pts[k]);
+                        avg_nrm = avg_nrm.add(edge_nrms[k]);
+                    }
+                    mass_pt = mass_pt.scale(1.0 / @as(f64, @floatFromInt(crossing_count)));
+                    avg_nrm = avg_nrm.normalize();
+
+                    var A = [9]f64{ 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+                    var rhs = [3]f64{ 0, 0, 0 };
+                    for (0..crossing_count) |k| {
+                        const nk = edge_nrms[k];
+                        const d = nk.dot(edge_pts[k].sub(mass_pt));
+                        A[0] += nk.x * nk.x;
+                        A[1] += nk.x * nk.y;
+                        A[2] += nk.x * nk.z;
+                        A[3] += nk.y * nk.x;
+                        A[4] += nk.y * nk.y;
+                        A[5] += nk.y * nk.z;
+                        A[6] += nk.z * nk.x;
+                        A[7] += nk.z * nk.y;
+                        A[8] += nk.z * nk.z;
+                        rhs[0] += d * nk.x;
+                        rhs[1] += d * nk.y;
+                        rhs[2] += d * nk.z;
+                    }
+                    var u_sol = [3]f64{ 0, 0, 0 };
+                    const qef_rank = solveQefSvd3x3(&A, &rhs, config.qef_svd_tol, qef_reg, &u_sol);
+                    const m_fac: f64 = if (qef_rank >= 2) config.qef_crease_trust_margin else config.qef_smooth_trust_margin;
+                    const margin = Vec3d.init(m_fac * dux, m_fac * duy, m_fac * duz);
+                    const clamp_min = cell_min.sub(margin);
+                    const clamp_max = cell_max.add(margin);
+
+                    var dual_v = clipRayToBox(mass_pt, Vec3d.init(u_sol[0], u_sol[1], u_sol[2]), clamp_min, clamp_max);
+                    dual_v = Vec3d.init(
+                        std.math.clamp(dual_v.x, clamp_min.x, clamp_max.x),
+                        std.math.clamp(dual_v.y, clamp_min.y, clamp_max.y),
+                        std.math.clamp(dual_v.z, clamp_min.z, clamp_max.z),
+                    );
+
+                    var cur_f = g_expr.evalScalar(&[3]f64{ dual_v.x, dual_v.y, dual_v.z });
+                    const max_step = 0.35 * @max(dux, @max(duy, duz));
+                    if (@abs(cur_f) >= 1e-5 * cd) {
+                        for (0..3) |_| {
+                            if (@abs(cur_f) < 1e-6 * cd) break;
+                            var g_step: [3]f64 = undefined;
+                            _ = g_expr.evalGrad3(dual_v.x, dual_v.y, dual_v.z, &g_step);
+                            const g_sq = g_step[0] * g_step[0] + g_step[1] * g_step[1] + g_step[2] * g_step[2];
+                            if (g_sq < 1e-18 or std.math.isNan(g_sq)) break;
+                            var alpha = cur_f / g_sq;
+                            const step_len = @abs(alpha) * @sqrt(g_sq);
+                            if (step_len > max_step) alpha *= (max_step / step_len);
+                            var next_v = dual_v.sub(Vec3d.init(alpha * g_step[0], alpha * g_step[1], alpha * g_step[2]));
+                            next_v = Vec3d.init(
+                                std.math.clamp(next_v.x, clamp_min.x, clamp_max.x),
+                                std.math.clamp(next_v.y, clamp_min.y, clamp_max.y),
+                                std.math.clamp(next_v.z, clamp_min.z, clamp_max.z),
+                            );
+                            const next_f = g_expr.evalScalar(&[3]f64{ next_v.x, next_v.y, next_v.z });
+                            if (@abs(next_f) <= @abs(cur_f) + 1e-7 * @max(cd, 1e-9)) {
+                                dual_v = next_v;
+                                cur_f = next_f;
+                            } else break;
+                        }
+                    }
+
+                    var gf: [3]f64 = undefined;
+                    _ = g_expr.evalGrad3(dual_v.x, dual_v.y, dual_v.z, &gf);
+                    const gv_fin = Vec3d.init(gf[0], gf[1], gf[2]);
+                    const gn_fin = gv_fin.length();
+                    const fin_nrm = if (gn_fin > 1e-12 and std.math.isFinite(gn_fin)) gv_fin.scale(1.0 / gn_fin) else avg_nrm;
+                    const inv_gl = if (gn_fin > 1e-12 and std.math.isFinite(gn_fin)) 1.0 / gn_fin else 1.0;
+
+                    const v_idx: u32 = @intCast(cell.verts.items.len);
+                    try cell.verts.append(alloc, .{ .pos = dual_v, .nrm = fin_nrm, .inv_glen = inv_gl });
+                    cell_comp_vert[cell_idx * 4 + comp_i] = v_idx;
+                }
+            }
+        }
+    }
+
+    const VertexRef = struct { v: u32, sx: i8, sy: i8, sz: i8 };
+    const lookupVert = struct {
+        fn get(
+            cx: usize,
+            cy: usize,
+            cz: usize,
+            sx: i8,
+            sy: i8,
+            sz: i8,
+            local_neg: usize,
+            nu: usize,
+            ccv: []const u32,
+            cpc: []const u32,
+        ) ?VertexRef {
+            const c_slot = (cx * nu + cy) * nu + cz;
+            const comp: usize = @intCast((cpc[c_slot] >> @as(u5, @intCast(local_neg * 3))) & 0x7);
+            if (comp >= 4) return null;
+            const v = ccv[c_slot * 4 + comp];
+            if (v == std.math.maxInt(u32)) return null;
+            return .{ .v = v, .sx = sx, .sy = sy, .sz = sz };
+        }
+    }.get;
+
+    const emitQuadCell = struct {
+        fn emit(c_out: *PeriodicMedialCell, r0: VertexRef, r1: VertexRef, r2: VertexRef, r3: VertexRef, flip: bool) !void {
+            const refs = if (flip) [4]VertexRef{ r0, r3, r2, r1 } else [4]VertexRef{ r0, r1, r2, r3 };
+            const posOf = struct {
+                fn p(c: *const PeriodicMedialCell, r: VertexRef) Vec3d {
+                    return c.verts.items[r.v].pos.add(Vec3d.init(
+                        @as(f64, @floatFromInt(r.sx)) * c.px,
+                        @as(f64, @floatFromInt(r.sy)) * c.py,
+                        @as(f64, @floatFromInt(r.sz)) * c.pz,
+                    ));
+                }
+            }.p;
+            const p0 = posOf(c_out, refs[0]);
+            const p1 = posOf(c_out, refs[1]);
+            const p2 = posOf(c_out, refs[2]);
+            const p3 = posOf(c_out, refs[3]);
+
+            const nA1 = (p1.sub(p0)).cross(p2.sub(p0));
+            const nA2 = (p2.sub(p0)).cross(p3.sub(p0));
+            const cosA = if (nA1.length() > 1e-12 and nA2.length() > 1e-12) nA1.dot(nA2) / (nA1.length() * nA2.length()) else nA1.dot(nA2);
+            const nB1 = (p1.sub(p0)).cross(p3.sub(p0));
+            const nB2 = (p2.sub(p1)).cross(p3.sub(p1));
+            const cosB = if (nB1.length() > 1e-12 and nB2.length() > 1e-12) nB1.dot(nB2) / (nB1.length() * nB2.length()) else nB1.dot(nB2);
+
+            const choose_b = if (cosA <= -0.05 and cosB > 0.0)
+                true
+            else if (cosB <= -0.05 and cosA > 0.0)
+                false
+            else blk: {
+                const qA = @min(surface_brep.triQuality3D(p0, p1, p2), surface_brep.triQuality3D(p0, p2, p3));
+                const qB = @min(surface_brep.triQuality3D(p0, p1, p3), surface_brep.triQuality3D(p1, p2, p3));
+                break :blk (qB > qA);
+            };
+
+            if (!choose_b) {
+                try c_out.tris.append(c_out.alloc, .{ .v = .{ refs[0].v, refs[1].v, refs[2].v }, .s = .{ .{ refs[0].sx, refs[0].sy, refs[0].sz }, .{ refs[1].sx, refs[1].sy, refs[1].sz }, .{ refs[2].sx, refs[2].sy, refs[2].sz } } });
+                try c_out.tris.append(c_out.alloc, .{ .v = .{ refs[0].v, refs[2].v, refs[3].v }, .s = .{ .{ refs[0].sx, refs[0].sy, refs[0].sz }, .{ refs[2].sx, refs[2].sy, refs[2].sz }, .{ refs[3].sx, refs[3].sy, refs[3].sz } } });
+            } else {
+                try c_out.tris.append(c_out.alloc, .{ .v = .{ refs[0].v, refs[1].v, refs[3].v }, .s = .{ .{ refs[0].sx, refs[0].sy, refs[0].sz }, .{ refs[1].sx, refs[1].sy, refs[1].sz }, .{ refs[3].sx, refs[3].sy, refs[3].sz } } });
+                try c_out.tris.append(c_out.alloc, .{ .v = .{ refs[1].v, refs[2].v, refs[3].v }, .s = .{ .{ refs[1].sx, refs[1].sy, refs[1].sz }, .{ refs[2].sx, refs[2].sy, refs[2].sz }, .{ refs[3].sx, refs[3].sy, refs[3].sz } } });
+            }
+        }
+    }.emit;
+
+    for (0..n_u) |ix| {
+        for (0..n_u) |iy| {
+            for (0..n_u) |iz| {
+                const f0 = corner_vals[(ix * n_u + iy) * n_u + iz];
+
+                // X-edge -> (ix+1) % n_u
+                const nx1 = (ix + 1) % n_u;
+                const fx = corner_vals[(nx1 * n_u + iy) * n_u + iz];
+                if ((f0 <= 0.0 and fx > 0.0) or (f0 > 0.0 and fx <= 0.0)) {
+                    const neg_x: usize = if (f0 <= 0.0) 0 else 1;
+                    const pym = if (iy == 0) n_u - 1 else iy - 1;
+                    const pzm = if (iz == 0) n_u - 1 else iz - 1;
+                    const sy: i8 = if (iy == 0) -1 else 0;
+                    const sz: i8 = if (iz == 0) -1 else 0;
+                    const r0 = lookupVert(ix, pym, pzm, 0, sy, sz, neg_x + 2 * 1 + 4 * 1, n_u, cell_comp_vert, cell_packed_comp);
+                    const r1 = lookupVert(ix, iy, pzm, 0, 0, sz, neg_x + 2 * 0 + 4 * 1, n_u, cell_comp_vert, cell_packed_comp);
+                    const r2 = lookupVert(ix, iy, iz, 0, 0, 0, neg_x + 2 * 0 + 4 * 0, n_u, cell_comp_vert, cell_packed_comp);
+                    const r3 = lookupVert(ix, pym, iz, 0, sy, 0, neg_x + 2 * 1 + 4 * 0, n_u, cell_comp_vert, cell_packed_comp);
+                    if (r0 != null and r1 != null and r2 != null and r3 != null) {
+                        try emitQuadCell(&cell, r0.?, r1.?, r2.?, r3.?, f0 > 0.0);
+                    }
+                }
+
+                // Y-edge -> (iy+1) % n_u
+                const ny1 = (iy + 1) % n_u;
+                const fy = corner_vals[(ix * n_u + ny1) * n_u + iz];
+                if ((f0 <= 0.0 and fy > 0.0) or (f0 > 0.0 and fy <= 0.0)) {
+                    const neg_y: usize = if (f0 <= 0.0) 0 else 1;
+                    const pxm = if (ix == 0) n_u - 1 else ix - 1;
+                    const pzm = if (iz == 0) n_u - 1 else iz - 1;
+                    const sx: i8 = if (ix == 0) -1 else 0;
+                    const sz: i8 = if (iz == 0) -1 else 0;
+                    const r0 = lookupVert(pxm, iy, pzm, sx, 0, sz, 1 + 2 * neg_y + 4 * 1, n_u, cell_comp_vert, cell_packed_comp);
+                    const r1 = lookupVert(pxm, iy, iz, sx, 0, 0, 1 + 2 * neg_y + 4 * 0, n_u, cell_comp_vert, cell_packed_comp);
+                    const r2 = lookupVert(ix, iy, iz, 0, 0, 0, 0 + 2 * neg_y + 4 * 0, n_u, cell_comp_vert, cell_packed_comp);
+                    const r3 = lookupVert(ix, iy, pzm, 0, 0, sz, 0 + 2 * neg_y + 4 * 1, n_u, cell_comp_vert, cell_packed_comp);
+                    if (r0 != null and r1 != null and r2 != null and r3 != null) {
+                        try emitQuadCell(&cell, r0.?, r1.?, r2.?, r3.?, f0 > 0.0);
+                    }
+                }
+
+                // Z-edge -> (iz+1) % n_u
+                const nz1 = (iz + 1) % n_u;
+                const fz = corner_vals[(ix * n_u + iy) * n_u + nz1];
+                if ((f0 <= 0.0 and fz > 0.0) or (f0 > 0.0 and fz <= 0.0)) {
+                    const neg_z: usize = if (f0 <= 0.0) 0 else 1;
+                    const pxm = if (ix == 0) n_u - 1 else ix - 1;
+                    const pym = if (iy == 0) n_u - 1 else iy - 1;
+                    const sx: i8 = if (ix == 0) -1 else 0;
+                    const sy: i8 = if (iy == 0) -1 else 0;
+                    const r0 = lookupVert(pxm, pym, iz, sx, sy, 0, 1 + 2 * 1 + 4 * neg_z, n_u, cell_comp_vert, cell_packed_comp);
+                    const r1 = lookupVert(ix, pym, iz, 0, sy, 0, 0 + 2 * 1 + 4 * neg_z, n_u, cell_comp_vert, cell_packed_comp);
+                    const r2 = lookupVert(ix, iy, iz, 0, 0, 0, 0 + 2 * 0 + 4 * neg_z, n_u, cell_comp_vert, cell_packed_comp);
+                    const r3 = lookupVert(pxm, iy, iz, sx, 0, 0, 1 + 2 * 0 + 4 * neg_z, n_u, cell_comp_vert, cell_packed_comp);
+                    if (r0 != null and r1 != null and r2 != null and r3 != null) {
+                        try emitQuadCell(&cell, r0.?, r1.?, r2.?, r3.?, f0 > 0.0);
+                    }
+                }
+            }
+        }
+    }
+
+    // Precompute unit-cell integral of 1/||grad g|| dA and linear z-moment for exact O(1) interior volume
+    for (cell.tris.items) |tr| {
+        const p0 = cell.verts.items[tr.v[0]].pos.add(Vec3d.init(@as(f64, @floatFromInt(tr.s[0][0])) * per.px, @as(f64, @floatFromInt(tr.s[0][1])) * per.py, @as(f64, @floatFromInt(tr.s[0][2])) * per.pz));
+        const p1 = cell.verts.items[tr.v[1]].pos.add(Vec3d.init(@as(f64, @floatFromInt(tr.s[1][0])) * per.px, @as(f64, @floatFromInt(tr.s[1][1])) * per.py, @as(f64, @floatFromInt(tr.s[1][2])) * per.pz));
+        const p2 = cell.verts.items[tr.v[2]].pos.add(Vec3d.init(@as(f64, @floatFromInt(tr.s[2][0])) * per.px, @as(f64, @floatFromInt(tr.s[2][1])) * per.py, @as(f64, @floatFromInt(tr.s[2][2])) * per.pz));
+        const area = 0.5 * (p1.sub(p0)).cross(p2.sub(p0)).length();
+        const avg_ig = (cell.verts.items[tr.v[0]].inv_glen + cell.verts.items[tr.v[1]].inv_glen + cell.verts.items[tr.v[2]].inv_glen) / 3.0;
+        const cz = (p0.z + p1.z + p2.z) / 3.0 - 0.5 * per.pz;
+        cell.unit_area_over_g += area * avg_ig;
+        cell.unit_z_moment_over_g += area * avg_ig * cz;
+    }
+
+    return cell;
+}
+
+const CellCoord = [3]i32;
+
+fn classifyCellBox(
+    kx0: i32,
+    kx1: i32,
+    ky0: i32,
+    ky1: i32,
+    kz0: i32,
+    kz1: i32,
+    per: PeriodicPeriod,
+    clip_opt: ?*const autodiff.Expression,
+    b_min: Vec3d,
+    b_max: Vec3d,
+    pad_lo: Vec3d,
+    pad_hi: Vec3d,
+    interior: *std.ArrayList(CellCoord),
+    boundary: *std.ArrayList(CellCoord),
+    alloc: std.mem.Allocator,
+) !void {
+    if (kx0 > kx1 or ky0 > ky1 or kz0 > kz1) return;
+
+    const x0 = @as(f64, @floatFromInt(kx0)) * per.px;
+    const x1 = @as(f64, @floatFromInt(kx1 + 1)) * per.px;
+    const y0 = @as(f64, @floatFromInt(ky0)) * per.py;
+    const y1 = @as(f64, @floatFromInt(ky1 + 1)) * per.py;
+    const z0 = @as(f64, @floatFromInt(kz0)) * per.pz;
+    const z1 = @as(f64, @floatFromInt(kz1 + 1)) * per.pz;
+
+    const ex0 = x0 - pad_lo.x;
+    const ex1 = x1 + pad_hi.x;
+    const ey0 = y0 - pad_lo.y;
+    const ey1 = y1 + pad_hi.y;
+    const ez0 = z0 - pad_lo.z;
+    const ez1 = z1 + pad_hi.z;
+
+    const dx_min = @max(b_min.x - ex1, ex0 - b_max.x);
+    const dy_min = @max(b_min.y - ey1, ey0 - b_max.y);
+    const dz_min = @max(b_min.z - ez1, ez0 - b_max.z);
+    const d_dom_min = @max(dx_min, @max(dy_min, dz_min));
+
+    const dx_max = @max(b_min.x - ex0, ex1 - b_max.x);
+    const dy_max = @max(b_min.y - ey0, ey1 - b_max.y);
+    const dz_max = @max(b_min.z - ez0, ez1 - b_max.z);
+    const d_dom_max = @max(dx_max, @max(dy_max, dz_max));
+
+    var c_min = d_dom_min;
+    var c_max = d_dom_max;
+    if (clip_opt) |ce| {
+        const ivs = [3]Interval{ Interval.init(ex0, ex1), Interval.init(ey0, ey1), Interval.init(ez0, ez1) };
+        const civ = ce.evalInterval(&ivs);
+        c_min = @max(c_min, civ.min);
+        c_max = @max(c_max, civ.max);
+    }
+
+    if (c_min > 0.0) return;
+
+    const nx_c = kx1 - kx0 + 1;
+    const ny_c = ky1 - ky0 + 1;
+    const nz_c = kz1 - kz0 + 1;
+
+    if (c_max < 0.0) {
+        var kx = kx0;
+        while (kx <= kx1) : (kx += 1) {
+            var ky = ky0;
+            while (ky <= ky1) : (ky += 1) {
+                var kz = kz0;
+                while (kz <= kz1) : (kz += 1) {
+                    try interior.append(alloc, .{ kx, ky, kz });
+                }
+            }
+        }
+        return;
+    }
+
+    if (nx_c == 1 and ny_c == 1 and nz_c == 1) {
+        try boundary.append(alloc, .{ kx0, ky0, kz0 });
+        return;
+    }
+
+    // Split along longest cell dimension
+    if (nx_c >= ny_c and nx_c >= nz_c) {
+        const mid = kx0 + @divFloor(nx_c - 1, 2);
+        try classifyCellBox(kx0, mid, ky0, ky1, kz0, kz1, per, clip_opt, b_min, b_max, pad_lo, pad_hi, interior, boundary, alloc);
+        try classifyCellBox(mid + 1, kx1, ky0, ky1, kz0, kz1, per, clip_opt, b_min, b_max, pad_lo, pad_hi, interior, boundary, alloc);
+    } else if (ny_c >= nz_c) {
+        const mid = ky0 + @divFloor(ny_c - 1, 2);
+        try classifyCellBox(kx0, kx1, ky0, mid, kz0, kz1, per, clip_opt, b_min, b_max, pad_lo, pad_hi, interior, boundary, alloc);
+        try classifyCellBox(kx0, kx1, mid + 1, ky1, kz0, kz1, per, clip_opt, b_min, b_max, pad_lo, pad_hi, interior, boundary, alloc);
+    } else {
+        const mid = kz0 + @divFloor(nz_c - 1, 2);
+        try classifyCellBox(kx0, kx1, ky0, ky1, kz0, mid, per, clip_opt, b_min, b_max, pad_lo, pad_hi, interior, boundary, alloc);
+        try classifyCellBox(kx0, kx1, ky0, ky1, mid + 1, kz1, per, clip_opt, b_min, b_max, pad_lo, pad_hi, interior, boundary, alloc);
+    }
+}
+
+fn tryMeshPeriodicThinShell(
+    handle: u64,
+    solid_id: u32,
+    cand: *const autodiff.ThinShellDecomp,
+    b_min: Vec3d,
+    b_max: Vec3d,
+    best_med_t: f64,
+    qef_reg: f64,
+    alloc: std.mem.Allocator,
+) bool {
+    const per = detectPeriodicField(&cand.g_expr, b_min, b_max) orelse return false;
+    const clip_opt: ?*const autodiff.Expression = if (cand.clip_expr) |*ce| ce else null;
+    const eps_opt: ?*const autodiff.Expression = if (cand.eps_expr) |*ee| ee else null;
+
+    const max_p = @max(per.px, @max(per.py, per.pz));
+    const pad_hi = Vec3d.init(2.5 * best_med_t, 2.5 * best_med_t, 2.5 * best_med_t);
+    const pad_lo = Vec3d.init(
+        0.16 * per.px + 2.5 * best_med_t,
+        0.16 * per.py + 2.5 * best_med_t,
+        0.16 * per.pz + 2.5 * best_med_t,
+    );
+
+    const kx0: i32 = @intFromFloat(@floor((b_min.x - pad_hi.x) / per.px));
+    const kx1: i32 = @intFromFloat(@floor((b_max.x + pad_lo.x) / per.px));
+    const ky0: i32 = @intFromFloat(@floor((b_min.y - pad_hi.y) / per.py));
+    const ky1: i32 = @intFromFloat(@floor((b_max.y + pad_lo.y) / per.py));
+    const kz0: i32 = @intFromFloat(@floor((b_min.z - pad_hi.z) / per.pz));
+    const kz1: i32 = @intFromFloat(@floor((b_max.z + pad_lo.z) / per.pz));
+
+    var interior_cells: std.ArrayList(CellCoord) = .empty;
+    defer interior_cells.deinit(alloc);
+    var boundary_cells: std.ArrayList(CellCoord) = .empty;
+    defer boundary_cells.deinit(alloc);
+
+    classifyCellBox(kx0, kx1, ky0, ky1, kz0, kz1, per, clip_opt, b_min, b_max, pad_lo, pad_hi, &interior_cells, &boundary_cells, alloc) catch return false;
+    const total_active = interior_cells.items.len + boundary_cells.items.len;
+    if (total_active == 0) return false;
+
+    const n_u: usize = if (total_active <= 32) 12 else if (total_active <= 512) 10 else 8;
+    var ucell = extractPeriodicMedialCell(&cand.g_expr, per, n_u, qef_reg, alloc) catch return false;
+    defer ucell.deinit();
+
+    const uv_cnt = ucell.verts.items.len;
+    const ut_cnt = ucell.tris.items.len;
+    if (uv_cnt < 3 or ut_cnt == 0) return false;
+
+    // Step 2B opposing-sheet self-merge check on the extracted unit cell
+    {
+        var checked: usize = 0;
+        var failed: usize = 0;
+        const stride = @max(@as(usize, 1), uv_cnt / 48);
+        var pi: usize = 0;
+        const c_mid = b_min.add(b_max).scale(0.5);
+        while (pi < uv_cnt and checked < 48) : (pi += stride) {
+            const v_pt = ucell.verts.items[pi].pos;
+            const n_hat = ucell.verts.items[pi].nrm;
+            const g_len = 1.0 / @max(1e-12, ucell.verts.items[pi].inv_glen);
+            const ht = evalHalfThickAndGrad(&cand.h_expr, eps_opt, Vec3d.init(c_mid.x + v_pt.x, c_mid.y + v_pt.y, c_mid.z + v_pt.z));
+            if (!(ht.h_eff > 0.0)) continue;
+
+            const d_probe = 1.15 * (ht.h_eff * ucell.verts.items[pi].inv_glen);
+            const p_p = v_pt.add(n_hat.scale(d_probe));
+            const p_m = v_pt.add(n_hat.scale(-d_probe));
+            var gp: [3]f64 = undefined;
+            var gm: [3]f64 = undefined;
+            const vp = cand.g_expr.evalGrad3(p_p.x, p_p.y, p_p.z, &gp);
+            const vm = cand.g_expr.evalGrad3(p_m.x, p_m.y, p_m.z, &gm);
+            const gp_v = Vec3d.init(gp[0], gp[1], gp[2]);
+            const gm_v = Vec3d.init(gm[0], gm[1], gm[2]);
+            const gp_len = gp_v.length();
+            const gm_len = gm_v.length();
+            _ = g_len;
+
+            checked += 1;
+            if (vp <= 0.25 * ht.h_eff or vm >= -0.25 * ht.h_eff or
+                (gp_len > 1e-12 and gp_v.dot(n_hat) < 0.20 * gp_len) or
+                (gm_len > 1e-12 and gm_v.dot(n_hat) < 0.20 * gm_len))
+            {
+                failed += 1;
+            }
+        }
+        if (checked > 0 and failed * 100 > checked * 15) return false;
+    }
+
+    const min_p = @min(per.px, @min(per.py, per.pz));
+    const med_cd = @sqrt((per.px / @as(f64, @floatFromInt(n_u))) * (per.px / @as(f64, @floatFromInt(n_u))) +
+        (per.py / @as(f64, @floatFromInt(n_u))) * (per.py / @as(f64, @floatFromInt(n_u))) +
+        (per.pz / @as(f64, @floatFromInt(n_u))) * (per.pz / @as(f64, @floatFromInt(n_u))));
+    const need_newton = (0.5 * best_med_t) > (0.02 * min_p);
+    const face_id = makeTopoId(solid_id, SUBSHAPE_FACE, 1);
+    const rim_face_id = makeTopoId(solid_id, SUBSHAPE_FACE, 2);
+
+    // Regime 1: <= 256 active cells -> single topologically welded watertight BRepSolid (openE == 0, nmE == 0)
+    if (total_active <= 256) {
+        const GlobalKey = struct { v: u32, kx: i32, ky: i32, kz: i32 };
+        var gvert_map = std.AutoHashMap(GlobalKey, u32).init(alloc);
+        defer gvert_map.deinit();
+
+        var prism_pos: std.ArrayList(Vec3d) = .empty;
+        defer prism_pos.deinit(alloc);
+        var prism_nrm: std.ArrayList(Vec3d) = .empty;
+        defer prism_nrm.deinit(alloc);
+        var b_vals: std.ArrayList(f64) = .empty;
+        defer b_vals.deinit(alloc);
+
+        const Reg1Tri = struct { v0: u32, v1: u32, v2: u32, is_bnd: bool };
+        var reg1_tris: std.ArrayList(Reg1Tri) = .empty;
+        defer reg1_tris.deinit(alloc);
+
+        const tiny_b = 1e-12 * med_cd;
+        const appendCellTris = struct {
+            fn push(
+                c: CellCoord,
+                is_bnd: bool,
+                uc: *const PeriodicMedialCell,
+                g_e: *const autodiff.Expression,
+                h_e: *const autodiff.Expression,
+                eps_e: ?*const autodiff.Expression,
+                c_e: ?*const autodiff.Expression,
+                d_min: Vec3d,
+                d_max: Vec3d,
+                cd_u: f64,
+                t_b: f64,
+                do_newton: bool,
+                gmap: *std.AutoHashMap(GlobalKey, u32),
+                ppos: *std.ArrayList(Vec3d),
+                pnrm: *std.ArrayList(Vec3d),
+                bvs: *std.ArrayList(f64),
+                tris_out: *std.ArrayList(Reg1Tri),
+                al: std.mem.Allocator,
+            ) !void {
+                for (uc.tris.items) |tr| {
+                    var gvs: [3]u32 = undefined;
+                    for (0..3) |k| {
+                        const gk = GlobalKey{
+                            .v = tr.v[k],
+                            .kx = c[0] + tr.s[k][0],
+                            .ky = c[1] + tr.s[k][1],
+                            .kz = c[2] + tr.s[k][2],
+                        };
+                        if (gmap.get(gk)) |existing| {
+                            gvs[k] = existing;
+                        } else {
+                            const uv = uc.verts.items[gk.v];
+                            const pt = uv.pos.add(Vec3d.init(
+                                @as(f64, @floatFromInt(gk.kx)) * uc.px,
+                                @as(f64, @floatFromInt(gk.ky)) * uc.py,
+                                @as(f64, @floatFromInt(gk.kz)) * uc.pz,
+                            ));
+                            const ht = evalHalfThickAndGrad(h_e, eps_e, pt);
+                            const delta0 = @max(1e-9 * cd_u, ht.h_eff * uv.inv_glen);
+                            const pp = if (do_newton) Offset1D.pushSheet(pt, uv.nrm, delta0, 1.0, g_e, h_e, eps_e) else pt.add(uv.nrm.scale(delta0));
+                            const pm = if (do_newton) Offset1D.pushSheet(pt, uv.nrm, delta0, -1.0, g_e, h_e, eps_e) else pt.add(uv.nrm.scale(-delta0));
+                            var bvp = evalClipEff(c_e, d_min, d_max, pp);
+                            if (@abs(bvp) < t_b) bvp = -t_b;
+                            var bvm = evalClipEff(c_e, d_min, d_max, pm);
+                            if (@abs(bvm) < t_b) bvm = -t_b;
+
+                            const gid: u32 = @intCast(ppos.items.len / 2);
+                            try ppos.append(al, pp);
+                            try ppos.append(al, pm);
+                            try pnrm.append(al, uv.nrm);
+                            try pnrm.append(al, uv.nrm.scale(-1.0));
+                            try bvs.append(al, bvp);
+                            try bvs.append(al, bvm);
+                            try gmap.put(gk, gid);
+                            gvs[k] = gid;
+                        }
+                    }
+                    try tris_out.append(al, .{ .v0 = gvs[0], .v1 = gvs[1], .v2 = gvs[2], .is_bnd = is_bnd });
+                }
+            }
+        }.push;
+
+        for (interior_cells.items) |c| {
+            appendCellTris(c, false, &ucell, &cand.g_expr, &cand.h_expr, eps_opt, clip_opt, b_min, b_max, med_cd, tiny_b, need_newton, &gvert_map, &prism_pos, &prism_nrm, &b_vals, &reg1_tris, alloc) catch return false;
+        }
+        for (boundary_cells.items) |c| {
+            appendCellTris(c, true, &ucell, &cand.g_expr, &cand.h_expr, eps_opt, clip_opt, b_min, b_max, med_cd, tiny_b, need_newton, &gvert_map, &prism_pos, &prism_nrm, &b_vals, &reg1_tris, alloc) catch return false;
+        }
+
+        const total_prism_v = prism_pos.items.len;
+        if (total_prism_v == 0 or reg1_tris.items.len == 0) return false;
+
+        var brep = BRepSolid.init(alloc, solid_id);
+        errdefer brep.deinit();
+
+        const vert_remap = alloc.alloc(u32, total_prism_v) catch return false;
+        defer alloc.free(vert_remap);
+        @memset(vert_remap, std.math.maxInt(u32));
+
+        var is_sbnd: std.ArrayList(bool) = .empty;
+        defer is_sbnd.deinit(alloc);
+        var cuts = std.AutoHashMap(u64, u32).init(alloc);
+        defer cuts.deinit();
+
+        var clip_ctx = PrismClipContext{
+            .brep = &brep,
+            .remap = vert_remap,
+            .is_sbnd = &is_sbnd,
+            .cuts = &cuts,
+            .p_pos = prism_pos.items,
+            .p_nrm = prism_nrm.items,
+            .bv = b_vals.items,
+            .g_e = &cand.g_expr,
+            .h_e = &cand.h_expr,
+            .eps_opt = eps_opt,
+            .c_opt = clip_opt,
+            .d_min = b_min,
+            .d_max = b_max,
+            .cd = med_cd,
+            .alloc = alloc,
+        };
+
+        for (reg1_tris.items) |rt| {
+            if (!rt.is_bnd) {
+                const tp0 = clip_ctx.mapInside(2 * rt.v0) catch return false;
+                const tp1 = clip_ctx.mapInside(2 * rt.v1) catch return false;
+                const tp2 = clip_ctx.mapInside(2 * rt.v2) catch return false;
+                clip_ctx.emitTri(tp0, tp1, tp2, face_id) catch return false;
+                const bt0 = clip_ctx.mapInside(2 * rt.v0 + 1) catch return false;
+                const bt1 = clip_ctx.mapInside(2 * rt.v1 + 1) catch return false;
+                const bt2 = clip_ctx.mapInside(2 * rt.v2 + 1) catch return false;
+                clip_ctx.emitTri(bt0, bt2, bt1, face_id) catch return false;
+            } else {
+                clip_ctx.clipPrism(rt.v0, rt.v1, rt.v2, face_id, rim_face_id) catch return false;
+            }
+        }
+
+        const out_v_cnt = brep.vertices.items.len;
+        if (out_v_cnt < 3 or brep.indices.items.len == 0) return false;
+
+        const accum_n = alloc.alloc(Vec3d, out_v_cnt) catch return false;
+        defer alloc.free(accum_n);
+        @memset(accum_n, Vec3d.zero());
+        const out_tri_cnt = brep.indices.items.len / 3;
+        for (0..out_tri_cnt) |t| {
+            const a = brep.indices.items[t * 3 + 0];
+            const b = brep.indices.items[t * 3 + 1];
+            const c = brep.indices.items[t * 3 + 2];
+            const fnrm = brep.vertices.items[b].sub(brep.vertices.items[a]).cross(brep.vertices.items[c].sub(brep.vertices.items[a]));
+            accum_n[a] = accum_n[a].add(fnrm);
+            accum_n[b] = accum_n[b].add(fnrm);
+            accum_n[c] = accum_n[c].add(fnrm);
+        }
+        for (0..out_v_cnt) |vi| {
+            if (!is_sbnd.items[vi]) continue;
+            if (accum_n[vi].normSq() > 1e-24) {
+                brep.normals.items[vi] = accum_n[vi].normalize();
+            }
+        }
+
+        brep.is_exact_medial_shell = true;
+        surface_brep.solid_brep_store.put(handle, brep) catch return false;
+        last_thin_sheet_triggered = true;
+        last_folds_before_repair = 0;
+        last_folds_after_repair = 0;
+        return true;
+    }
+
+    // Regime 2: > 128 active cells -> hybrid GPU-instanced templates + conformal boundary clipping
+    const LocalKey = struct { v: u32, sx: i8, sy: i8, sz: i8 };
+    var ulocal_map = std.AutoHashMap(LocalKey, u32).init(alloc);
+    defer ulocal_map.deinit();
+    var ulocal_pts: std.ArrayList(Vec3d) = .empty;
+    defer ulocal_pts.deinit(alloc);
+    var ulocal_nrms: std.ArrayList(Vec3d) = .empty;
+    defer ulocal_nrms.deinit(alloc);
+    var ulocal_ig: std.ArrayList(f64) = .empty;
+    defer ulocal_ig.deinit(alloc);
+    var ulocal_tris: std.ArrayList([3]u32) = .empty;
+    defer ulocal_tris.deinit(alloc);
+
+    for (ucell.tris.items) |tr| {
+        var tv: [3]u32 = undefined;
+        for (0..3) |k| {
+            const lk = LocalKey{ .v = tr.v[k], .sx = tr.s[k][0], .sy = tr.s[k][1], .sz = tr.s[k][2] };
+            if (ulocal_map.get(lk)) |ex_id| {
+                tv[k] = ex_id;
+            } else {
+                const uv = ucell.verts.items[lk.v];
+                const lp = uv.pos.add(Vec3d.init(
+                    @as(f64, @floatFromInt(lk.sx)) * per.px,
+                    @as(f64, @floatFromInt(lk.sy)) * per.py,
+                    @as(f64, @floatFromInt(lk.sz)) * per.pz,
+                ));
+                const nid: u32 = @intCast(ulocal_pts.items.len);
+                ulocal_pts.append(alloc, lp) catch return false;
+                ulocal_nrms.append(alloc, uv.nrm) catch return false;
+                ulocal_ig.append(alloc, uv.inv_glen) catch return false;
+                ulocal_map.put(lk, nid) catch return false;
+                tv[k] = nid;
+            }
+        }
+        ulocal_tris.append(alloc, tv) catch return false;
+    }
+
+    const lv_cnt = ulocal_pts.items.len;
+    const lt_cnt = ulocal_tris.items.len;
+    if (lv_cnt < 3 or lt_cnt == 0) return false;
+
+    var pack = PeriodicInstancePack{ .allocator = alloc };
+    errdefer pack.deinit();
+
+    var comp_brep = BRepSolid.init(alloc, solid_id);
+    errdefer comp_brep.deinit();
+
+    var exact_vol: f64 = 0.0;
+    var g_bmin = Vec3d.init(1e30, 1e30, 1e30);
+    var g_bmax = Vec3d.init(-1e30, -1e30, -1e30);
+
+    // Evaluate thickness range across interior + boundary cell centers for optional Z/spatial bucketing
+    var h_min: f64 = 1e30;
+    var h_max: f64 = -1e30;
+    const is_const_h = (cand.h_expr.instructions.len == 1 and cand.h_expr.instructions[0] == .Const) and
+        (eps_opt == null or (eps_opt.?.instructions.len == 1 and eps_opt.?.instructions[0] == .Const));
+
+    const evalCellCenterH = struct {
+        fn get(c: CellCoord, p_dim: PeriodicPeriod, he: *const autodiff.Expression, ee: ?*const autodiff.Expression) struct { h: f64, gz: f64 } {
+            const cc = Vec3d.init(
+                (@as(f64, @floatFromInt(c[0])) + 0.5) * p_dim.px,
+                (@as(f64, @floatFromInt(c[1])) + 0.5) * p_dim.py,
+                (@as(f64, @floatFromInt(c[2])) + 0.5) * p_dim.pz,
+            );
+            const ht = evalHalfThickAndGrad(he, ee, cc);
+            return .{ .h = ht.h_eff, .gz = ht.grad.z };
+        }
+    }.get;
+
+    for (interior_cells.items) |c| {
+        const ch = evalCellCenterH(c, per, &cand.h_expr, eps_opt);
+        if (ch.h < h_min) h_min = ch.h;
+        if (ch.h > h_max) h_max = ch.h;
+        exact_vol += 2.0 * (ch.h * ucell.unit_area_over_g + ch.gz * ucell.unit_z_moment_over_g);
+    }
+    for (boundary_cells.items) |c| {
+        const ch = evalCellCenterH(c, per, &cand.h_expr, eps_opt);
+        if (ch.h < h_min) h_min = ch.h;
+        if (ch.h > h_max) h_max = ch.h;
+    }
+    if (!(h_min <= h_max)) {
+        const mid = b_min.add(b_max).scale(0.5);
+        const hm = evalHalfThickAndGrad(&cand.h_expr, eps_opt, mid).h_eff;
+        h_min = hm;
+        h_max = hm;
+    }
+
+    const num_t_buckets: usize = if (is_const_h or (h_max - h_min) <= 0.02 * @max(1e-12, h_max)) 1 else 8;
+
+    // Filter GPU-rendered interior cells ONLY when mega-scale (> 8192 interior cells) via 3-shell 6-neighbor BFS
+    var render_interior: std.ArrayList(CellCoord) = .empty;
+    defer render_interior.deinit(alloc);
+    if (interior_cells.items.len <= 8192) {
+        render_interior.appendSlice(alloc, interior_cells.items) catch return false;
+    } else {
+        var int_set = std.AutoHashMap(CellCoord, void).init(alloc);
+        defer int_set.deinit();
+        for (interior_cells.items) |ic| {
+            int_set.put(ic, {}) catch return false;
+        }
+        var visited_int = std.AutoHashMap(CellCoord, void).init(alloc);
+        defer visited_int.deinit();
+        var frontier: std.ArrayList(CellCoord) = .empty;
+        defer frontier.deinit(alloc);
+        var next_frontier: std.ArrayList(CellCoord) = .empty;
+        defer next_frontier.deinit(alloc);
+        frontier.appendSlice(alloc, boundary_cells.items) catch return false;
+
+        const dirs = [6][3]i32{
+            .{ 1, 0, 0 }, .{ -1, 0, 0 },
+            .{ 0, 1, 0 }, .{ 0, -1, 0 },
+            .{ 0, 0, 1 }, .{ 0, 0, -1 },
+        };
+        for (0..3) |_| {
+            next_frontier.clearRetainingCapacity();
+            for (frontier.items) |fc| {
+                for (dirs) |d| {
+                    const nb = CellCoord{ fc[0] + d[0], fc[1] + d[1], fc[2] + d[2] };
+                    if (int_set.contains(nb) and !visited_int.contains(nb)) {
+                        visited_int.put(nb, {}) catch return false;
+                        render_interior.append(alloc, nb) catch return false;
+                        next_frontier.append(alloc, nb) catch return false;
+                    }
+                }
+            }
+            std.mem.swap(std.ArrayList(CellCoord), &frontier, &next_frontier);
+        }
+    }
+
+    // Build Interior PeriodicTemplate(s) per thickness bucket (using unclipped unit cell)
+    if (render_interior.items.len > 0) {
+        var bucket_insts: [8]std.ArrayList(f32) = .{ .empty, .empty, .empty, .empty, .empty, .empty, .empty, .empty };
+        defer for (&bucket_insts) |*bi| bi.deinit(alloc);
+
+        for (render_interior.items) |ic| {
+            const ch = evalCellCenterH(ic, per, &cand.h_expr, eps_opt);
+            const b_idx: usize = if (num_t_buckets <= 1) 0 else @min(num_t_buckets - 1, @as(usize, @intFromFloat(@floor(((ch.h - h_min) / @max(1e-18, h_max - h_min)) * @as(f64, @floatFromInt(num_t_buckets)) * 0.9999))));
+            const tx: f32 = @floatCast(@as(f64, @floatFromInt(ic[0])) * per.px);
+            const ty: f32 = @floatCast(@as(f64, @floatFromInt(ic[1])) * per.py);
+            const tz: f32 = @floatCast(@as(f64, @floatFromInt(ic[2])) * per.pz);
+            bucket_insts[b_idx].appendSlice(alloc, &[_]f32{ tx, ty, tz, 1.0 }) catch return false;
+        }
+
+        const c_mid = b_min.add(b_max).scale(0.5);
+        for (0..num_t_buckets) |bi| {
+            if (bucket_insts[bi].items.len == 0) continue;
+            const h_bucket = if (num_t_buckets <= 1)
+                0.5 * (h_min + h_max)
+            else
+                h_min + (@as(f64, @floatFromInt(bi)) + 0.5) / @as(f64, @floatFromInt(num_t_buckets)) * (h_max - h_min);
+
+            const pos_arr = alloc.alloc(f32, 2 * lv_cnt * 3) catch return false;
+            errdefer alloc.free(pos_arr);
+            const nrm_arr = alloc.alloc(f32, 2 * lv_cnt * 3) catch return false;
+            errdefer alloc.free(nrm_arr);
+            const idx_arr = alloc.alloc(u32, 2 * lt_cnt * 3) catch return false;
+            errdefer alloc.free(idx_arr);
+
+            var tpl_min = Vec3d.init(1e30, 1e30, 1e30);
+            var tpl_max = Vec3d.init(-1e30, -1e30, -1e30);
+            for (0..lv_cnt) |vi| {
+                const pt = ulocal_pts.items[vi];
+                const nm = ulocal_nrms.items[vi];
+                const d_s = @max(1e-9 * med_cd, h_bucket * ulocal_ig.items[vi]);
+                const pp = if (need_newton and is_const_h)
+                    Offset1D.pushSheet(pt.add(Vec3d.init(c_mid.x, c_mid.y, c_mid.z)), nm, d_s, 1.0, &cand.g_expr, &cand.h_expr, eps_opt).sub(Vec3d.init(c_mid.x, c_mid.y, c_mid.z))
+                else
+                    pt.add(nm.scale(d_s));
+                const pm = if (need_newton and is_const_h)
+                    Offset1D.pushSheet(pt.add(Vec3d.init(c_mid.x, c_mid.y, c_mid.z)), nm, d_s, -1.0, &cand.g_expr, &cand.h_expr, eps_opt).sub(Vec3d.init(c_mid.x, c_mid.y, c_mid.z))
+                else
+                    pt.add(nm.scale(-d_s));
+
+                const i_p = vi * 3;
+                pos_arr[i_p + 0] = @floatCast(pp.x);
+                pos_arr[i_p + 1] = @floatCast(pp.y);
+                pos_arr[i_p + 2] = @floatCast(pp.z);
+                nrm_arr[i_p + 0] = @floatCast(nm.x);
+                nrm_arr[i_p + 1] = @floatCast(nm.y);
+                nrm_arr[i_p + 2] = @floatCast(nm.z);
+
+                const i_m = (lv_cnt + vi) * 3;
+                pos_arr[i_m + 0] = @floatCast(pm.x);
+                pos_arr[i_m + 1] = @floatCast(pm.y);
+                pos_arr[i_m + 2] = @floatCast(pm.z);
+                nrm_arr[i_m + 0] = @floatCast(-nm.x);
+                nrm_arr[i_m + 1] = @floatCast(-nm.y);
+                nrm_arr[i_m + 2] = @floatCast(-nm.z);
+
+                for ([2]Vec3d{ pp, pm }) |q| {
+                    if (q.x < tpl_min.x) tpl_min.x = q.x;
+                    if (q.y < tpl_min.y) tpl_min.y = q.y;
+                    if (q.z < tpl_min.z) tpl_min.z = q.z;
+                    if (q.x > tpl_max.x) tpl_max.x = q.x;
+                    if (q.y > tpl_max.y) tpl_max.y = q.y;
+                    if (q.z > tpl_max.z) tpl_max.z = q.z;
+                }
+            }
+            for (0..lt_cnt) |ti| {
+                const tv = ulocal_tris.items[ti];
+                idx_arr[ti * 3 + 0] = tv[0];
+                idx_arr[ti * 3 + 1] = tv[1];
+                idx_arr[ti * 3 + 2] = tv[2];
+                const mi = (lt_cnt + ti) * 3;
+                const lvc: u32 = @intCast(lv_cnt);
+                idx_arr[mi + 0] = lvc + tv[0];
+                idx_arr[mi + 1] = lvc + tv[2];
+                idx_arr[mi + 2] = lvc + tv[1];
+            }
+
+            const inst_slice = bucket_insts[bi].toOwnedSlice(alloc) catch return false;
+            const inst_cnt = inst_slice.len / 4;
+            var ii: usize = 0;
+            while (ii < inst_cnt) : (ii += 1) {
+                const tx: f64 = inst_slice[ii * 4 + 0];
+                const ty: f64 = inst_slice[ii * 4 + 1];
+                const tz: f64 = inst_slice[ii * 4 + 2];
+                g_bmin.x = @min(g_bmin.x, tx + tpl_min.x);
+                g_bmin.y = @min(g_bmin.y, ty + tpl_min.y);
+                g_bmin.z = @min(g_bmin.z, tz + tpl_min.z);
+                g_bmax.x = @max(g_bmax.x, tx + tpl_max.x);
+                g_bmax.y = @max(g_bmax.y, ty + tpl_max.y);
+                g_bmax.z = @max(g_bmax.z, tz + tpl_max.z);
+            }
+
+            pack.templates.append(alloc, .{
+                .positions = pos_arr,
+                .normals = nrm_arr,
+                .indices = idx_arr,
+                .instances = inst_slice,
+                .allocator = alloc,
+            }) catch return false;
+            pack.total_verts += @as(u64, 2 * lv_cnt) * inst_cnt;
+            pack.total_tris += @as(u64, 2 * lt_cnt) * inst_cnt;
+        }
+    }
+
+    // Build Boundary Templates (capped at 512 unique non-empty clip signatures, spilling arbitrary curved cells into comp_brep)
+    const max_bnd_templates: usize = 512;
+    const BndTemplateRec = struct {
+        sig_exact: [27]f64,
+        h_ref: f64,
+        pack_tpl_idx: usize,
+        min_pt: Vec3d,
+        max_pt: Vec3d,
+        local_vol: f64,
+        is_empty: bool = false,
+        insts: std.ArrayList(f32) = .empty,
+    };
+    var bnd_recs: std.ArrayList(BndTemplateRec) = .empty;
+    defer {
+        for (bnd_recs.items) |*br| br.insts.deinit(alloc);
+        bnd_recs.deinit(alloc);
+    }
+    var bnd_sig_map = std.AutoHashMap(u64, usize).init(alloc);
+    defer bnd_sig_map.deinit();
+    var non_empty_bnd_tpls: usize = 0;
+
+    var u_min = Vec3d.init(1e30, 1e30, 1e30);
+    var u_max = Vec3d.init(-1e30, -1e30, -1e30);
+    for (ulocal_pts.items) |lp| {
+        if (lp.x < u_min.x) u_min.x = lp.x;
+        if (lp.y < u_min.y) u_min.y = lp.y;
+        if (lp.z < u_min.z) u_min.z = lp.z;
+        if (lp.x > u_max.x) u_max.x = lp.x;
+        if (lp.y > u_max.y) u_max.y = lp.y;
+        if (lp.z > u_max.z) u_max.z = lp.z;
+    }
+    const sig_off = @min(0.15 * min_p, 2.0 * best_med_t);
+    const s_lo = u_min.sub(Vec3d.init(sig_off, sig_off, sig_off));
+    const s_hi = u_max.add(Vec3d.init(sig_off, sig_off, sig_off));
+    const s_mid = s_lo.add(s_hi).scale(0.5);
+    var sig_pts: [27][3]f64 = undefined;
+    {
+        const sx_vals = [3]f64{ s_lo.x, s_mid.x, s_hi.x };
+        const sy_vals = [3]f64{ s_lo.y, s_mid.y, s_hi.y };
+        const sz_vals = [3]f64{ s_lo.z, s_mid.z, s_hi.z };
+        var si: usize = 0;
+        for (sx_vals) |vx| {
+            for (sy_vals) |vy| {
+                for (sz_vals) |vz| {
+                    sig_pts[si] = .{ vx, vy, vz };
+                    si += 1;
+                }
+            }
+        }
+    }
+
+    const p_pos_cell = alloc.alloc(Vec3d, 2 * lv_cnt) catch return false;
+    defer alloc.free(p_pos_cell);
+    const p_nrm_cell = alloc.alloc(Vec3d, 2 * lv_cnt) catch return false;
+    defer alloc.free(p_nrm_cell);
+    const bv_cell = alloc.alloc(f64, 2 * lv_cnt) catch return false;
+    defer alloc.free(bv_cell);
+    const remap_cell = alloc.alloc(u32, 2 * lv_cnt) catch return false;
+    defer alloc.free(remap_cell);
+    const tiny_b = 1e-12 * med_cd;
+
+    const b_sig_scale = 1e4 / max_p;
+    const sig_tol = 1e-5 * max_p;
+
+    var cuts_cell = std.AutoHashMap(u64, u32).init(alloc);
+    defer cuts_cell.deinit();
+    var rim_cuts_cell = std.AutoHashMap(u64, u32).init(alloc);
+    defer rim_cuts_cell.deinit();
+    var cell_brep = BRepSolid.init(alloc, solid_id);
+    defer cell_brep.deinit();
+
+    for (boundary_cells.items) |bc| {
+        const origin = Vec3d.init(
+            @as(f64, @floatFromInt(bc[0])) * per.px,
+            @as(f64, @floatFromInt(bc[1])) * per.py,
+            @as(f64, @floatFromInt(bc[2])) * per.pz,
+        );
+        const ch = evalCellCenterH(bc, per, &cand.h_expr, eps_opt);
+        const b_idx: usize = if (num_t_buckets <= 1) 0 else @min(num_t_buckets - 1, @as(usize, @intFromFloat(@floor(((ch.h - h_min) / @max(1e-18, h_max - h_min)) * @as(f64, @floatFromInt(num_t_buckets)) * 0.9999))));
+        const h_bucket = if (num_t_buckets <= 1)
+            0.5 * (h_min + h_max)
+        else
+            h_min + (@as(f64, @floatFromInt(b_idx)) + 0.5) / @as(f64, @floatFromInt(num_t_buckets)) * (h_max - h_min);
+
+        var sig_vals: [27]f64 = undefined;
+        var sig_q: [28]i64 = undefined;
+        for (0..27) |si| {
+            const sp_pt = Vec3d.init(
+                origin.x + sig_pts[si][0],
+                origin.y + sig_pts[si][1],
+                origin.z + sig_pts[si][2],
+            );
+            const bv = std.math.clamp(evalClipEff(clip_opt, b_min, b_max, sp_pt), -0.45 * max_p, 0.45 * max_p);
+            sig_vals[si] = bv;
+            sig_q[si] = @intFromFloat(@round(bv * b_sig_scale));
+        }
+        sig_q[27] = @intCast(b_idx);
+        const sig_hash = std.hash.Wyhash.hash(0, std.mem.sliceAsBytes(&sig_q));
+
+        var matched_rec: ?usize = null;
+        if (bnd_sig_map.get(sig_hash)) |cand_rec| {
+            const br = &bnd_recs.items[cand_rec];
+            var eq = true;
+            for (0..27) |si| {
+                if (@abs(br.sig_exact[si] - sig_vals[si]) > sig_tol) {
+                    eq = false;
+                    break;
+                }
+            }
+            if (eq) {
+                matched_rec = cand_rec;
+            }
+        }
+
+        if (matched_rec) |r_idx| {
+            const br = &bnd_recs.items[r_idx];
+            if (br.is_empty) continue;
+            br.insts.appendSlice(alloc, &[_]f32{ @floatCast(origin.x), @floatCast(origin.y), @floatCast(origin.z), 1.0 }) catch return false;
+            g_bmin.x = @min(g_bmin.x, origin.x + br.min_pt.x);
+            g_bmin.y = @min(g_bmin.y, origin.y + br.min_pt.y);
+            g_bmin.z = @min(g_bmin.z, origin.z + br.min_pt.z);
+            g_bmax.x = @max(g_bmax.x, origin.x + br.max_pt.x);
+            g_bmax.y = @max(g_bmax.y, origin.y + br.max_pt.y);
+            g_bmax.z = @max(g_bmax.z, origin.z + br.max_pt.z);
+            exact_vol += br.local_vol * (ch.h / @max(1e-18, br.h_ref));
+            continue;
+        }
+
+        // Clip this boundary cell via shared Dompierre 3-Tet PrismClipContext
+        for (0..lv_cnt) |vi| {
+            const pt = origin.add(ulocal_pts.items[vi]);
+            const nm = ulocal_nrms.items[vi];
+            const delta0 = @max(1e-9 * med_cd, (if (need_newton) evalHalfThickAndGrad(&cand.h_expr, eps_opt, pt).h_eff else h_bucket) * ulocal_ig.items[vi]);
+            const pp = if (need_newton) Offset1D.pushSheet(pt, nm, delta0, 1.0, &cand.g_expr, &cand.h_expr, eps_opt) else pt.add(nm.scale(delta0));
+            const pm = if (need_newton) Offset1D.pushSheet(pt, nm, delta0, -1.0, &cand.g_expr, &cand.h_expr, eps_opt) else pt.add(nm.scale(-delta0));
+            p_pos_cell[2 * vi] = pp;
+            p_pos_cell[2 * vi + 1] = pm;
+            p_nrm_cell[2 * vi] = nm;
+            p_nrm_cell[2 * vi + 1] = nm.scale(-1.0);
+            var bvp = evalClipEff(clip_opt, b_min, b_max, pp);
+            if (@abs(bvp) < tiny_b) bvp = -tiny_b;
+            bv_cell[2 * vi] = bvp;
+            var bvm = evalClipEff(clip_opt, b_min, b_max, pm);
+            if (@abs(bvm) < tiny_b) bvm = -tiny_b;
+            bv_cell[2 * vi + 1] = bvm;
+        }
+
+        cell_brep.vertices.clearRetainingCapacity();
+        cell_brep.normals.clearRetainingCapacity();
+        cell_brep.indices.clearRetainingCapacity();
+        cell_brep.triangle_to_topo_id.clearRetainingCapacity();
+        cell_brep.triangle_curvatures.clearRetainingCapacity();
+        @memset(remap_cell, std.math.maxInt(u32));
+        cuts_cell.clearRetainingCapacity();
+        rim_cuts_cell.clearRetainingCapacity();
+
+        var c_ctx = PrismClipContext{
+            .brep = &cell_brep,
+            .remap = remap_cell,
+            .is_sbnd = null,
+            .cuts = &cuts_cell,
+            .rim_cuts = &rim_cuts_cell,
+            .p_pos = p_pos_cell,
+            .p_nrm = p_nrm_cell,
+            .bv = bv_cell,
+            .g_e = &cand.g_expr,
+            .h_e = &cand.h_expr,
+            .eps_opt = eps_opt,
+            .c_opt = clip_opt,
+            .d_min = b_min,
+            .d_max = b_max,
+            .cd = med_cd,
+            .alloc = alloc,
+        };
+
+        for (0..lt_cnt) |ti| {
+            const tv = ulocal_tris.items[ti];
+            c_ctx.clipPrism(tv[0], tv[1], tv[2], face_id, rim_face_id) catch return false;
+        }
+
+        const cb_vc = cell_brep.vertices.items.len;
+        const cb_tc = cell_brep.indices.items.len / 3;
+        if (cb_vc < 3 or cb_tc == 0) {
+            const rec_idx = bnd_recs.items.len;
+            bnd_recs.append(alloc, .{
+                .sig_exact = sig_vals,
+                .h_ref = h_bucket,
+                .pack_tpl_idx = 0,
+                .min_pt = Vec3d.zero(),
+                .max_pt = Vec3d.zero(),
+                .local_vol = 0.0,
+                .is_empty = true,
+            }) catch return false;
+            bnd_sig_map.put(sig_hash, rec_idx) catch return false;
+            continue;
+        }
+
+        // Estimate clipped shell volume accurately via sheet surface area * (h_eff / ||grad g||)
+        var cell_vol: f64 = 0.0;
+        var lmin = Vec3d.init(1e30, 1e30, 1e30);
+        var lmax = Vec3d.init(-1e30, -1e30, -1e30);
+        for (0..cb_tc) |t| {
+            if (cell_brep.triangle_to_topo_id.items[t].words[0] == face_id.words[0]) {
+                const p0 = cell_brep.vertices.items[cell_brep.indices.items[t * 3 + 0]];
+                const p1 = cell_brep.vertices.items[cell_brep.indices.items[t * 3 + 1]];
+                const p2 = cell_brep.vertices.items[cell_brep.indices.items[t * 3 + 2]];
+                const area = 0.5 * (p1.sub(p0)).cross(p2.sub(p0)).length();
+                const mc = p0.add(p1).add(p2).scale(1.0 / 3.0);
+                var gg: [3]f64 = undefined;
+                _ = cand.g_expr.evalGrad3(mc.x, mc.y, mc.z, &gg);
+                const gl = @sqrt(gg[0] * gg[0] + gg[1] * gg[1] + gg[2] * gg[2]);
+                if (gl > 1e-12 and std.math.isFinite(gl)) {
+                    const hm = evalHalfThickAndGrad(&cand.h_expr, eps_opt, mc).h_eff;
+                    cell_vol += area * (hm / gl);
+                }
+            }
+        }
+        exact_vol += cell_vol;
+
+        if (non_empty_bnd_tpls < max_bnd_templates) {
+            const p_arr = alloc.alloc(f32, cb_vc * 3) catch return false;
+            errdefer alloc.free(p_arr);
+            const n_arr = alloc.alloc(f32, cb_vc * 3) catch return false;
+            errdefer alloc.free(n_arr);
+            const i_arr = alloc.alloc(u32, cb_tc * 3) catch return false;
+            errdefer alloc.free(i_arr);
+
+            for (0..cb_vc) |vi| {
+                const lp = cell_brep.vertices.items[vi].sub(origin);
+                const ln = cell_brep.normals.items[vi];
+                p_arr[vi * 3 + 0] = @floatCast(lp.x);
+                p_arr[vi * 3 + 1] = @floatCast(lp.y);
+                p_arr[vi * 3 + 2] = @floatCast(lp.z);
+                n_arr[vi * 3 + 0] = @floatCast(ln.x);
+                n_arr[vi * 3 + 1] = @floatCast(ln.y);
+                n_arr[vi * 3 + 2] = @floatCast(ln.z);
+                if (lp.x < lmin.x) lmin.x = lp.x;
+                if (lp.y < lmin.y) lmin.y = lp.y;
+                if (lp.z < lmin.z) lmin.z = lp.z;
+                if (lp.x > lmax.x) lmax.x = lp.x;
+                if (lp.y > lmax.y) lmax.y = lp.y;
+                if (lp.z > lmax.z) lmax.z = lp.z;
+            }
+            @memcpy(i_arr, cell_brep.indices.items);
+
+            g_bmin.x = @min(g_bmin.x, origin.x + lmin.x);
+            g_bmin.y = @min(g_bmin.y, origin.y + lmin.y);
+            g_bmin.z = @min(g_bmin.z, origin.z + lmin.z);
+            g_bmax.x = @max(g_bmax.x, origin.x + lmax.x);
+            g_bmax.y = @max(g_bmax.y, origin.y + lmax.y);
+            g_bmax.z = @max(g_bmax.z, origin.z + lmax.z);
+
+            const rec_idx = bnd_recs.items.len;
+            const tpl_idx = pack.templates.items.len;
+            pack.templates.append(alloc, .{
+                .positions = p_arr,
+                .normals = n_arr,
+                .indices = i_arr,
+                .instances = &.{},
+                .allocator = alloc,
+            }) catch return false;
+
+            var rec = BndTemplateRec{
+                .sig_exact = sig_vals,
+                .h_ref = h_bucket,
+                .pack_tpl_idx = tpl_idx,
+                .min_pt = lmin,
+                .max_pt = lmax,
+                .local_vol = cell_vol,
+                .is_empty = false,
+            };
+            rec.insts.appendSlice(alloc, &[_]f32{ @floatCast(origin.x), @floatCast(origin.y), @floatCast(origin.z), 1.0 }) catch return false;
+            bnd_recs.append(alloc, rec) catch return false;
+            bnd_sig_map.put(sig_hash, rec_idx) catch return false;
+            non_empty_bnd_tpls += 1;
+        } else {
+            // Spillover for arbitrarily curved wings/skins beyond template cap: append directly to comp_brep
+            const v_base: u32 = @intCast(comp_brep.vertices.items.len);
+            for (0..cb_vc) |vi| {
+                const wp = cell_brep.vertices.items[vi];
+                comp_brep.vertices.append(alloc, wp) catch return false;
+                comp_brep.normals.append(alloc, cell_brep.normals.items[vi]) catch return false;
+                if (wp.x < g_bmin.x) g_bmin.x = wp.x;
+                if (wp.y < g_bmin.y) g_bmin.y = wp.y;
+                if (wp.z < g_bmin.z) g_bmin.z = wp.z;
+                if (wp.x > g_bmax.x) g_bmax.x = wp.x;
+                if (wp.y > g_bmax.y) g_bmax.y = wp.y;
+                if (wp.z > g_bmax.z) g_bmax.z = wp.z;
+            }
+            for (0..cb_tc) |t| {
+                comp_brep.addTriangle(
+                    v_base + cell_brep.indices.items[t * 3 + 0],
+                    v_base + cell_brep.indices.items[t * 3 + 1],
+                    v_base + cell_brep.indices.items[t * 3 + 2],
+                    cell_brep.triangle_to_topo_id.items[t],
+                    .{},
+                ) catch return false;
+            }
+        }
+    }
+
+    // Finalize boundary template instance slices
+    for (bnd_recs.items) |*br| {
+        if (br.is_empty) continue;
+        const inst_slice = br.insts.toOwnedSlice(alloc) catch return false;
+        const inst_cnt = inst_slice.len / 4;
+        var tpl = &pack.templates.items[br.pack_tpl_idx];
+        tpl.instances = inst_slice;
+        pack.total_verts += @as(u64, tpl.positions.len / 3) * inst_cnt;
+        pack.total_tris += @as(u64, tpl.indices.len / 3) * inst_cnt;
+    }
+
+    if (pack.total_tris == 0 and comp_brep.indices.items.len == 0) return false;
+
+    if (g_bmin.x > g_bmax.x) {
+        g_bmin = b_min;
+        g_bmax = b_max;
+    }
+    pack.bbox = .{ g_bmin.x, g_bmin.y, g_bmin.z, g_bmax.x, g_bmax.y, g_bmax.z };
+
+    comp_brep.is_exact_medial_shell = true;
+    comp_brep.exact_volume_override = exact_vol;
+
+    periodic_pack_store.put(handle, pack) catch {
+        pack.deinit();
+        return false;
+    };
+    surface_brep.solid_brep_store.put(handle, comp_brep) catch {
+        if (periodic_pack_store.fetchRemove(handle)) |pkv| {
+            var p = pkv.value;
+            p.deinit();
+        }
+        return false;
+    };
+    last_thin_sheet_triggered = true;
+    last_folds_before_repair = 0;
+    last_folds_after_repair = 0;
+    return true;
+}
+
 /// Exact scale-invariant Medial-Surface Dual-Offset Shell Mesher.
 /// For sub-voxel thin shells `|g| <= h_eff` clipped to `B_eff <= 0`, extracts the single-sided
 /// medial surface `g(x) = 0` at `O(1)` resolution, clips canonically to `B_eff <= 0`, and offsets
@@ -2076,6 +3980,11 @@ fn tryMeshMedialOffsetShell(
     const cand = &cands[chosen_ci];
     const clip_opt: ?*const autodiff.Expression = if (cand.clip_expr) |*ce| ce else null;
     const eps_opt: ?*const autodiff.Expression = if (cand.eps_expr) |*ee| ee else null;
+
+    // 1B. Scale-unlimited periodic unit-cell extraction + hybrid GPU-instanced / boundary-clipped lattices
+    if (tryMeshPeriodicThinShell(handle, solid_id, cand, b_min, b_max, best_med_t, qef_reg, alloc)) {
+        return true;
+    }
 
     // 2. Extract single-sided 2-manifold medial surface g(x) = 0 on uniform DC grid
     //    padded strictly outside [b_min, b_max] so grid-boundary quads get clipped cleanly by B_eff.
@@ -2372,37 +4281,6 @@ fn tryMeshMedialOffsetShell(
     const b_vals = alloc.alloc(f64, 2 * med_v_count) catch return false;
     defer alloc.free(b_vals);
 
-    const Offset1D = struct {
-        fn pushSheet(
-            p: Vec3d,
-            n_dir: Vec3d,
-            delta0: f64,
-            sign: f64,
-            g_e: *const autodiff.Expression,
-            h_e: *const autodiff.Expression,
-            eps_e_opt: ?*const autodiff.Expression,
-        ) Vec3d {
-            const dir = n_dir.scale(sign);
-            if (!(delta0 > 0.0) or !std.math.isFinite(delta0)) return p;
-            var s = delta0;
-            const s_lo = 0.1 * delta0;
-            const s_hi = 3.0 * delta0;
-            for (0..2) |_| {
-                const q = p.add(dir.scale(s));
-                var gg: [3]f64 = undefined;
-                const gv = g_e.evalGrad3(q.x, q.y, q.z, &gg);
-                const ht = evalHalfThickAndGrad(h_e, eps_e_opt, q);
-                const f_res = gv - sign * ht.h_eff;
-                if (@abs(f_res) <= 1e-4 * @max(ht.h_eff, 1e-9)) break;
-                const grad_f = Vec3d.init(gg[0], gg[1], gg[2]).sub(ht.grad.scale(sign));
-                const df_ds = grad_f.dot(dir);
-                if (@abs(df_ds) < 1e-12) break;
-                s = std.math.clamp(s - f_res / df_ds, s_lo, s_hi);
-            }
-            return p.add(dir.scale(s));
-        }
-    };
-
     const tiny_b = 1e-12 * med_cd;
     const far_pad_thresh = 2.5 * best_med_t + 1.5 * med_cd;
     for (0..med_v_count) |vi| {
@@ -2467,222 +4345,7 @@ fn tryMeshMedialOffsetShell(
     const face_id = makeTopoId(solid_id, SUBSHAPE_FACE, 1);
     const rim_face_id = makeTopoId(solid_id, SUBSHAPE_FACE, 2);
 
-    const ClipCtx = struct {
-        brep: *BRepSolid,
-        remap: []u32,
-        is_sbnd: *std.ArrayList(bool),
-        cuts: *std.AutoHashMap(u64, u32),
-        p_pos: []const Vec3d,
-        p_nrm: []const Vec3d,
-        bv: []const f64,
-        g_e: *const autodiff.Expression,
-        h_e: *const autodiff.Expression,
-        eps_opt: ?*const autodiff.Expression,
-        c_opt: ?*const autodiff.Expression,
-        d_min: Vec3d,
-        d_max: Vec3d,
-        cd: f64,
-        alloc: std.mem.Allocator,
-
-        fn mapInside(self: *@This(), pk: u32) !u32 {
-            if (self.remap[pk] != std.math.maxInt(u32)) return self.remap[pk];
-            const idx: u32 = @intCast(self.brep.vertices.items.len);
-            try self.brep.vertices.append(self.alloc, self.p_pos[pk]);
-            try self.brep.normals.append(self.alloc, self.p_nrm[pk]);
-            try self.is_sbnd.append(self.alloc, false);
-            self.remap[pk] = idx;
-            return idx;
-        }
-
-        fn cutEdge(self: *@This(), va: u32, vb: u32) !u32 {
-            const lo = @min(va, vb);
-            const hi = @max(va, vb);
-            const key = (@as(u64, lo) << 32) | @as(u64, hi);
-            if (self.cuts.get(key)) |ex| return ex;
-
-            const a_in = (self.bv[va] <= 0.0);
-            const pin = if (a_in) self.p_pos[va] else self.p_pos[vb];
-            const pout = if (a_in) self.p_pos[vb] else self.p_pos[va];
-            const edge_len = @max(1e-12 * self.cd, pout.sub(pin).length());
-
-            var t0: f64 = 0.0;
-            var t1: f64 = 1.0;
-            for (0..16) |_| {
-                const tm = 0.5 * (t0 + t1);
-                const pm = pin.add(pout.sub(pin).scale(tm));
-                if (evalClipEff(self.c_opt, self.d_min, self.d_max, pm) <= 0.0) {
-                    t0 = tm;
-                } else {
-                    t1 = tm;
-                }
-            }
-            var p = pin.add(pout.sub(pin).scale(0.5 * (t0 + t1)));
-            const p_bisect = p;
-
-            const same_sheet = ((va & 1) == (vb & 1));
-            var nrm = self.p_nrm[va].add(self.p_nrm[vb]);
-
-            if (same_sheet) {
-                const sign: f64 = if ((va & 1) == 0) 1.0 else -1.0;
-                const max_step = 0.35 * edge_len;
-                for (0..4) |_| {
-                    var gg: [3]f64 = undefined;
-                    const gv = self.g_e.evalGrad3(p.x, p.y, p.z, &gg);
-                    const ht = evalHalfThickAndGrad(self.h_e, self.eps_opt, p);
-                    const f1 = gv - sign * ht.h_eff;
-                    const g1 = Vec3d.init(gg[0], gg[1], gg[2]).sub(ht.grad.scale(sign));
-
-                    const bg = evalClipEffGrad(self.c_opt, self.d_min, self.d_max, p, 1e-5 * self.cd);
-                    const g2 = bg.grad;
-                    const m11 = g1.normSq();
-                    const m12 = g1.dot(g2);
-                    const m22 = g2.normSq();
-                    const det = m11 * m22 - m12 * m12;
-                    if (!(m11 > 1e-24) or !(m22 > 1e-24) or !(det > 1e-16 * m11 * m22)) break;
-
-                    const a1 = (m22 * (-f1) - m12 * (-bg.val)) / det;
-                    const a2 = (-m12 * (-f1) + m11 * (-bg.val)) / det;
-                    var dp = g1.scale(a1).add(g2.scale(a2));
-                    const dp_len = dp.length();
-                    if (!std.math.isFinite(dp_len)) break;
-                    if (dp_len > max_step) dp = dp.scale(max_step / dp_len);
-                    const cand_p = p.add(dp);
-                    if (cand_p.sub(p_bisect).length() > 0.75 * self.cd) break;
-                    p = cand_p;
-                }
-                // Corner safety guard: keep vertex strictly within B_eff <= 0
-                for (0..3) |_| {
-                    const bg = evalClipEffGrad(self.c_opt, self.d_min, self.d_max, p, 1e-5 * self.cd);
-                    if (bg.val <= 1e-6 * @min(self.cd, edge_len)) break;
-                    const g2 = bg.grad.normSq();
-                    if (!(g2 > 1e-24)) break;
-                    var push = bg.grad.scale(-bg.val / g2);
-                    if (push.length() > 0.75 * self.cd) push = push.scale((0.75 * self.cd) / push.length());
-                    p = p.add(push);
-                }
-                var gf: [3]f64 = undefined;
-                _ = self.g_e.evalGrad3(p.x, p.y, p.z, &gf);
-                const gfv = Vec3d.init(gf[0], gf[1], gf[2]).scale(sign);
-                if (gfv.normSq() > 1e-24) nrm = gfv;
-            } else {
-                const bg = evalClipEffGrad(self.c_opt, self.d_min, self.d_max, p, 1e-5 * self.cd);
-                if (bg.grad.normSq() > 1e-24) nrm = bg.grad;
-            }
-
-            if (nrm.normSq() > 1e-24) {
-                nrm = nrm.normalize();
-            } else {
-                nrm = Vec3d.init(0.0, 0.0, 1.0);
-            }
-
-            const idx: u32 = @intCast(self.brep.vertices.items.len);
-            try self.brep.vertices.append(self.alloc, p);
-            try self.brep.normals.append(self.alloc, nrm);
-            try self.is_sbnd.append(self.alloc, same_sheet);
-            try self.cuts.put(key, idx);
-            return idx;
-        }
-
-        fn emitTri(self: *@This(), v0: u32, v1: u32, v2: u32, tid: surface_brep.TopoId) !void {
-            if (v0 == v1 or v1 == v2 or v2 == v0) return;
-            try self.brep.indices.appendSlice(self.alloc, &[_]u32{ v0, v1, v2 });
-            try self.brep.triangle_to_topo_id.append(self.alloc, tid);
-        }
-
-        fn clipSheetTri(self: *@This(), va: u32, vb: u32, vc: u32, tid: surface_brep.TopoId) !void {
-            const ina = (self.bv[va] <= 0.0);
-            const inb = (self.bv[vb] <= 0.0);
-            const inc = (self.bv[vc] <= 0.0);
-            const in_cnt: usize = @as(usize, @intFromBool(ina)) + @as(usize, @intFromBool(inb)) + @as(usize, @intFromBool(inc));
-
-            if (in_cnt == 0) {
-                return;
-            } else if (in_cnt == 3) {
-                try self.emitTri(try self.mapInside(va), try self.mapInside(vb), try self.mapInside(vc), tid);
-            } else if (in_cnt == 1) {
-                const rot: [3]u32 = if (ina) .{ va, vb, vc } else if (inb) .{ vb, vc, va } else .{ vc, va, vb };
-                try self.emitTri(try self.mapInside(rot[0]), try self.cutEdge(rot[0], rot[1]), try self.cutEdge(rot[0], rot[2]), tid);
-            } else {
-                const rot: [3]u32 = if (!inc) .{ va, vb, vc } else if (!ina) .{ vb, vc, va } else .{ vc, va, vb };
-                const m0 = try self.mapInside(rot[0]);
-                const m1 = try self.mapInside(rot[1]);
-                const c12 = try self.cutEdge(rot[1], rot[2]);
-                const c02 = try self.cutEdge(rot[0], rot[2]);
-                try self.emitTri(m0, m1, c12, tid);
-                try self.emitTri(m0, c12, c02, tid);
-            }
-        }
-
-        fn clipTetCap(self: *@This(), q: [4]u32, tid: surface_brep.TopoId) !void {
-            var in_arr: [4]u8 = undefined;
-            var out_arr: [4]u8 = undefined;
-            var in_n: usize = 0;
-            var out_n: usize = 0;
-            for (0..4) |k| {
-                if (self.bv[q[k]] <= 0.0) {
-                    in_arr[in_n] = @intCast(k);
-                    in_n += 1;
-                } else {
-                    out_arr[out_n] = @intCast(k);
-                    out_n += 1;
-                }
-            }
-            if (in_n == 0 or in_n == 4) return;
-
-            if (in_n == 1) {
-                const ki = in_arr[0];
-                const o0 = out_arr[0];
-                var o1 = out_arr[1];
-                var o2 = out_arr[2];
-                if ((ki % 2) == 1) {
-                    const tmp = o1;
-                    o1 = o2;
-                    o2 = tmp;
-                }
-                const c0 = try self.cutEdge(q[ki], q[o0]);
-                const c1 = try self.cutEdge(q[ki], q[o1]);
-                const c2 = try self.cutEdge(q[ki], q[o2]);
-                try self.emitTri(c0, c1, c2, tid);
-            } else if (in_n == 3) {
-                const ko = out_arr[0];
-                const in0 = in_arr[0];
-                var in1 = in_arr[1];
-                var in2 = in_arr[2];
-                if (((3 - ko) % 2) == 1) {
-                    const tmp = in1;
-                    in1 = in2;
-                    in2 = tmp;
-                }
-                const c0 = try self.cutEdge(q[in0], q[ko]);
-                const c1 = try self.cutEdge(q[in1], q[ko]);
-                const c2 = try self.cutEdge(q[in2], q[ko]);
-                try self.emitTri(c0, c1, c2, tid);
-            } else {
-                // in_n == 2
-                const ka = in_arr[0];
-                const kb = in_arr[1];
-                var kc = out_arr[0];
-                var kd = out_arr[1];
-                const inv: usize = @as(usize, @intFromBool(ka > kc)) +
-                    @as(usize, @intFromBool(ka > kd)) +
-                    @as(usize, @intFromBool(kb > kc)) +
-                    @as(usize, @intFromBool(kb > kd));
-                if ((inv % 2) == 1) {
-                    const tmp = kc;
-                    kc = kd;
-                    kd = tmp;
-                }
-                const cAC = try self.cutEdge(q[ka], q[kc]);
-                const cAD = try self.cutEdge(q[ka], q[kd]);
-                const cBD = try self.cutEdge(q[kb], q[kd]);
-                const cBC = try self.cutEdge(q[kb], q[kc]);
-                try self.emitTri(cAC, cAD, cBD, tid);
-                try self.emitTri(cAC, cBD, cBC, tid);
-            }
-        }
-    };
-
-    var clip_ctx = ClipCtx{
+    var clip_ctx = PrismClipContext{
         .brep = &brep,
         .remap = vert_remap,
         .is_sbnd = &is_sheet_bnd_vert,
@@ -2704,49 +4367,7 @@ fn tryMeshMedialOffsetShell(
         const va = med_brep.indices.items[t * 3 + 0];
         const vb = med_brep.indices.items[t * 3 + 1];
         const vc = med_brep.indices.items[t * 3 + 2];
-        if (va == vb or vb == vc or vc == va) continue;
-
-        const p_ids = [6]u32{ 2 * va, 2 * vb, 2 * vc, 2 * va + 1, 2 * vb + 1, 2 * vc + 1 };
-        var in_cnt: usize = 0;
-        for (p_ids) |pk| {
-            if (b_vals[pk] <= 0.0) in_cnt += 1;
-        }
-        if (in_cnt == 0) continue;
-
-        if (in_cnt == 6) {
-            const tp0 = clip_ctx.mapInside(2 * va) catch return false;
-            const tp1 = clip_ctx.mapInside(2 * vb) catch return false;
-            const tp2 = clip_ctx.mapInside(2 * vc) catch return false;
-            clip_ctx.emitTri(tp0, tp1, tp2, face_id) catch return false;
-
-            const bt0 = clip_ctx.mapInside(2 * va + 1) catch return false;
-            const bt1 = clip_ctx.mapInside(2 * vb + 1) catch return false;
-            const bt2 = clip_ctx.mapInside(2 * vc + 1) catch return false;
-            clip_ctx.emitTri(bt0, bt2, bt1, face_id) catch return false;
-            continue;
-        }
-
-        // Exposed + and - sheet faces clipped to B_eff <= 0
-        clip_ctx.clipSheetTri(2 * va, 2 * vb, 2 * vc, face_id) catch return false;
-        clip_ctx.clipSheetTri(2 * va + 1, 2 * vc + 1, 2 * vb + 1, face_id) catch return false;
-
-        // Rotate cyclically so r0 = min(va, vb, vc) for canonical Dompierre 3-tet prism decomposition
-        const r: [3]u32 = if (va < vb and va < vc) .{ va, vb, vc } else if (vb < vc) .{ vb, vc, va } else .{ vc, va, vb };
-        const b0 = 2 * r[0] + 1;
-        const b1 = 2 * r[1] + 1;
-        const b2 = 2 * r[2] + 1;
-        const t0 = 2 * r[0];
-        const t1 = 2 * r[1];
-        const t2 = 2 * r[2];
-
-        const tets: [3][4]u32 = if (r[1] < r[2])
-            .{ .{ b0, b1, b2, t2 }, .{ b0, b1, t2, t1 }, .{ b0, t1, t2, t0 } }
-        else
-            .{ .{ b0, b1, b2, t1 }, .{ b0, t1, b2, t2 }, .{ b0, t1, t2, t0 } };
-
-        for (tets) |tet| {
-            clip_ctx.clipTetCap(tet, rim_face_id) catch return false;
-        }
+        clip_ctx.clipPrism(va, vb, vc, face_id, rim_face_id) catch return false;
     }
 
     const out_v_cnt = brep.vertices.items.len;
@@ -2774,6 +4395,7 @@ fn tryMeshMedialOffsetShell(
         }
     }
 
+    brep.is_exact_medial_shell = true;
     surface_brep.solid_brep_store.put(handle, brep) catch return false;
     last_thin_sheet_triggered = true;
     last_folds_before_repair = 0;
@@ -4035,4 +5657,80 @@ test "Scale-invariant standard Dual Contouring on R = 500 mm large sphere and R 
         const r = @sqrt(v.x * v.x + v.y * v.y + v.z * v.z);
         try std.testing.expectApproxEqAbs(@as(f64, 0.005), r, 0.0001);
     }
+}
+
+test "Periodic thin-shell Regime 1: w=128 mm, cell_size=32 mm, wall_t=0.05 mm stays watertight and exact" {
+    const p128_expr =
+        "r_intersect(abs_smooth(0.7*(sin(2*3.141592653589793/32.0*x)*cos(2*3.141592653589793/32.0*y) + " ++
+        "sin(2*3.141592653589793/32.0*y)*cos(2*3.141592653589793/32.0*z) + " ++
+        "sin(2*3.141592653589793/32.0*z)*cos(2*3.141592653589793/32.0*x)) + " ++
+        "0.2*(cos(2*3.141592653589793/32.0*x)+cos(2*3.141592653589793/32.0*y)+cos(2*3.141592653589793/32.0*z)), 1e-4) - " ++
+        "(0.5 * (2*3.141592653589793/32.0) * 0.05 * (1.0 + 0.25 * (z / 128.0 - 0.5))), " ++
+        "r_intersect(abs_smooth(x, 1e-3) - 63.7, r_intersect(abs_smooth(y, 1e-3) - 63.7, r_intersect(-0.2 - z, z - 128.2))))";
+    const expr_h = autodiff.expr_compile(p128_expr.ptr, p128_expr.len);
+    const bbox = [_]f64{ -64.0, -64.0, -0.5, 64.0, 64.0, 128.5 };
+
+    const h = solid_implicit_field_WithParams(expr_h, &bbox, 5, 1e-4);
+    try std.testing.expect(h != 0);
+    defer freeImplicitSolid(h);
+
+    try std.testing.expect(last_thin_sheet_triggered);
+    try std.testing.expect(!periodic_pack_store.contains(h));
+    const mesh = surface_brep.solid_brep_store.getPtr(h).?;
+    const vol = try assertWatertightAndVolume(mesh);
+    try std.testing.expect(vol > 7_000.0 and vol < 12_500.0);
+    for (mesh.vertices.items) |v| {
+        try std.testing.expect(@abs(v.x) <= 63.72 and @abs(v.y) <= 63.72);
+        try std.testing.expect(v.z >= -0.22 and v.z <= 128.22);
+    }
+}
+
+test "Periodic thin-shell Regime 2: w=512 mm, cell_size=32 mm, wall_t=0.05 mm builds instanced pack" {
+    const p512_expr =
+        "r_intersect(abs_smooth(0.7*(sin(2*3.141592653589793/32.0*x)*cos(2*3.141592653589793/32.0*y) + " ++
+        "sin(2*3.141592653589793/32.0*y)*cos(2*3.141592653589793/32.0*z) + " ++
+        "sin(2*3.141592653589793/32.0*z)*cos(2*3.141592653589793/32.0*x)) + " ++
+        "0.2*(cos(2*3.141592653589793/32.0*x)+cos(2*3.141592653589793/32.0*y)+cos(2*3.141592653589793/32.0*z)), 1e-4) - " ++
+        "(0.5 * (2*3.141592653589793/32.0) * 0.05 * (1.0 + 0.25 * (z / 512.0 - 0.5))), " ++
+        "r_intersect(abs_smooth(x, 1e-3) - 255.7, r_intersect(abs_smooth(y, 1e-3) - 255.7, r_intersect(-0.2 - z, z - 512.2))))";
+    const expr_h = autodiff.expr_compile(p512_expr.ptr, p512_expr.len);
+    const bbox = [_]f64{ -256.0, -256.0, -0.5, 256.0, 256.0, 512.5 };
+
+    const h = solid_implicit_field_WithParams(expr_h, &bbox, 5, 1e-4);
+    try std.testing.expect(h != 0);
+    defer freeImplicitSolid(h);
+
+    try std.testing.expect(last_thin_sheet_triggered);
+    const pack = periodic_pack_store.getPtr(h).?;
+    try std.testing.expect(pack.total_tris > 1_000_000);
+    try std.testing.expect(pack.templates.items.len <= 200);
+    try std.testing.expectApproxEqAbs(@as(f64, -255.7), pack.bbox[0], 0.15);
+    try std.testing.expectApproxEqAbs(@as(f64, 255.7), pack.bbox[3], 0.15);
+    try std.testing.expectApproxEqAbs(@as(f64, -0.2), pack.bbox[2], 0.15);
+    try std.testing.expectApproxEqAbs(@as(f64, 512.2), pack.bbox[5], 0.15);
+    const mesh = surface_brep.solid_brep_store.getPtr(h).?;
+    try std.testing.expectEqual(@as(usize, 0), mesh.indices.items.len);
+    const vol = mesh.computeEnclosedVolume();
+    try std.testing.expect(vol > 450_000.0 and vol < 750_000.0);
+}
+
+test "Periodic thin-shell Regime 2: curved ellipsoid wing envelope clipping stays clean and leak-free" {
+    const wing_expr =
+        "r_intersect(abs_smooth(sin(2*3.141592653589793/20.0*x)*cos(2*3.141592653589793/20.0*y) + " ++
+        "sin(2*3.141592653589793/20.0*y)*cos(2*3.141592653589793/20.0*z) + " ++
+        "sin(2*3.141592653589793/20.0*z)*cos(2*3.141592653589793/20.0*x), 1e-4) - " ++
+        "(0.5 * (2*3.141592653589793/20.0) * 0.25), " ++
+        "sqrt((x / 200.0)^2 + (y / 100.0)^2 + (z / 40.0)^2 + 1e-8) - 1.0)";
+    const expr_h = autodiff.expr_compile(wing_expr.ptr, wing_expr.len);
+    const bbox = [_]f64{ -200.0, -100.0, -40.0, 200.0, 100.0, 40.0 };
+
+    const h = solid_implicit_field_WithParams(expr_h, &bbox, 5, 1e-4);
+    try std.testing.expect(h != 0);
+    defer freeImplicitSolid(h);
+
+    try std.testing.expect(last_thin_sheet_triggered);
+    const pack = periodic_pack_store.getPtr(h).?;
+    const mesh = surface_brep.solid_brep_store.getPtr(h).?;
+    try std.testing.expect(pack.total_tris > 100_000);
+    try std.testing.expect(mesh.computeEnclosedVolume() > 10_000.0);
 }

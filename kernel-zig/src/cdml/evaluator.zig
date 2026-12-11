@@ -633,7 +633,7 @@ pub fn cdml_eval_document(xml_ptr: [*]const u8, xml_len: usize) u32 {
     tess_export.freeDynamicExportBuffers();
 
     // 6. Process <body> and <exports> (§4–§12)
-    return executeBodyAndExports(ev);
+    return executeBodyAndExports(ev, false);
 }
 
 pub fn cdml_set_var(id_ptr: [*]const u8, id_len: usize, value_f64: f64) u32 {
@@ -677,7 +677,7 @@ pub fn cdml_set_var(id_ptr: [*]const u8, id_len: usize, value_f64: f64) u32 {
         }
     }
 
-    return executeBodyAndExports(ev);
+    return executeBodyAndExports(ev, true);
 }
 
 pub fn cdml_get_probe_value(id_ptr: [*]const u8, id_len: usize, out_f64_ptr: *f64) u32 {
@@ -697,7 +697,7 @@ pub fn cdml_get_probe_value(id_ptr: [*]const u8, id_len: usize, out_f64_ptr: *f6
 // Body & Exports Pipeline
 // ============================================================================
 
-pub fn executeBodyAndExports(ev: *DocumentEvaluator) u32 {
+pub fn executeBodyAndExports(ev: *DocumentEvaluator, skip_heavy_file_exports: bool) u32 {
     const root = ev.root_node orelse return types.ERR_XML_SYNTAX;
     const alloc = ev.allocator;
     ev.syncVarValues() catch {};
@@ -871,6 +871,7 @@ pub fn executeBodyAndExports(ev: *DocumentEvaluator) u32 {
                     ev.last_tess_solid_h = solid_h;
                 }
             } else if (std.mem.eql(u8, exp.tag, "step")) {
+                if (skip_heavy_file_exports) continue;
                 const target_id = exp.getAttr("target") orelse (exp.getAttr("source") orelse "");
                 const solid_h = ev.solids.get(target_id) orelse ev.active_solid_h;
                 if (solid_h != 0) {
@@ -882,10 +883,14 @@ pub fn executeBodyAndExports(ev: *DocumentEvaluator) u32 {
                     }
                 }
             } else if (std.mem.eql(u8, exp.tag, "stl")) {
+                if (skip_heavy_file_exports) continue;
                 const target_id = exp.getAttr("target") orelse (exp.getAttr("source") orelse "");
                 const solid_h = ev.solids.get(target_id) orelse ev.active_solid_h;
                 const binary = if (exp.getAttr("format")) |fmt| std.mem.eql(u8, fmt, "binary") else (if (exp.getAttr("binary")) |b| std.mem.eql(u8, b, "true") else true);
                 if (solid_h != 0) {
+                    if (implicit_field.periodic_pack_store.getPtr(solid_h)) |pk| {
+                        if (pk.total_tris > 400_000) continue;
+                    }
                     var out_buf: std.ArrayList(u8) = .empty;
                     defer out_buf.deinit(alloc);
                     const stl_len = tess_export.solid_export_stl(solid_h, binary, &out_buf);
