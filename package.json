@@ -6,7 +6,8 @@
   "description": "Browser-based parametric B-Rep CAD application using a Zig WebAssembly kernel, C++ Differential Oracle Harness, and Three.js Web Worker frontend",
   "workspaces": [
     "web-app",
-    "packages/*"
+    "packages/core-sdk",
+    "packages/kernel-sdk"
   ],
   "scripts": {
     "dev": "npm --prefix web-app run dev",

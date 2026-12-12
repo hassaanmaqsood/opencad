@@ -102,7 +102,29 @@ res = doc.evaluate()
 print("Volume (mm^3):", res.probe("vol"))
 ```
 
-## 5. Building from Source (Zig Kernel + Studio)
+## 5. Microcontrollers & Embedded Systems (`opencad-edge` — Experimental)
+
+> **Experimental build:** `opencad-edge` (`packages/edge-sdk`) is an early microcontroller port using single-precision `float` SDFs, zero-buffer streaming primitives, and coarse fixed-grid Surface Nets without `malloc`, CDML parsing, NURBS, or STEP export. APIs may change before `v2.0`.
+
+Run code-first C99/C++17 CAD primitives and Rvachev R-function CSG directly on ESP32, AVR, RISC-V, RP2040, or STM32 via PlatformIO, Arduino, ESP-IDF, or CMake:
+
+```cpp
+#include <opencad_edge.hpp>
+
+static oc::Scene scene;
+static oc::Solid solid;
+
+void build_part() {
+  scene.clear()
+       .addBox(oc::v3(0, 0, 0), oc::v3(24, 18, 8), OC_OP_UNION)
+       .addCylinder(oc::v3(0, 0, 0), 5.0f, 12.0f, 16, OC_OP_DIFF);
+  scene.evaluate(solid);
+}
+```
+
+See the full [Embedded & Microcontroller Usage Guide](/guide/edge-sdk) for memory profiles (`TINY` / `COMPACT` / `FULL`), AVR `0 B` `.bss` streaming, and hardware caveats.
+
+## 6. Building from Source (Zig Kernel + Studio)
 
 Prerequisites: **Zig 0.14+** and **Node.js 20+**.
 

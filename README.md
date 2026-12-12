@@ -14,7 +14,7 @@
 
 ## Stability Notice
 
-OpenCAD is in active development. Core operations pass verification tests, but five areas remain experimental:
+OpenCAD is in active development. Core operations pass verification tests, but six areas remain experimental:
 
 1. **Nonlinear Constraint Solver:**
    The solver handles simple orthogonal profiles and convex shapes. Sketches with over-constrained dimensions or near-collinear tangent lines may fail to converge.
@@ -30,6 +30,9 @@ OpenCAD is in active development. Core operations pass verification tests, but f
 
 5. **CDML Schema:**
    The XML schema and language bindings will evolve before version 2.1. Do not expect long-term API stability yet.
+
+6. **Embedded Edge SDK (`packages/edge-sdk` / `opencad-edge`):**
+   An experimental zero-heap C99/C++17 extraction (`float` precision, coarse fixed-grid Surface Nets, zero CDML requirement) for microcontrollers such as ESP32, AVR, RISC-V, RP2040, and STM32. It omits NURBS, the 2D QR constraint solver, and STEP export, and APIs/profile defaults may change before version 2.0.
 
 ---
 
@@ -213,6 +216,10 @@ stl_bytes = res.to_stl()
 ### 5. Offline Single-File Studio
 
 Download `opencad-portable.html` from the release page. Double-click the file to open the CAD studio in your web browser. The file requires no server, no internet connection, and no installation.
+
+### 6. Microcontrollers & Embedded Systems (`opencad-edge` — Experimental)
+
+An experimental freestanding C99/C++17 library lives in [`packages/edge-sdk/`](./packages/edge-sdk) (packaged as `opencad-edge` for PlatformIO, Arduino Library Manager, ESP-IDF, and CMake) for ESP32, AVR, RISC-V, RP2040, and STM32 without CDML or dynamic memory allocation. See [`packages/edge-sdk/README.md`](./packages/edge-sdk/README.md) and [`docs/guide/edge-sdk.md`](./docs/guide/edge-sdk.md) for profile sizing (`TINY` / `COMPACT` / `FULL`) and hardware caveats.
 
 ---
 

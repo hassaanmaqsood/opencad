@@ -19,3 +19,7 @@ docs/.vitepress/cache/
 docs/.vitepress/dist/
 dist-pages/
 dist-publish/
+
+# Edge SDK local build artifacts
+packages/edge-sdk/build/
+packages/edge-sdk/.pio/

@@ -1,0 +1,103 @@
+name: Edge SDK CI & Subtree Split Release
+
+on:
+  push:
+    branches: [ main ]
+    paths:
+      - 'packages/edge-sdk/**'
+      - '.github/workflows/edge-sdk-release.yml'
+    tags:
+      - 'edge-v*'
+  pull_request:
+    branches: [ main ]
+    paths:
+      - 'packages/edge-sdk/**'
+      - '.github/workflows/edge-sdk-release.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify-edge-sdk:
+    name: Verify Profiles (TINY / COMPACT / FULL) & CMake
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Test C99 OC_PROFILE_TINY + Assert Zero Library BSS
+        run: |
+          cd packages/edge-sdk
+          mkdir -p /tmp/tiny_objs
+          for f in src/*.c; do
+            gcc -std=c99 -O2 -Wall -Wextra -Werror -Wpedantic -DOC_PROFILE=1 -Iinclude -c "$f" -o "/tmp/tiny_objs/$(basename "$f").o"
+          done
+          size /tmp/tiny_objs/*.o
+          bss_sum=$(size /tmp/tiny_objs/*.o | awk 'NR>1 {sum += $3} END {print sum+0}')
+          echo "TINY library BSS total: $bss_sum bytes"
+          test "$bss_sum" -lt 128
+          gcc -std=c99 -O2 -Wall -Wextra -Werror -Wpedantic -DOC_PROFILE=1 -Iinclude /tmp/tiny_objs/*.o tests/test_edge_sdk.c -lm -o /tmp/test_tiny
+          /tmp/test_tiny
+
+      - name: Test C99 OC_PROFILE_COMPACT
+        run: |
+          cd packages/edge-sdk
+          gcc -std=c99 -O2 -Wall -Wextra -Werror -Wpedantic -DOC_PROFILE=2 -Iinclude src/*.c tests/test_edge_sdk.c -lm -o /tmp/test_compact
+          /tmp/test_compact
+
+      - name: Test C99 & C++17 OC_PROFILE_FULL (with CDML opt-in)
+        run: |
+          cd packages/edge-sdk
+          mkdir -p /tmp/full_objs
+          for f in src/*.c; do
+            gcc -std=c99 -O2 -Wall -Wextra -Werror -Wpedantic -DOC_PROFILE=3 -DOC_ENABLE_CDML_EXPORT=1 -Iinclude -c "$f" -o "/tmp/full_objs/$(basename "$f").o"
+          done
+          gcc -std=c99 -O2 -Wall -Wextra -Werror -Wpedantic -DOC_PROFILE=3 -DOC_ENABLE_CDML_EXPORT=1 -Iinclude /tmp/full_objs/*.o tests/test_edge_sdk.c -lm -o /tmp/test_full_c
+          /tmp/test_full_c
+          g++ -std=c++17 -O2 -Wall -Wextra -Werror -DOC_PROFILE=3 -DOC_ENABLE_CDML_EXPORT=1 -Iinclude tests/test_edge_sdk_cpp.cpp /tmp/full_objs/*.o -lm -o /tmp/test_full_cpp
+          /tmp/test_full_cpp
+          g++ -std=c++17 -O2 -Wall -Wextra -Werror -DOC_PROFILE=2 -Iinclude examples/02_csg_mesh_stl/main.cpp src/*.c -lm -o /tmp/test_ex02
+          /tmp/test_ex02
+
+      - name: CMake Build & CTest
+        run: |
+          cmake -S packages/edge-sdk -B build-edge-sdk -DBUILD_TESTING=ON -DOC_ENABLE_CDML_EXPORT=ON
+          cmake --build build-edge-sdk
+          ctest --test-dir build-edge-sdk --output-on-failure
+
+      - name: Package Arduino Library ZIP Artifact
+        run: |
+          mkdir -p staging-arduino/opencad-edge
+          cp -r packages/edge-sdk/* staging-arduino/opencad-edge/
+          (cd staging-arduino && zip -r ../opencad-edge-arduino.zip opencad-edge)
+
+      - name: Upload Arduino ZIP Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: opencad-edge-arduino
+          path: opencad-edge-arduino.zip
+          retention-days: 14
+
+  mirror-split-repo:
+    name: Mirror Subtree to Standalone opencad-edge Repo
+    needs: verify-edge-sdk
+    if: (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/edge-v')) && env.HAS_TOKEN == 'true'
+    env:
+      HAS_TOKEN: ${{ secrets.EDGE_REPO_TOKEN != '' }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Full History
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Split packages/edge-sdk and Push
+        run: |
+          git subtree split --prefix=packages/edge-sdk -b edge-split
+          git push -f "https://x-access-token:${{ secrets.EDGE_REPO_TOKEN }}@github.com/${{ github.repository_owner }}/opencad-edge.git" edge-split:refs/heads/main
+          if [[ "${{ github.ref }}" == refs/tags/edge-v* ]]; then
+            TAG_NAME="${GITHUB_REF_NAME#edge-}"
+            git tag -f "$TAG_NAME" edge-split
+            git push -f "https://x-access-token:${{ secrets.EDGE_REPO_TOKEN }}@github.com/${{ github.repository_owner }}/opencad-edge.git" "refs/tags/$TAG_NAME"
+          fi

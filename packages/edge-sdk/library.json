@@ -1,0 +1,35 @@
+{
+  "name": "opencad-edge",
+  "version": "1.0.0",
+  "description": "Zero-heap freestanding C99/C++17 B-Rep and Implicit R-function CAD kernel for microcontrollers (ESP32, AVR, RISC-V, ARM Cortex-M, RP2040) without CDML.",
+  "keywords": [
+    "cad",
+    "b-rep",
+    "sdf",
+    "implicit",
+    "csg",
+    "stl",
+    "surfacenets",
+    "embedded",
+    "geometry"
+  ],
+  "license": "Apache-2.0",
+  "homepage": "https://github.com/hassaanmaqsood/opencad",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/hassaanmaqsood/opencad-edge.git"
+  },
+  "authors": [
+    {
+      "name": "Hassaan Maqsood",
+      "maintainer": true
+    }
+  ],
+  "frameworks": "*",
+  "platforms": "*",
+  "headers": "opencad_edge.h",
+  "build": {
+    "includeDir": "include",
+    "srcDir": "src"
+  }
+}

@@ -4,6 +4,19 @@ Release highlights, kernel milestones, and ecosystem updates for OpenCAD. For a 
 
 ---
 
+## Experimental: `opencad-edge` — Freestanding C99/C++17 Embedded CAD SDK
+*December 2026*
+
+An early **experimental** embedded build of OpenCAD (`packages/edge-sdk`, published as `opencad-edge`) is now available for microcontrollers including **ESP32 / ESP32-C3 / ESP32-S3, AVR, RISC-V, RP2040, STM32, and ARM Cortex-M**.
+
+- **Zero heap, zero CDML required:** Evaluate SDF primitives, Rvachev R-function CSG, normals, raycasts, feature edges, and Binary STL streams directly from C99 (`opencad_edge.h`) or C++17 (`opencad_edge.hpp`).
+- **Three compile-time profiles:** Scales from **`0 B` library `.bss`** (`OC_PROFILE_TINY` for 2 KB SRAM AVR) up to fixed-arena B-Rep & coarse Surface Nets CSG (`OC_PROFILE_COMPACT` / `OC_PROFILE_FULL`).
+- **Experimental caveats:** Uses single-precision `float` and bounded grids without NURBS, 2D QR constraint solving, or STEP export; APIs may change before `v2.0`.
+
+Read the [Experimental Announcement](/announcements/opencad-edge-experimental) and the [Embedded & Microcontroller Usage Guide](/guide/edge-sdk).
+
+---
+
 ## 22-Model Parametric CDML Suite & 5–15× Implicit/CSG Speedup
 *December 2026*
 
