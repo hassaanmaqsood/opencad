@@ -4,6 +4,11 @@ const memory_map = @import("memory_map.zig");
 const topo_id_mod = @import("topo/topo_id.zig");
 pub const TopoId = topo_id_mod.TopoId;
 pub const h64 = topo_id_mod.h64;
+pub const dag = @import("autodiff/dag.zig");
+pub const rewrite = @import("autodiff/rewrite.zig");
+pub const reg_tape = @import("autodiff/reg_tape.zig");
+pub const field_mipmap = @import("autodiff/field_mipmap.zig");
+pub const slice_eval = @import("autodiff/slice_eval.zig");
 
 // ============================================================================
 // Dual Numbers for Exact Analytical Forward-Mode Automatic Differentiation
@@ -888,6 +893,7 @@ fn resolveFieldDomainAndCheckAllocated(slot: u32) ?struct {
     max_y: f64,
     max_z: f64,
     is_f64: bool,
+    generation: u64,
     slice: []const u8,
 } {
     const idx = if (slot < field_slots_config.len) slot else 0;
@@ -911,6 +917,7 @@ fn resolveFieldDomainAndCheckAllocated(slot: u32) ?struct {
     var is_f64 = false;
     var used_header_bbox = false;
     var field_bytes: []const u8 = &[_]u8{};
+    var generation: u64 = 0;
 
     if (maybe_magic == memory_map.MAGIC_OCFD and maybe_ver == memory_map.FIELD_ABI_VERSION_1) {
         const dtype = std.mem.readInt(u16, hdr_bytes[0x06..0x08], .little);
@@ -919,6 +926,7 @@ fn resolveFieldDomainAndCheckAllocated(slot: u32) ?struct {
         const h_gz = std.mem.readInt(u32, hdr_bytes[0x10..0x14], .little);
         const payload_off = std.mem.readInt(u32, hdr_bytes[0x14..0x18], .little);
         const flags = std.mem.readInt(u32, hdr_bytes[0x18..0x1C], .little);
+        const hdr_gen = std.mem.readInt(u32, hdr_bytes[0x1C..0x20], .little);
 
         if (h_gx < 2 or h_gy < 2 or h_gz < 2) return null;
         if (payload_off < 64) return null;
@@ -942,6 +950,15 @@ fn resolveFieldDomainAndCheckAllocated(slot: u32) ?struct {
         const v_mid = readRawScalar(field_bytes, voxel_count / 2, is_f64);
         const is_populated = (ready_flag or @abs(v0) > 1e-9 or @abs(v_mid) > 1e-9) and std.math.isFinite(v0);
         if (!is_populated) return null;
+        // Include payload sample hash alongside header generation so in-place test writes without bumping hdr_gen also invalidate cleanly
+        var h_gen: u64 = (@as(u64, hdr_gen) << 32) ^ @as(u64, payload_bytes);
+        const stride = @max(@as(usize, 1), voxel_count / 16);
+        var si: usize = 0;
+        while (si < voxel_count) : (si += stride) {
+            const sv: u64 = @bitCast(readRawScalar(field_bytes, si, is_f64));
+            h_gen = (h_gen *% 0x9e3779b97f4a7c15) ^ sv;
+        }
+        generation = h_gen;
 
         if ((flags & memory_map.FIELD_FLAG_HAS_BBOX) != 0) {
             const hb0: f64 = @floatCast(@as(f32, @bitCast(std.mem.readInt(u32, hdr_bytes[0x20..0x24], .little))));
@@ -973,6 +990,14 @@ fn resolveFieldDomainAndCheckAllocated(slot: u32) ?struct {
         if (!is_populated) {
             return null; // Unallocated / unpopulated slot -> return default with 0 derivative
         }
+        var h_gen: u64 = 0x517cc1b727220a95 ^ @as(u64, byte_len);
+        const stride = @max(@as(usize, 1), voxel_count / 16);
+        var si: usize = 0;
+        while (si < voxel_count) : (si += stride) {
+            const sv: u64 = @bitCast(readRawScalar(field_bytes, si, false));
+            h_gen = (h_gen *% 0x9e3779b97f4a7c15) ^ sv;
+        }
+        generation = h_gen;
     }
 
     if (!cfg.active and !used_header_bbox) {
@@ -1005,6 +1030,7 @@ fn resolveFieldDomainAndCheckAllocated(slot: u32) ?struct {
         .max_y = max_y,
         .max_z = max_z,
         .is_f64 = is_f64,
+        .generation = generation,
         .slice = field_bytes,
     };
 }
@@ -1227,15 +1253,21 @@ pub fn sampleFieldTrilinearInterval(slot: u32, x: Interval, y: Interval, z: Inte
     const cell_z1: u32 = @min(@as(u32, @intFromFloat(@floor(uz_max))), info.gz - 2);
 
     if (cell_x0 != cell_x1 or cell_y0 != cell_y1 or cell_z0 != cell_z1) {
-        var iz: u32 = cell_z0;
-        while (iz <= cell_z1 + 1) : (iz += 1) {
-            var iy: u32 = cell_y0;
-            while (iy <= cell_y1 + 1) : (iy += 1) {
-                var ix: u32 = cell_x0;
-                while (ix <= cell_x1 + 1) : (ix += 1) {
-                    const v = readVoxel(info.slice, info.gx, info.gy, ix, iy, iz, info.is_f64);
-                    if (v < lo) lo = v;
-                    if (v > hi) hi = v;
+        if (field_mipmap.getOrBuildPyramid(slot, info.generation, info.slice, info.gx, info.gy, info.gz, info.is_f64)) |pyr| {
+            const q = pyr.queryNodeRangeO1(cell_x0, cell_x1 + 1, cell_y0, cell_y1 + 1, cell_z0, cell_z1 + 1);
+            if (q.lo < lo) lo = q.lo;
+            if (q.hi > hi) hi = q.hi;
+        } else {
+            var iz: u32 = cell_z0;
+            while (iz <= cell_z1 + 1) : (iz += 1) {
+                var iy: u32 = cell_y0;
+                while (iy <= cell_y1 + 1) : (iy += 1) {
+                    var ix: u32 = cell_x0;
+                    while (ix <= cell_x1 + 1) : (ix += 1) {
+                        const v = readVoxel(info.slice, info.gx, info.gy, ix, iy, iz, info.is_f64);
+                        if (v < lo) lo = v;
+                        if (v > hi) hi = v;
+                    }
                 }
             }
         }
@@ -4199,4 +4231,12 @@ test "Bidirectional Solver Field ABI v1 (OCFD header + f64 payload) trilinear sa
     try std.testing.expectApproxEqAbs(@as(f64, 2.0), res3.dx, 1e-9);
     try std.testing.expectApproxEqAbs(@as(f64, 5.0), res3.dy, 1e-9);
     try std.testing.expectApproxEqAbs(@as(f64, 10.0), res3.dz, 1e-9);
+}
+
+test "K1-K5 autodiff submodules" {
+    _ = dag;
+    _ = rewrite;
+    _ = reg_tape;
+    _ = field_mipmap;
+    _ = slice_eval;
 }

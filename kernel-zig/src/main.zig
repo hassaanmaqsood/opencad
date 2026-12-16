@@ -67,6 +67,7 @@ pub const curve_wire = @import("curve_wire.zig");
 pub const surface_brep = @import("surface_brep.zig");
 pub const implicit_field = @import("implicit_field.zig");
 pub const tess_export = @import("tess_export.zig");
+pub const gpu_tape = @import("gpu_tape.zig");
 
 // Global handle registry
 var next_handle: u64 = 1;
@@ -137,6 +138,8 @@ pub export fn cad_kernel_deinit() CadStatus {
     wasm_stl_export_buf.deinit(alloc);
     wasm_stl_export_buf = .empty;
     hlr_free_buffers();
+    autodiff.field_mipmap.resetAllMipmaps();
+    gpu_tape.resetGpuTape();
     cached_hlr_segs.deinit(alloc);
     cached_hlr_segs = .empty;
     cached_hlr_pts.deinit(alloc);
@@ -2237,6 +2240,8 @@ test "Milestone 1B+1C: CDML v1.1 ergonomics (XY chart, polyline, gt assert) + a3
     const bmp_bytes = get_render_ptr().?[0..get_render_len()];
     try std.testing.expect(bmp_bytes.len == 54 + 128 * 96 * 3 and bmp_bytes[0] == 'B' and bmp_bytes[1] == 'M');
     hlr_free_buffers();
+    autodiff.field_mipmap.resetAllMipmaps();
+    gpu_tape.resetGpuTape();
 }
 
 test "Section View: CDML <section-view> parsing, exact plane slicer, cross-hatched SVG/DXF, and 2D SDF slice" {
@@ -2285,6 +2290,8 @@ test "Section View: CDML <section-view> parsing, exact plane slicer, cross-hatch
     try std.testing.expect(gptr[4 + 10 * 21 + 10] < -4.0);
     try std.testing.expect(gptr[4 + 0 * 21 + 0] > 4.0);
     hlr_free_buffers();
+    autodiff.field_mipmap.resetAllMipmaps();
+    gpu_tape.resetGpuTape();
 }
 
 test "Milestone 2: External DXF import + <variant-set> + sweep evaluation" {
@@ -2515,6 +2522,8 @@ test "Wave 13 C ABI: 2D/3D sketch, datums, threads, holes, and assembly motion" 
 pub export fn kernel_init() void {
     _ = cad_kernel_init();
     memory_map.initControlBlock();
+    autodiff.field_mipmap.resetAllMipmaps();
+    gpu_tape.resetGpuTape();
 }
 
 pub export fn handle_free(h: u64) void {
@@ -3262,4 +3271,31 @@ pub export fn get_sdf_slice_ptr() ?[*]const f32 {
 pub export fn get_sdf_slice_len() usize {
     if (wasm_sdf_slice_buf) |b| return b.len;
     return 0;
+}
+
+pub export fn cad_prepare_implicit_reg_tape(solid_h: u64) u32 {
+    const solid = implicit_field.implicit_store.get(solid_h) orelse return 0;
+    const ep = autodiff.getExpressionPtr(solid.scalar_expr_h) orelse return 0;
+    gpu_tape.packExpressionTape(
+        ep,
+        .{ solid.bbox_min.x, solid.bbox_min.y, solid.bbox_min.z },
+        .{ solid.bbox_max.x, solid.bbox_max.y, solid.bbox_max.z },
+    ) catch return 0;
+    return gpu_tape.getTapeLen();
+}
+
+pub export fn cad_get_implicit_reg_tape_ptr() ?[*]const u8 {
+    return gpu_tape.getTapePtr();
+}
+
+pub export fn cad_get_implicit_reg_tape_len() u32 {
+    return gpu_tape.getTapeLen();
+}
+
+pub export fn cad_get_implicit_reg_tape_l_alg() f32 {
+    return gpu_tape.getTapeLAlg();
+}
+
+test "K6 GPU RegTape export bindings" {
+    _ = gpu_tape;
 }

@@ -2,6 +2,7 @@ const std = @import("std");
 const config = @import("config.zig");
 const memory = @import("memory.zig");
 const autodiff = @import("autodiff.zig");
+const gpu_tape = @import("gpu_tape.zig");
 const constraint_sys = @import("constraint_sys.zig");
 const surface_brep = @import("surface_brep.zig");
 const nurbs = @import("geom/nurbs.zig");
@@ -353,6 +354,42 @@ const OctreeContext = struct {
     clip_prune_expr: ?*const autodiff.Expression = null,
     clip_prune_pad: f64 = 0.0,
     smooth_medial_mode: bool = false,
+    reg_tape_opt: ?autodiff.reg_tape.RegTape = null,
+    hoisted_plan: ?autodiff.slice_eval.HoistedPlan = null,
+
+    fn initKeeterPipeline(self: *OctreeContext) void {
+        const ep = self.expr_ptr orelse return;
+        if (self.reg_tape_opt != null) return;
+        var dag = autodiff.dag.SsaDag.fromExpression(self.alloc, ep) catch return;
+        defer dag.deinit();
+        const dom = [3][2]f64{
+            .{ self.domain_min.x, self.domain_max.x },
+            .{ self.domain_min.y, self.domain_max.y },
+            .{ self.domain_min.z, self.domain_max.z },
+        };
+        autodiff.rewrite.optimizeDag(self.alloc, &dag, dom) catch {};
+        const l_alg = autodiff.rewrite.computeLipschitzBound(self.alloc, &dag, dom) catch 1.0;
+        var rt = autodiff.reg_tape.compileFromDag(self.alloc, &dag, 32) catch return;
+        rt.l_alg = l_alg;
+        const plan = autodiff.slice_eval.HoistedPlan.build(self.alloc, rt.clauses) catch {
+            rt.deinit();
+            return;
+        };
+        gpu_tape.packRegTape(&rt, l_alg, .{ self.domain_min.x, self.domain_min.y, self.domain_min.z }, .{ self.domain_max.x, self.domain_max.y, self.domain_max.z }) catch {};
+        self.reg_tape_opt = rt;
+        self.hoisted_plan = plan;
+    }
+
+    fn deinitKeeterPipeline(self: *OctreeContext) void {
+        if (self.hoisted_plan) |*hp| {
+            hp.deinit();
+            self.hoisted_plan = null;
+        }
+        if (self.reg_tape_opt) |*rt| {
+            rt.deinit();
+            self.reg_tape_opt = null;
+        }
+    }
 
     inline fn cellDiag(self: *const OctreeContext) f64 {
         return @max(1e-12, @sqrt(self.dx * self.dx + self.dy * self.dy + self.dz * self.dz));
@@ -904,6 +941,16 @@ const OctreeContext = struct {
         };
 
         var c_vals: [8]f64 = undefined;
+        const cmin_arr = [3]f64{
+            self.b_min.x + @as(f64, @floatFromInt(ix)) * self.dx,
+            self.b_min.y + @as(f64, @floatFromInt(iy)) * self.dy,
+            self.b_min.z + @as(f64, @floatFromInt(iz)) * self.dz,
+        };
+        const cmax_arr = [3]f64{
+            self.b_min.x + @as(f64, @floatFromInt(ix + 1)) * self.dx,
+            self.b_min.y + @as(f64, @floatFromInt(iy + 1)) * self.dy,
+            self.b_min.z + @as(f64, @floatFromInt(iz + 1)) * self.dz,
+        };
         // Batch-evaluate any uncached corners via SIMD4 when flat corner array is active
         if (self.use_flat_corners and self.expr_ptr != null) {
             var miss_k: [8]usize = undefined;
@@ -937,6 +984,30 @@ const OctreeContext = struct {
                     self.corner_valid[fi] = true;
                     self.corner_vals[fi] = res[j];
                     c_vals[miss_k[off + j]] = res[j];
+                }
+            }
+        } else if (!self.has_div and !self.smooth_medial_mode and self.reg_tape_opt != null and self.hoisted_plan != null and self.hoisted_plan.?.can_use_simd) {
+            // Tier 2: 1D axis-hoisted f32x4 SIMD corner evaluator with exact f64 safeguard near F=0
+            const rt = &self.reg_tape_opt.?;
+            const hp = &self.hoisted_plan.?;
+            const sg_eps = 1e-3 * @max(1.0, rt.l_alg * self.cellDiag());
+            var raw8: [8]f64 = undefined;
+            autodiff.slice_eval.evalCell8CornersTier2(rt, hp, cmin_arr, cmax_arr, &raw8, sg_eps);
+            for (0..8) |k| {
+                const key = packGridKey(c_coords[k][0], c_coords[k][1], c_coords[k][2]);
+                if (self.corner_cache.get(key)) |cached_v| {
+                    c_vals[k] = cached_v;
+                } else {
+                    const px = if ((k & 1) != 0) cmax_arr[0] else cmin_arr[0];
+                    const py = if ((k & 2) != 0) cmax_arr[1] else cmin_arr[1];
+                    const pz = if ((k & 4) != 0) cmax_arr[2] else cmin_arr[2];
+                    const d_dom = self.domainBoxSdf(px, py, pz);
+                    const rv = raw8[k];
+                    if (rv < 0.0 and d_dom > 0.0) self.domain_clipped_corners += 1;
+                    const val = @max(rv, d_dom);
+                    if (val <= 0.0) self.any_negative_sampled = true;
+                    self.corner_cache.put(key, val) catch {};
+                    c_vals[k] = val;
                 }
             }
         } else {
@@ -1128,7 +1199,7 @@ const OctreeContext = struct {
         var shortened_expr: autodiff.Expression = undefined;
         var next_tape_off = tape_off;
         var use_shortened = false;
-        const raw_bounds = if (self.expr_ptr) |ep| blk: {
+        const ia_bounds = if (self.expr_ptr) |ep| blk: {
             if (tape_off + ep.instructions.len <= self.tape_pool.len) {
                 const sr = ep.evalIntervalAndShorten(&box_intervals, self.tape_pool[tape_off .. tape_off + ep.instructions.len]);
                 if (sr.len > 0 and sr.len <= ep.instructions.len) {
@@ -1141,6 +1212,12 @@ const OctreeContext = struct {
             }
             break :blk ep.evalInterval(&box_intervals);
         } else autodiff.expr_eval_interval(self.expr_h, &box_intervals);
+        const raw_bounds = if (depth <= 3 and self.reg_tape_opt != null) blk: {
+            const af_iv = autodiff.slice_eval.evalRegTapeAffine(&self.reg_tape_opt.?, &box_intervals);
+            const lo = @max(ia_bounds.min, af_iv.min);
+            const hi = @min(ia_bounds.max, af_iv.max);
+            break :blk if (lo <= hi and std.math.isFinite(lo) and std.math.isFinite(hi)) Interval.init(lo, hi) else ia_bounds;
+        } else ia_bounds;
 
         // Intersect interval bounds with exact <domain> bounding box interval [d_dom_min, d_dom_max]
         const dx_min = @max(self.domain_min.x - x1, x0 - self.domain_max.x);
@@ -4363,6 +4440,11 @@ fn tryMeshPeriodicThinShell(
     last_thin_sheet_triggered = true;
     last_folds_before_repair = 0;
     last_folds_after_repair = 0;
+    if (implicit_store.get(handle)) |solid| {
+        if (autodiff.getExpressionPtr(solid.scalar_expr_h)) |ep| {
+            gpu_tape.packExpressionTape(ep, .{ solid.bbox_min.x, solid.bbox_min.y, solid.bbox_min.z }, .{ solid.bbox_max.x, solid.bbox_max.y, solid.bbox_max.z }) catch {};
+        }
+    }
     return true;
 }
 
@@ -4900,6 +4982,11 @@ fn tryMeshMedialOffsetShell(
     last_thin_sheet_triggered = true;
     last_folds_before_repair = 0;
     last_folds_after_repair = 0;
+    if (implicit_store.get(handle)) |solid| {
+        if (autodiff.getExpressionPtr(solid.scalar_expr_h)) |ep| {
+            gpu_tape.packExpressionTape(ep, .{ solid.bbox_min.x, solid.bbox_min.y, solid.bbox_min.z }, .{ solid.bbox_max.x, solid.bbox_max.y, solid.bbox_max.z }) catch {};
+        }
+    }
     return true;
 }
 
@@ -5039,6 +5126,8 @@ fn meshImplicitSolidOctree(
     defer ctx.cell_corner_comp.deinit();
     defer ctx.vert_qef_rank.deinit(alloc);
     defer ctx.active_leaves.deinit(alloc);
+    ctx.initKeeterPipeline();
+    defer ctx.deinitKeeterPipeline();
 
     // 1. Adaptive Octree subdivision with Interval Arithmetic pruning + tape shortening across root tiles
     for (0..rz) |tz| {
@@ -5364,7 +5453,7 @@ const AdaptiveOctreeBuilder = struct {
         var shortened_expr: autodiff.Expression = undefined;
         var next_tape_off = tape_off;
         var use_shortened = false;
-        const raw_bounds = if (self.ctx.expr_ptr) |ep| blk: {
+        const ia_bounds = if (self.ctx.expr_ptr) |ep| blk: {
             if (tape_off + ep.instructions.len <= self.ctx.tape_pool.len) {
                 const sr = ep.evalIntervalAndShorten(&box_intervals, self.ctx.tape_pool[tape_off .. tape_off + ep.instructions.len]);
                 if (sr.len > 0 and sr.len <= ep.instructions.len) {
@@ -5377,6 +5466,12 @@ const AdaptiveOctreeBuilder = struct {
             }
             break :blk ep.evalInterval(&box_intervals);
         } else autodiff.expr_eval_interval(self.ctx.expr_h, &box_intervals);
+        const raw_bounds = if (depth <= 3 and self.ctx.reg_tape_opt != null) blk: {
+            const af_iv = autodiff.slice_eval.evalRegTapeAffine(&self.ctx.reg_tape_opt.?, &box_intervals);
+            const lo = @max(ia_bounds.min, af_iv.min);
+            const hi = @min(ia_bounds.max, af_iv.max);
+            break :blk if (lo <= hi and std.math.isFinite(lo) and std.math.isFinite(hi)) Interval.init(lo, hi) else ia_bounds;
+        } else ia_bounds;
 
         const dx_min = @max(self.ctx.domain_min.x - cmax.x, cmin.x - self.ctx.domain_max.x);
         const dy_min = @max(self.ctx.domain_min.y - cmax.y, cmin.y - self.ctx.domain_max.y);
@@ -5410,8 +5505,15 @@ const AdaptiveOctreeBuilder = struct {
                 return self.tryBuildLeaf(depth, cmin, cmax, mask, &corner_f, true) orelse 0;
             }
             if (mask != 0 and mask != 0xFF) {
-                if (self.tryBuildLeaf(depth, cmin, cmax, mask, &corner_f, false)) |leaf_id| {
-                    return leaf_id;
+                var pv_ok = true;
+                if (self.ctx.reg_tape_opt) |*rt| {
+                    const pv = autodiff.slice_eval.checkPlantingaVegterCone(rt, &box_intervals);
+                    if (!pv.acute_cone and !pv.is_crease) pv_ok = false;
+                }
+                if (pv_ok) {
+                    if (self.tryBuildLeaf(depth, cmin, cmax, mask, &corner_f, false)) |leaf_id| {
+                        return leaf_id;
+                    }
                 }
             }
         }
@@ -5656,6 +5758,8 @@ fn meshImplicitSolidAdaptiveOctree(
     defer ctx.cell_corner_comp.deinit();
     defer ctx.vert_qef_rank.deinit(alloc);
     defer ctx.active_leaves.deinit(alloc);
+    ctx.initKeeterPipeline();
+    defer ctx.deinitKeeterPipeline();
 
     const face_id = makeTopoId(solid_id, SUBSHAPE_FACE, 1);
     var builder = AdaptiveOctreeBuilder{
