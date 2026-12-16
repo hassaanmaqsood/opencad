@@ -278,4 +278,29 @@ pub fn build(b: *std.Build) void {
         copy_cmd.addArg(b.fmt("../web-app/public/{s}", .{wt.out_name}));
         b.getInstallStep().dependOn(&copy_cmd.step);
     }
+
+    // Native Linux Headless CLI executable (`zig build cli -Doptimize=ReleaseFast`)
+    const cli_kernel_mod = b.createModule(.{
+        .root_source_file = b.path("src/main.zig"),
+        .target = target,
+        .optimize = optimize,
+        .strip = strip,
+    });
+    cli_kernel_mod.addOptions("build_config", build_config_opts);
+
+    const cli_mod = b.createModule(.{
+        .root_source_file = b.path("src/cli_main.zig"),
+        .target = target,
+        .optimize = optimize,
+        .strip = strip,
+    });
+    cli_mod.addImport("cad_kernel", cli_kernel_mod);
+
+    const cli_exe = b.addExecutable(.{
+        .name = "opencad",
+        .root_module = cli_mod,
+    });
+    const install_cli = b.addInstallArtifact(cli_exe, .{});
+    const cli_step = b.step("cli", "Build native headless opencad Linux CLI executable");
+    cli_step.dependOn(&install_cli.step);
 }

@@ -13,6 +13,8 @@ pub const ImageFormat = enum(u32) {
 pub const FLAG_HIDDEN: u32 = 0x01;
 pub const FLAG_SHADED: u32 = 0x02;
 pub const FLAG_CENTERLINES: u32 = 0x04;
+pub const FLAG_HIGHLIGHT_BOUNDARY: u32 = 0x08;
+pub const FLAG_HIGHLIGHT_BACKFACE: u32 = 0x10;
 
 const RenderTransform = struct {
     cx: f64,
@@ -112,6 +114,8 @@ fn rasterizeShadedMesh(
     mesh: *const hlr.PartEdgeMesh,
     view: hlr.ViewBasis,
     xf: RenderTransform,
+    shaded_fill: bool,
+    highlight_backface: bool,
 ) void {
     const w_i: i32 = @intCast(width);
     const h_i: i32 = @intCast(height);
@@ -146,16 +150,30 @@ fn rasterizeShadedMesh(
         if (@abs(area2) < 1e-6) continue;
         const inv_area2 = 1.0 / area2;
 
-        // Compute clean cool studio shading from triangle normal in camera coordinates
+        // Compute clean cool studio shading or backface warning tint from triangle normal in camera coordinates
         const n = mesh.normals.items[ti];
         const nr = n.dot(view.right);
         const nu = n.dot(view.up);
-        const ncam = @abs(n.dot(view.dir));
+        const ndir = n.dot(view.dir);
+        const is_backface = ndir < 0.0;
+        if (!shaded_fill and !(highlight_backface and is_backface)) continue;
+
+        const ncam = @abs(ndir);
         const ndotl = @max(0.0, nr * lx + nu * ly + ncam * lz);
-        const lum = 204.0 + 42.0 * (0.35 * ncam + 0.65 * ndotl);
-        const shade_r: u8 = @intFromFloat(std.math.clamp(@round(lum - 4.0), 170.0, 248.0));
-        const shade_g: u8 = @intFromFloat(std.math.clamp(@round(lum - 2.0), 174.0, 250.0));
-        const shade_b: u8 = @intFromFloat(std.math.clamp(@round(lum + 4.0), 182.0, 255.0));
+        var shade_r: u8 = undefined;
+        var shade_g: u8 = undefined;
+        var shade_b: u8 = undefined;
+        if (highlight_backface and is_backface) {
+            const warm = 0.35 * ncam + 0.65 * ndotl;
+            shade_r = @intFromFloat(std.math.clamp(@round(240.0 + 15.0 * warm), 220.0, 255.0));
+            shade_g = @intFromFloat(std.math.clamp(@round(118.0 + 48.0 * warm), 96.0, 180.0));
+            shade_b = @intFromFloat(std.math.clamp(@round(24.0 + 26.0 * warm), 16.0, 64.0));
+        } else {
+            const lum = 204.0 + 42.0 * (0.35 * ncam + 0.65 * ndotl);
+            shade_r = @intFromFloat(std.math.clamp(@round(lum - 4.0), 170.0, 248.0));
+            shade_g = @intFromFloat(std.math.clamp(@round(lum - 2.0), 174.0, 250.0));
+            shade_b = @intFromFloat(std.math.clamp(@round(lum + 4.0), 182.0, 255.0));
+        }
 
         const min_x = @max(0, @as(i32, @intFromFloat(@floor(@min(s0[0], @min(s1[0], s2[0]))))));
         const max_x = @min(w_i - 1, @as(i32, @intFromFloat(@ceil(@max(s0[0], @max(s1[0], s2[0]))))));
@@ -346,6 +364,32 @@ pub fn renderToImage(
     format: ImageFormat,
     shaded_fill: bool,
 ) ![]u8 {
+    return renderToImageWithFlags(
+        allocator,
+        mesh,
+        view,
+        segs,
+        req_width,
+        req_height,
+        format,
+        if (shaded_fill) FLAG_SHADED else 0,
+    );
+}
+
+pub fn renderToImageWithFlags(
+    allocator: std.mem.Allocator,
+    mesh: *const hlr.PartEdgeMesh,
+    view: hlr.ViewBasis,
+    segs: []const hlr.HlrSeg,
+    req_width: u32,
+    req_height: u32,
+    format: ImageFormat,
+    flags: u32,
+) ![]u8 {
+    const shaded_fill = (flags & FLAG_SHADED) != 0;
+    const highlight_boundary = (flags & FLAG_HIGHLIGHT_BOUNDARY) != 0;
+    const highlight_backface = (flags & FLAG_HIGHLIGHT_BACKFACE) != 0;
+
     const width: u32 = std.math.clamp(req_width, 64, 4096);
     const height: u32 = std.math.clamp(req_height, 64, 4096);
     const pixel_count: usize = @as(usize, width) * @as(usize, height);
@@ -393,11 +437,11 @@ pub fn renderToImage(
         .scale = scale,
     };
 
-    if (shaded_fill and mesh.tris.items.len > 0) {
+    if ((shaded_fill or highlight_backface) and mesh.tris.items.len > 0) {
         const zbuf = try allocator.alloc(f32, pixel_count);
         defer allocator.free(zbuf);
         @memset(zbuf, std.math.inf(f32));
-        rasterizeShadedMesh(rgb, zbuf, width, height, mesh, view, xf);
+        rasterizeShadedMesh(rgb, zbuf, width, height, mesh, view, xf, shaded_fill, highlight_backface);
     }
 
     const stroke_base = @max(1.0, @as(f64, @floatFromInt(@min(width, height))) / 640.0);
@@ -426,6 +470,18 @@ pub fn renderToImage(
         const p0 = xf.toPx(s.ax, s.ay);
         const p1 = xf.toPx(s.bx, s.by);
         drawAntiAliasedSegment(rgb, width, height, p0[0], p0[1], p1[0], p1[1], 1.60 * stroke_base, 0x09, 0x09, 0x0B, 0);
+    }
+
+    // Unoccluded crimson (#E11D48) boundary overlay for open/non-manifold defect inspection
+    if (highlight_boundary) {
+        for (mesh.edges.items) |e| {
+            if ((e.flags & hlr.EDGE_BOUNDARY) == 0) continue;
+            const va = mesh.verts.items[e.v0];
+            const vb = mesh.verts.items[e.v1];
+            const p0 = xf.toPx(va.dot(view.right), va.dot(view.up));
+            const p1 = xf.toPx(vb.dot(view.right), vb.dot(view.up));
+            drawAntiAliasedSegment(rgb, width, height, p0[0], p0[1], p1[0], p1[1], 2.4 * stroke_base, 0xE1, 0x1D, 0x48, 0);
+        }
     }
 
     return switch (format) {
@@ -478,4 +534,54 @@ test "a3drlib CPU software rasterizer encodes valid PPM, BMP, and PNG with IHDR/
     const header_len = "P6\n128 96\n255\n".len;
     const mid_off = header_len + (48 * 128 + 64) * 3;
     try std.testing.expect(ppm[mid_off] < 255 or ppm[mid_off + 1] < 255 or ppm[mid_off + 2] < 255);
+}
+
+test "a3drlib diagnostic overlays highlight open boundaries in #E11D48 and backfaces in warning tint" {
+    const alloc = std.testing.allocator;
+    // Open box missing the +Z top face -> 4 open boundary edges AND visible interior backfaces
+    const pos = [_]f32{
+        0, 0, 0,  10, 0, 0,  10, 10, 0,  0, 10, 0,
+        0, 0, 10, 10, 0, 10, 10, 10, 10, 0, 10, 10,
+    };
+    const idx = [_]u32{
+        0, 2, 1, 0, 3, 2,
+        0, 1, 5, 0, 5, 4,
+        2, 3, 7, 2, 7, 6,
+        1, 2, 6, 1, 6, 5,
+        3, 0, 4, 3, 4, 7,
+    };
+    var mesh = try hlr.PartEdgeMesh.buildFromTessellation(alloc, &pos, &idx, null, 25.0);
+    defer mesh.deinit();
+    try std.testing.expectEqual(@as(u32, 4), mesh.countBoundaryEdges());
+
+    const view = hlr.ViewBasis.fromPreset(.iso);
+    var segs = try hlr.computeHlr(alloc, &mesh, view, hlr.EDGE_ALL_PART, true);
+    defer segs.deinit(alloc);
+
+    const ppm = try renderToImageWithFlags(
+        alloc,
+        &mesh,
+        view,
+        segs.items,
+        128,
+        96,
+        .ppm,
+        FLAG_SHADED | FLAG_HIGHLIGHT_BOUNDARY | FLAG_HIGHLIGHT_BACKFACE,
+    );
+    defer alloc.free(ppm);
+
+    const header_len = "P6\n128 96\n255\n".len;
+    const pixels = ppm[header_len..];
+    var found_crimson = false;
+    var found_backface_tint = false;
+    var pi: usize = 0;
+    while (pi + 2 < pixels.len) : (pi += 3) {
+        const r = pixels[pi + 0];
+        const g = pixels[pi + 1];
+        const b = pixels[pi + 2];
+        if (r > 200 and g < 60 and b >= 50 and b <= 100) found_crimson = true;
+        if (r > 220 and g >= 95 and g <= 185 and b <= 70) found_backface_tint = true;
+    }
+    try std.testing.expect(found_crimson);
+    try std.testing.expect(found_backface_tint);
 }

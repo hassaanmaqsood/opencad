@@ -401,6 +401,25 @@ fn refineCurvedMeshToTolerance(solid: *BRepSolid, chord_tol: f32, angle_tol: f32
     solid.invalidateBvh();
 }
 
+pub fn getTessSlice(offset: u32, len: usize, is_spillover: bool) []const u8 {
+    if (is_spillover) {
+        if (dynamic_tess_buf) |buf| {
+            const base_off: usize = if (builtin.target.cpu.arch == .wasm32)
+                @intFromPtr(buf.ptr)
+            else
+                memory_map.HEAP_BASE_OFFSET;
+            const off_usize: usize = offset;
+            if (off_usize >= base_off) {
+                const rel = off_usize - base_off;
+                if (rel + len <= buf.len) {
+                    return buf[rel .. rel + len];
+                }
+            }
+        }
+    }
+    return memory_map.getMemorySlice(offset, len);
+}
+
 /// Tessellates solid directly into Shared Memory Tessellation Buffer at 0x0F0000
 /// and increments tess_generation_counter at 0x001C.
 pub fn solid_tessellate(
@@ -416,20 +435,22 @@ pub fn solid_tessellate(
 
     active_tess_solid_h = solid_h;
     active_pack_headers.clearRetainingCapacity();
-    if (implicit_field.periodic_pack_store.getPtr(solid_h)) |pack| {
-        for (pack.templates.items) |tpl| {
-            const inst_cnt: u32 = @intCast(tpl.instances.len / 4);
-            if (inst_cnt == 0 or tpl.indices.len == 0 or tpl.positions.len == 0) continue;
-            active_pack_headers.appendSlice(memory.persistent_allocator, &[_]u32{
-                @intCast(@intFromPtr(tpl.positions.ptr)),
-                @intCast(tpl.positions.len),
-                @intCast(@intFromPtr(tpl.normals.ptr)),
-                @intCast(tpl.normals.len),
-                @intCast(@intFromPtr(tpl.indices.ptr)),
-                @intCast(tpl.indices.len),
-                @intCast(@intFromPtr(tpl.instances.ptr)),
-                inst_cnt,
-            }) catch {};
+    if (builtin.target.cpu.arch == .wasm32) {
+        if (implicit_field.periodic_pack_store.getPtr(solid_h)) |pack| {
+            for (pack.templates.items) |tpl| {
+                const inst_cnt: u32 = @intCast(tpl.instances.len / 4);
+                if (inst_cnt == 0 or tpl.indices.len == 0 or tpl.positions.len == 0) continue;
+                active_pack_headers.appendSlice(memory.persistent_allocator, &[_]u32{
+                    @intCast(@intFromPtr(tpl.positions.ptr)),
+                    @intCast(tpl.positions.len),
+                    @intCast(@intFromPtr(tpl.normals.ptr)),
+                    @intCast(tpl.normals.len),
+                    @intCast(@intFromPtr(tpl.indices.ptr)),
+                    @intCast(tpl.indices.len),
+                    @intCast(@intFromPtr(tpl.instances.ptr)),
+                    inst_cnt,
+                }) catch {};
+            }
         }
     }
 
@@ -473,29 +494,29 @@ pub fn solid_tessellate(
 
     // Header layout pinned at 0x0F0000 (128 bytes aligned).
     // Tier 1 (<= 1 MiB): payload placed inline at 0x0F0080..0x1F0000.
-    // Tier 2 (> 1 MiB): payload placed in reusable heap buffer (>= 0x600000).
-    const pos_bytes: u32 = v_count * 3 * 4;
-    const nrm_bytes: u32 = v_count * 3 * 4;
-    const idx_bytes: u32 = tri_count * 3 * 4;
-    const face_bytes: u32 = tri_count * 24;
-    const aligned_pre_face: u32 = (pos_bytes + nrm_bytes + idx_bytes + 7) & ~@as(u32, 7);
-    const total_payload_bytes: u32 = aligned_pre_face + face_bytes;
+    // Tier 2 (> 1 MiB): payload placed in reusable heap buffer (`dynamic_tess_buf`).
+    const pos_bytes: usize = @as(usize, v_count) * 3 * 4;
+    const nrm_bytes: usize = @as(usize, v_count) * 3 * 4;
+    const idx_bytes: usize = @as(usize, tri_count) * 3 * 4;
+    const face_bytes: usize = @as(usize, tri_count) * 24;
+    const aligned_pre_face: usize = (pos_bytes + nrm_bytes + idx_bytes + 7) & ~@as(usize, 7);
+    const total_payload_bytes: usize = aligned_pre_face + face_bytes;
 
     var base_offset: u32 = @intCast(memory_map.TESS_INLINE_PAYLOAD_OFFSET);
     var is_heap_spillover: u32 = 0;
 
     if (total_payload_bytes > memory_map.TESS_INLINE_MAX_BYTES) {
         is_heap_spillover = 1;
-        if (builtin.target.cpu.arch == .wasm32) {
-            const needed: usize = @as(usize, total_payload_bytes) + 16;
-            if (dynamic_tess_buf) |existing| {
-                if (existing.len < needed) {
-                    memory.persistent_allocator.free(existing);
-                    dynamic_tess_buf = memory.persistent_allocator.alignedAlloc(u8, .@"8", needed) catch return;
-                }
-            } else {
+        const needed: usize = total_payload_bytes + 16;
+        if (dynamic_tess_buf) |existing| {
+            if (existing.len < needed) {
+                memory.persistent_allocator.free(existing);
                 dynamic_tess_buf = memory.persistent_allocator.alignedAlloc(u8, .@"8", needed) catch return;
             }
+        } else {
+            dynamic_tess_buf = memory.persistent_allocator.alignedAlloc(u8, .@"8", needed) catch return;
+        }
+        if (builtin.target.cpu.arch == .wasm32) {
             base_offset = @intCast(@intFromPtr(dynamic_tess_buf.?.ptr));
         } else {
             base_offset = @intCast(memory_map.HEAP_BASE_OFFSET);
@@ -503,10 +524,10 @@ pub fn solid_tessellate(
     }
 
     const pos_offset: u32 = base_offset;
-    const nrm_offset: u32 = pos_offset + pos_bytes;
-    const idx_offset: u32 = nrm_offset + nrm_bytes;
-    const face_offset: u32 = (idx_offset + idx_bytes + 7) & ~@as(u32, 7);
-    const actual_payload_len: u32 = (face_offset + face_bytes) - base_offset;
+    const nrm_offset: u32 = pos_offset + @as(u32, @intCast(pos_bytes));
+    const idx_offset: u32 = nrm_offset + @as(u32, @intCast(nrm_bytes));
+    const face_offset: u32 = (idx_offset + @as(u32, @intCast(idx_bytes)) + 7) & ~@as(u32, 7);
+    const actual_payload_len: usize = (@as(usize, face_offset) + face_bytes) - @as(usize, base_offset);
 
     const hdr_slice = memory_map.getMemorySlice(memory_map.TESS_BUFFER_OFFSET, memory_map.TESS_HEADER_SIZE);
 
@@ -527,9 +548,12 @@ pub fn solid_tessellate(
     }
     // Hybrid spillover telemetry at 0x50..0x58
     std.mem.writeInt(u32, hdr_slice[0x50..0x54], is_heap_spillover, .little);
-    std.mem.writeInt(u32, hdr_slice[0x54..0x58], actual_payload_len, .little);
+    std.mem.writeInt(u32, hdr_slice[0x54..0x58], @intCast(@min(actual_payload_len, std.math.maxInt(u32))), .little);
 
-    const payload_slice = memory_map.getMemorySlice(base_offset, actual_payload_len);
+    const payload_slice = if (is_heap_spillover != 0)
+        dynamic_tess_buf.?[0..actual_payload_len]
+    else
+        memory_map.getMemorySlice(base_offset, actual_payload_len);
 
     // Write positions (f32)
     var p_cur: usize = 0;

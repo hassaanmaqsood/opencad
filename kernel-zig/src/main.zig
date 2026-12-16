@@ -2222,6 +2222,7 @@ test "Milestone 1B+1C: CDML v1.1 ergonomics (XY chart, polyline, gt assert) + a3
 
     // Verify pure CPU headless software rasterizer (PNG, PPM, BMP)
     try std.testing.expectEqual(@as(u32, 0), hlr_render_active_image(3, 128, 96, 2, 0, HlrRaster.FLAG_HIDDEN | HlrRaster.FLAG_SHADED | HlrRaster.FLAG_CENTERLINES));
+    try std.testing.expectEqual(@as(u32, 0), hlr_get_last_boundary_edge_count());
     const png_bytes = get_render_ptr().?[0..get_render_len()];
     try std.testing.expect(png_bytes.len > 100);
     try std.testing.expect(std.mem.startsWith(u8, png_bytes, &[_]u8{ 0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A }));
@@ -2639,65 +2640,69 @@ pub export fn solid_export_stl(solid_h: u64, binary: bool) u32 {
 }
 
 pub export fn get_positions_ptr() ?[*]const f32 {
-    const mem = memory_map.getMemorySlice(memory_map.TESS_BUFFER_OFFSET, 64);
+    const mem = memory_map.getMemorySlice(memory_map.TESS_BUFFER_OFFSET, memory_map.TESS_HEADER_SIZE);
     const v_count = std.mem.readInt(u32, mem[0x04..0x08], .little);
     if (v_count > 0) {
         const pos_offset = std.mem.readInt(u32, mem[0x0C..0x10], .little);
-        const slice = memory_map.getMemorySlice(pos_offset, v_count * 3 * 4);
+        const is_spillover = std.mem.readInt(u32, mem[0x50..0x54], .little) != 0;
+        const slice = tess_export.getTessSlice(pos_offset, @as(usize, v_count) * 3 * 4, is_spillover);
         return @ptrCast(@alignCast(slice.ptr));
     }
     return cad_wasm_get_positions_ptr();
 }
 pub export fn get_positions_len() u32 {
-    const mem = memory_map.getMemorySlice(memory_map.TESS_BUFFER_OFFSET, 64);
+    const mem = memory_map.getMemorySlice(memory_map.TESS_BUFFER_OFFSET, memory_map.TESS_HEADER_SIZE);
     const v_count = std.mem.readInt(u32, mem[0x04..0x08], .little);
     if (v_count > 0) return v_count * 3;
     return cad_wasm_get_positions_len();
 }
 pub export fn get_normals_ptr() ?[*]const f32 {
-    const mem = memory_map.getMemorySlice(memory_map.TESS_BUFFER_OFFSET, 64);
+    const mem = memory_map.getMemorySlice(memory_map.TESS_BUFFER_OFFSET, memory_map.TESS_HEADER_SIZE);
     const v_count = std.mem.readInt(u32, mem[0x04..0x08], .little);
     if (v_count > 0) {
         const nrm_offset = std.mem.readInt(u32, mem[0x10..0x14], .little);
-        const slice = memory_map.getMemorySlice(nrm_offset, v_count * 3 * 4);
+        const is_spillover = std.mem.readInt(u32, mem[0x50..0x54], .little) != 0;
+        const slice = tess_export.getTessSlice(nrm_offset, @as(usize, v_count) * 3 * 4, is_spillover);
         return @ptrCast(@alignCast(slice.ptr));
     }
     return cad_wasm_get_normals_ptr();
 }
 pub export fn get_normals_len() u32 {
-    const mem = memory_map.getMemorySlice(memory_map.TESS_BUFFER_OFFSET, 64);
+    const mem = memory_map.getMemorySlice(memory_map.TESS_BUFFER_OFFSET, memory_map.TESS_HEADER_SIZE);
     const v_count = std.mem.readInt(u32, mem[0x04..0x08], .little);
     if (v_count > 0) return v_count * 3;
     return cad_wasm_get_normals_len();
 }
 pub export fn get_indices_ptr() ?[*]const u32 {
-    const mem = memory_map.getMemorySlice(memory_map.TESS_BUFFER_OFFSET, 64);
+    const mem = memory_map.getMemorySlice(memory_map.TESS_BUFFER_OFFSET, memory_map.TESS_HEADER_SIZE);
     const tri_count = std.mem.readInt(u32, mem[0x08..0x0C], .little);
     if (tri_count > 0) {
         const idx_offset = std.mem.readInt(u32, mem[0x14..0x18], .little);
-        const slice = memory_map.getMemorySlice(idx_offset, tri_count * 3 * 4);
+        const is_spillover = std.mem.readInt(u32, mem[0x50..0x54], .little) != 0;
+        const slice = tess_export.getTessSlice(idx_offset, @as(usize, tri_count) * 3 * 4, is_spillover);
         return @ptrCast(@alignCast(slice.ptr));
     }
     return cad_wasm_get_indices_ptr();
 }
 pub export fn get_indices_len() u32 {
-    const mem = memory_map.getMemorySlice(memory_map.TESS_BUFFER_OFFSET, 64);
+    const mem = memory_map.getMemorySlice(memory_map.TESS_BUFFER_OFFSET, memory_map.TESS_HEADER_SIZE);
     const tri_count = std.mem.readInt(u32, mem[0x08..0x0C], .little);
     if (tri_count > 0) return tri_count * 3;
     return cad_wasm_get_indices_len();
 }
 pub export fn get_face_ids_ptr() ?[*]const u8 {
-    const mem = memory_map.getMemorySlice(memory_map.TESS_BUFFER_OFFSET, 64);
+    const mem = memory_map.getMemorySlice(memory_map.TESS_BUFFER_OFFSET, memory_map.TESS_HEADER_SIZE);
     const tri_count = std.mem.readInt(u32, mem[0x08..0x0C], .little);
     if (tri_count > 0) {
         const face_offset = std.mem.readInt(u32, mem[0x18..0x1C], .little);
-        const slice = memory_map.getMemorySlice(face_offset, tri_count * 24);
+        const is_spillover = std.mem.readInt(u32, mem[0x50..0x54], .little) != 0;
+        const slice = tess_export.getTessSlice(face_offset, @as(usize, tri_count) * 24, is_spillover);
         return slice.ptr;
     }
     return null;
 }
 pub export fn get_face_ids_len() u32 {
-    const mem = memory_map.getMemorySlice(memory_map.TESS_BUFFER_OFFSET, 64);
+    const mem = memory_map.getMemorySlice(memory_map.TESS_BUFFER_OFFSET, memory_map.TESS_HEADER_SIZE);
     const tri_count = std.mem.readInt(u32, mem[0x08..0x0C], .little);
     if (tri_count > 0) return tri_count;
     return 0;
@@ -2822,6 +2827,11 @@ var wasm_hlr_buf: ?[]u8 = null;
 var wasm_render_buf: ?[]u8 = null;
 var wasm_part_edges_buf: std.ArrayList(f32) = .empty;
 var wasm_sdf_slice_buf: ?[]f32 = null;
+var last_hlr_boundary_edge_count: u32 = 0;
+
+pub export fn hlr_get_last_boundary_edge_count() u32 {
+    return last_hlr_boundary_edge_count;
+}
 
 fn freeSdfSliceBuffer() void {
     const alloc = memory.persistent_allocator;
@@ -2844,14 +2854,17 @@ pub export fn hlr_free_buffers() void {
     wasm_part_edges_buf.deinit(alloc);
     wasm_part_edges_buf = .empty;
     freeSdfSliceBuffer();
+    last_hlr_boundary_edge_count = 0;
 }
 
-fn buildActivePartEdgeMesh(alloc: std.mem.Allocator) !?HlrMod.PartEdgeMesh {
-    const pos_ptr = get_positions_ptr() orelse return null;
+pub fn buildActivePartEdgeMesh(alloc: std.mem.Allocator) !?HlrMod.PartEdgeMesh {
+    const pos_ptr = get_positions_ptr();
     const pos_len = get_positions_len();
-    const idx_ptr = get_indices_ptr() orelse return null;
+    const idx_ptr = get_indices_ptr();
     const idx_len = get_indices_len();
-    if (pos_len == 0 or idx_len == 0) return null;
+
+    const base_pos: []const f32 = if (pos_ptr != null and pos_len > 0) pos_ptr.?[0..pos_len] else &.{};
+    const base_idx: []const u32 = if (idx_ptr != null and idx_len > 0) idx_ptr.?[0..idx_len] else &.{};
     const fids_slice: ?[]const @import("topo/topo_id.zig").TopoId = if (get_face_ids_ptr()) |fp| blk: {
         const fl = get_face_ids_len();
         if (fl > 0) {
@@ -2860,10 +2873,83 @@ fn buildActivePartEdgeMesh(alloc: std.mem.Allocator) !?HlrMod.PartEdgeMesh {
         }
         break :blk null;
     } else null;
+
+    if (implicit_field.periodic_pack_store.getPtr(tess_export.active_tess_solid_h)) |pack| {
+        if (pack.total_tris > 0) {
+            var comb_pos: std.ArrayList(f32) = .empty;
+            defer comb_pos.deinit(alloc);
+            var comb_idx: std.ArrayList(u32) = .empty;
+            defer comb_idx.deinit(alloc);
+            var comb_fids: std.ArrayList(@import("topo/topo_id.zig").TopoId) = .empty;
+            defer comb_fids.deinit(alloc);
+
+            const base_t_count: usize = base_idx.len / 3;
+            var extra_v: usize = 0;
+            var extra_i: usize = 0;
+            for (pack.templates.items) |tpl| {
+                const inst_cnt = tpl.instances.len / 4;
+                extra_v += (tpl.positions.len / 3) * inst_cnt;
+                extra_i += tpl.indices.len * inst_cnt;
+            }
+            try comb_pos.ensureTotalCapacity(alloc, base_pos.len + extra_v * 3);
+            try comb_idx.ensureTotalCapacity(alloc, base_idx.len + extra_i);
+
+            if (base_pos.len > 0 and base_idx.len > 0) {
+                try comb_pos.appendSlice(alloc, base_pos);
+                try comb_idx.appendSlice(alloc, base_idx);
+                if (fids_slice) |fs| {
+                    try comb_fids.ensureTotalCapacity(alloc, base_t_count + extra_i / 3);
+                    for (0..base_t_count) |ti| {
+                        try comb_fids.append(alloc, if (ti < fs.len) fs[ti] else @import("topo/topo_id.zig").TopoId.INVALID);
+                    }
+                }
+            }
+
+            const pack_tid = surface_brep.makeTopoId(@truncate(tess_export.active_tess_solid_h), surface_brep.SUBSHAPE_FACE, 1);
+            for (pack.templates.items) |tpl| {
+                const inst_cnt = tpl.instances.len / 4;
+                const tpl_vc = tpl.positions.len / 3;
+                for (0..inst_cnt) |ii| {
+                    const tx = tpl.instances[ii * 4 + 0];
+                    const ty = tpl.instances[ii * 4 + 1];
+                    const tz = tpl.instances[ii * 4 + 2];
+                    const ts_raw = tpl.instances[ii * 4 + 3];
+                    const ts: f32 = if (ts_raw > 0.0) ts_raw else 1.0;
+                    const v_off: u32 = @intCast(comb_pos.items.len / 3);
+                    for (0..tpl_vc) |vi| {
+                        try comb_pos.appendSlice(alloc, &[_]f32{
+                            tpl.positions[vi * 3 + 0] * ts + tx,
+                            tpl.positions[vi * 3 + 1] * ts + ty,
+                            tpl.positions[vi * 3 + 2] * ts + tz,
+                        });
+                    }
+                    for (tpl.indices) |ti| {
+                        try comb_idx.append(alloc, v_off + ti);
+                    }
+                    if (fids_slice != null) {
+                        for (0..(tpl.indices.len / 3)) |_| {
+                            try comb_fids.append(alloc, pack_tid);
+                        }
+                    }
+                }
+            }
+
+            if (comb_pos.items.len == 0 or comb_idx.items.len == 0) return null;
+            return try HlrMod.PartEdgeMesh.buildFromTessellation(
+                alloc,
+                comb_pos.items,
+                comb_idx.items,
+                if (comb_fids.items.len > 0) comb_fids.items else null,
+                25.0,
+            );
+        }
+    }
+
+    if (base_pos.len == 0 or base_idx.len == 0) return null;
     return try HlrMod.PartEdgeMesh.buildFromTessellation(
         alloc,
-        pos_ptr[0..pos_len],
-        idx_ptr[0..idx_len],
+        base_pos,
+        base_idx,
         fids_slice,
         25.0,
     );
@@ -2888,6 +2974,7 @@ fn projectActiveHlrBasis(view: HlrMod.ViewBasis, edge_mask: u32, include_hidden:
     var segs = blk: {
         var part_mesh = (buildActivePartEdgeMesh(alloc) catch return 1) orelse return 1;
         defer part_mesh.deinit();
+        last_hlr_boundary_edge_count = part_mesh.countBoundaryEdges();
 
         const mask: u8 = if (edge_mask == 0) HlrMod.EDGE_ALL_WITH_CENTERLINES else @truncate(edge_mask);
         break :blk HlrMod.computeHlr(alloc, &part_mesh, view, mask, include_hidden != 0) catch return 2;
@@ -2941,6 +3028,7 @@ pub export fn hlr_extract_part_edges(edge_mask: u32, vx: f32, vy: f32, vz: f32) 
     wasm_part_edges_buf.clearRetainingCapacity();
     var part_mesh = (buildActivePartEdgeMesh(alloc) catch return 0) orelse return 0;
     defer part_mesh.deinit();
+    last_hlr_boundary_edge_count = part_mesh.countBoundaryEdges();
 
     const mask: u8 = if (edge_mask == 0) HlrMod.EDGE_ALL_PART else @truncate(edge_mask);
     if ((mask & HlrMod.EDGE_SILHOUETTE) != 0) {
@@ -2983,10 +3071,14 @@ fn renderActiveHlrBasis(
     }
     var part_mesh = (buildActivePartEdgeMesh(alloc) catch return 1) orelse return 1;
     defer part_mesh.deinit();
+    last_hlr_boundary_edge_count = part_mesh.countBoundaryEdges();
 
     const include_hidden = (flags & HlrRaster.FLAG_HIDDEN) != 0;
     const shaded_fill = (flags & HlrRaster.FLAG_SHADED) != 0;
+    const highlight_backface = (flags & HlrRaster.FLAG_HIGHLIGHT_BACKFACE) != 0;
     const with_centerlines = (flags & HlrRaster.FLAG_CENTERLINES) != 0;
+    _ = shaded_fill;
+    _ = highlight_backface;
 
     var mask: u8 = @truncate(edge_mask);
     if (with_centerlines) mask |= HlrMod.EDGE_CENTERLINE;
@@ -3002,7 +3094,7 @@ fn renderActiveHlrBasis(
         1 => .bmp,
         else => .png,
     };
-    wasm_render_buf = HlrRaster.renderToImage(alloc, &part_mesh, view, segs.items, width, height, fmt, shaded_fill) catch return 3;
+    wasm_render_buf = HlrRaster.renderToImageWithFlags(alloc, &part_mesh, view, segs.items, width, height, fmt, flags) catch return 3;
     return 0;
 }
 
@@ -3014,7 +3106,7 @@ pub export fn hlr_render_active_image(
     edge_mask: u32,
     flags: u32,
 ) u32 {
-    const mask = if (edge_mask == 0 and (flags & HlrRaster.FLAG_SHADED) == 0) HlrMod.EDGE_ALL_PART else edge_mask;
+    const mask = if (edge_mask == 0 and (flags & (HlrRaster.FLAG_SHADED | HlrRaster.FLAG_HIGHLIGHT_BACKFACE)) == 0) HlrMod.EDGE_ALL_PART else edge_mask;
     return renderActiveHlrBasis(viewBasisFromPresetId(view_preset), width, height, format_id, mask, flags);
 }
 

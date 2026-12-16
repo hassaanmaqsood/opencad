@@ -259,6 +259,14 @@ pub const PartEdgeMesh = struct {
             }
         }
     }
+
+    pub fn countBoundaryEdges(self: *const PartEdgeMesh) u32 {
+        var count: u32 = 0;
+        for (self.edges.items) |e| {
+            if ((e.flags & EDGE_BOUNDARY) != 0) count += 1;
+        }
+        return count;
+    }
 };
 
 const ProjTri = struct {

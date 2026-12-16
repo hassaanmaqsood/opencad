@@ -2710,9 +2710,13 @@ typedef struct cad_field_slot_header_s {
 #define CAD_RENDER_FORMAT_BMP   1U
 #define CAD_RENDER_FORMAT_PNG   2U
 
-#define CAD_RENDER_FLAG_HIDDEN      (1U << 0)
-#define CAD_RENDER_FLAG_SHADED      (1U << 1)
-#define CAD_RENDER_FLAG_CENTERLINES (1U << 2)
+#define CAD_RENDER_FLAG_HIDDEN               (1U << 0)
+#define CAD_RENDER_FLAG_SHADED               (1U << 1)
+#define CAD_RENDER_FLAG_CENTERLINES          (1U << 2)
+#define CAD_RENDER_FLAG_HIGHLIGHT_BOUNDARY   (1U << 3)
+#define CAD_RENDER_FLAG_HIGHLIGHT_BACKFACE   (1U << 4)
+
+uint32_t hlr_get_last_boundary_edge_count(void);
 
 uint32_t hlr_project_active_svg(uint32_t view_preset, uint32_t edge_mask, uint32_t include_hidden);
 uint32_t hlr_project_active_dxf(uint32_t view_preset, uint32_t edge_mask, uint32_t include_hidden);
