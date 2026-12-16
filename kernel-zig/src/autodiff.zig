@@ -2158,6 +2158,17 @@ pub const Expression = struct {
         return false;
     }
 
+    pub fn usesSpatialVars(self: *const Expression) bool {
+        for (self.instructions) |inst| {
+            switch (inst) {
+                .Var => |idx| if (idx <= 2) return true,
+                .FieldSample => return true,
+                else => {},
+            }
+        }
+        return false;
+    }
+
     pub fn evalGrad(self: *const Expression, vars: []const f64, out_grad: ?[]f64) f64 {
         if (out_grad) |grad| {
             if (vars.len == 3 and grad.len == 3) {

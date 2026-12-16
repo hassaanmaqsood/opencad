@@ -7,7 +7,7 @@
     <var id="bore_r"      value="15.0" min="8.0"  max="25.0"  unit="mm"/>
     <var id="wall_margin" value="4.0"  min="2.0"  max="8.0"   unit="mm"/>
     <var id="fillet_r"    value="4.0"  min="0.5"  max="10.0"  unit="mm"/>
-    <var id="period"      value="11.0" min="7.0"  max="18.0"  unit="mm"/>
+    <var id="period"      value="14.0" min="7.0"  max="18.0"  unit="mm"/>
 
     <expr id="half_w"   expr="flange_w * 0.5"/>
     <expr id="infill_r" expr="bore_r + wall_margin"/>
@@ -94,9 +94,9 @@
       <def name="t_wall" expr="1.2 + 0.01 * probe('mean_bore_stress')"/>
       <def name="d_lat"  expr="abs_smooth(g, 1e-4) - (0.5 * omega * t_wall)"/>
       <def name="r"      expr="sqrt(x^2 + y^2 + 1e-6)"/>
-      <def name="d_box"  expr="r_intersect(abs_smooth(x, 1e-3) - (ref(half_w) - ref(wall_margin)), abs_smooth(y, 1e-3) - (ref(half_w) - ref(wall_margin)))"/>
-      <def name="d_z"    expr="abs_smooth(z - ref(flange_h)*0.5, 1e-3) - (ref(flange_h)*0.5 - ref(wall_margin)*0.5)"/>
-      <def name="d_in"   expr="ref(infill_r) - r"/>
+      <def name="d_box"  expr="r_intersect(abs_smooth(x, 1e-3) - (ref(half_w) - ref(wall_margin) + 0.5), abs_smooth(y, 1e-3) - (ref(half_w) - ref(wall_margin) + 0.5))"/>
+      <def name="d_z"    expr="abs_smooth(z - ref(flange_h)*0.5, 1e-3) - (ref(flange_h)*0.5 - ref(wall_margin)*0.5 + 0.5)"/>
+      <def name="d_in"   expr="(ref(infill_r) - 0.5) - r"/>
       <field expr="r_intersect(d_lat, r_intersect(r_intersect(d_box, d_z), d_in))"/>
     </implicit>
 

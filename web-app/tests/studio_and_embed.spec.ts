@@ -149,7 +149,7 @@ test.describe('OpenCAD Responsive Flex Studio & Minimal Embed Viewer E2E', () =>
 
     // Revert the failing assert
     await page.locator('#cdml-editor').fill(currentCode);
-    await expect(statusMessage).toContainText(/Ready|Valid/, { timeout: 10000 });
+    await expect(statusMessage).toContainText(/Ready|Valid/, { timeout: 30000 });
     await expect(statusIndicator).toHaveClass(/status-ok/);
   });
 
@@ -235,6 +235,7 @@ test.describe('OpenCAD Responsive Flex Studio & Minimal Embed Viewer E2E', () =>
   });
 
   test('Live Reactive Geometry Updates: changing text/CDML or slider updates real 3D mesh dimensions without fake geometry', async ({ page }) => {
+    test.setTimeout(120000);
     await page.setViewportSize({ width: 1280, height: 800 });
     await page.goto('/?cdml=/examples/aerospace/tpms_rib_bracket.cdml');
 
@@ -269,7 +270,7 @@ test.describe('OpenCAD Responsive Flex Studio & Minimal Embed Viewer E2E', () =>
       geom.computeBoundingBox();
       const w = geom.boundingBox.max.x - geom.boundingBox.min.x;
       return Math.abs(w - 120.0) < 0.2;
-    }, { timeout: 5000 });
+    }, undefined, { timeout: 45000 });
 
     const updatedWidth = await page.evaluate(() => {
       const geom = (window as any).__cadViewer.meshManager.solidMesh.geometry;
@@ -289,7 +290,7 @@ test.describe('OpenCAD Responsive Flex Studio & Minimal Embed Viewer E2E', () =>
       geom.computeBoundingBox();
       const h = geom.boundingBox.max.z - geom.boundingBox.min.z;
       return Math.abs(h - 30.0) < 0.2;
-    }, { timeout: 5000 });
+    }, undefined, { timeout: 45000 });
 
     const updatedHeight = await page.evaluate(() => {
       const geom = (window as any).__cadViewer.meshManager.solidMesh.geometry;

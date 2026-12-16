@@ -39,16 +39,20 @@ pub const ImplicitSolid = struct {
 
 pub const PeriodicTemplate = struct {
     positions: []f32,
+    positions_f64: []f64 = &.{},
     normals: []f32,
     indices: []u32,
     instances: []f32, // [tx, ty, tz, t_scale] x inst_cnt
+    instances_f64: []f64 = &.{},
     allocator: std.mem.Allocator,
 
     pub fn deinit(self: *PeriodicTemplate) void {
         self.allocator.free(self.positions);
+        if (self.positions_f64.len > 0) self.allocator.free(self.positions_f64);
         self.allocator.free(self.normals);
         self.allocator.free(self.indices);
         self.allocator.free(self.instances);
+        if (self.instances_f64.len > 0) self.allocator.free(self.instances_f64);
     }
 };
 
@@ -836,6 +840,27 @@ const OctreeContext = struct {
                 }
             }
         }
+
+        // Snap vertices belonging to domain-box boundary caps onto bit-exact domain planes
+        // so adjacent coplanar caps share exact f64 coordinates with zero 1e-10 QEF tilt.
+        const snap_edge_tol = 1e-9 * cd;
+        const snap_vert_tol = 1e-5 * cd;
+        var has_dom_face = [6]bool{ false, false, false, false, false, false };
+        for (0..crossing_count) |ki| {
+            const ep = edge_pts[ki];
+            if (@abs(ep.x - self.domain_min.x) <= snap_edge_tol) has_dom_face[0] = true;
+            if (@abs(ep.x - self.domain_max.x) <= snap_edge_tol) has_dom_face[1] = true;
+            if (@abs(ep.y - self.domain_min.y) <= snap_edge_tol) has_dom_face[2] = true;
+            if (@abs(ep.y - self.domain_max.y) <= snap_edge_tol) has_dom_face[3] = true;
+            if (@abs(ep.z - self.domain_min.z) <= snap_edge_tol) has_dom_face[4] = true;
+            if (@abs(ep.z - self.domain_max.z) <= snap_edge_tol) has_dom_face[5] = true;
+        }
+        if (has_dom_face[0] and @abs(dual_v.x - self.domain_min.x) <= snap_vert_tol) dual_v.x = self.domain_min.x;
+        if (has_dom_face[1] and @abs(dual_v.x - self.domain_max.x) <= snap_vert_tol) dual_v.x = self.domain_max.x;
+        if (has_dom_face[2] and @abs(dual_v.y - self.domain_min.y) <= snap_vert_tol) dual_v.y = self.domain_min.y;
+        if (has_dom_face[3] and @abs(dual_v.y - self.domain_max.y) <= snap_vert_tol) dual_v.y = self.domain_max.y;
+        if (has_dom_face[4] and @abs(dual_v.z - self.domain_min.z) <= snap_vert_tol) dual_v.z = self.domain_min.z;
+        if (has_dom_face[5] and @abs(dual_v.z - self.domain_max.z) <= snap_vert_tol) dual_v.z = self.domain_max.z;
 
         // Compute final vertex normal: on Rank >= 2 creases, use the balanced average of crossing normals
         // so adjacent face normals are not biased toward whichever side of the crease dual_v landed on.
@@ -2548,15 +2573,17 @@ const PrismClipContext = struct {
                     if (cand_p.sub(p_bisect).length() > 0.75 * self.cd) break;
                     p = cand_p;
                 }
-                for (0..3) |_| {
-                    const bg = evalClipEffGrad(self.c_opt, self.d_min, self.d_max, p, 1e-5 * self.cd);
-                    if (bg.val <= 1e-6 * @min(self.cd, edge_len)) break;
-                    const g2 = bg.grad.normSq();
-                    if (!(g2 > 1e-24)) break;
-                    var push = bg.grad.scale(-bg.val / g2);
-                    if (push.length() > 0.75 * self.cd) push = push.scale((0.75 * self.cd) / push.length());
-                    p = p.add(push);
-                }
+            }
+            for (0..3) |_| {
+                const bg = evalClipEffGrad(self.c_opt, self.d_min, self.d_max, p, 1e-5 * self.cd);
+                if (@abs(bg.val) <= 1e-7 * @min(self.cd, edge_len)) break;
+                const g2 = bg.grad.normSq();
+                if (!(g2 > 1e-24)) break;
+                var push = bg.grad.scale(-bg.val / g2);
+                if (push.length() > 0.75 * self.cd) push = push.scale((0.75 * self.cd) / push.length());
+                const cand_p = p.add(push);
+                if (cand_p.sub(p_bisect).length() > 0.75 * self.cd) break;
+                p = cand_p;
             }
         }
 
@@ -2688,6 +2715,14 @@ const PrismClipContext = struct {
         }
     }
 
+    fn canonicalLess3D(a: Vec3d, b: Vec3d) bool {
+        const dx = b.x - a.x;
+        if (@abs(dx) > 1e-9) return dx > 0.0;
+        const dy = b.y - a.y;
+        if (@abs(dy) > 1e-9) return dy > 0.0;
+        return (b.z - a.z) > 0.0;
+    }
+
     fn clipPrism(self: *PrismClipContext, va: u32, vb: u32, vc: u32, sheet_tid: surface_brep.TopoId, rim_tid: surface_brep.TopoId) !void {
         if (va == vb or vb == vc or vc == va) return;
         const p_ids = [6]u32{ 2 * va, 2 * vb, 2 * vc, 2 * va + 1, 2 * vb + 1, 2 * vc + 1 };
@@ -2713,7 +2748,15 @@ const PrismClipContext = struct {
         try self.clipSheetTri(2 * va, 2 * vb, 2 * vc, sheet_tid);
         try self.clipSheetTri(2 * va + 1, 2 * vc + 1, 2 * vb + 1, sheet_tid);
 
-        const r: [3]u32 = if (va < vb and va < vc) .{ va, vb, vc } else if (vb < vc) .{ vb, vc, va } else .{ vc, va, vb };
+        const pa = self.p_pos[2 * va];
+        const pb = self.p_pos[2 * vb];
+        const pc = self.p_pos[2 * vc];
+        const r: [3]u32 = if (canonicalLess3D(pa, pb) and canonicalLess3D(pa, pc))
+            .{ va, vb, vc }
+        else if (canonicalLess3D(pb, pc))
+            .{ vb, vc, va }
+        else
+            .{ vc, va, vb };
         const b0 = 2 * r[0] + 1;
         const b1 = 2 * r[1] + 1;
         const b2 = 2 * r[2] + 1;
@@ -2721,7 +2764,7 @@ const PrismClipContext = struct {
         const t1 = 2 * r[1];
         const t2 = 2 * r[2];
 
-        const tets: [3][4]u32 = if (r[1] < r[2])
+        const tets: [3][4]u32 = if (canonicalLess3D(self.p_pos[2 * r[1]], self.p_pos[2 * r[2]]))
             .{ .{ b0, b1, b2, t2 }, .{ b0, b1, t2, t1 }, .{ b0, t1, t2, t0 } }
         else
             .{ .{ b0, b1, b2, t1 }, .{ b0, t1, b2, t2 }, .{ b0, t1, t2, t0 } };
@@ -3490,7 +3533,7 @@ fn tryMeshPeriodicThinShell(
     const total_active = interior_cells.items.len + boundary_cells.items.len;
     if (total_active == 0) return false;
 
-    const n_u: usize = if (total_active <= 32) 12 else if (total_active <= 512) 10 else 8;
+    const n_u: usize = if (total_active <= 32) 12 else if (total_active <= 128) 10 else 8;
     var ucell = extractPeriodicMedialCell(&cand.g_expr, per, n_u, qef_reg, alloc) catch return false;
     defer ucell.deinit();
 
@@ -3543,9 +3586,11 @@ fn tryMeshPeriodicThinShell(
     const need_newton = (0.5 * best_med_t) > (0.02 * min_p);
     const face_id = makeTopoId(solid_id, SUBSHAPE_FACE, 1);
     const rim_face_id = makeTopoId(solid_id, SUBSHAPE_FACE, 2);
+    const is_const_h = !cand.h_expr.usesSpatialVars() and
+        (eps_opt == null or !eps_opt.?.usesSpatialVars());
 
-    // Regime 1: <= 256 active cells -> single topologically welded watertight BRepSolid (openE == 0, nmE == 0)
-    if (total_active <= 256) {
+    // Regime 1: <= 256 active cells (or <= 1024 for spatially graded packs so Regime 2's 8 Z-buckets don't leave seam gaps) -> single topologically welded watertight BRepSolid (openE == 0, nmE == 0)
+    if (total_active <= 256 or (!is_const_h and total_active <= 1024)) {
         const GlobalKey = struct { v: u32, kx: i32, ky: i32, kz: i32 };
         var gvert_map = std.AutoHashMap(GlobalKey, u32).init(alloc);
         defer gvert_map.deinit();
@@ -3766,8 +3811,6 @@ fn tryMeshPeriodicThinShell(
     // Evaluate thickness range across interior + boundary cell centers for optional Z/spatial bucketing
     var h_min: f64 = 1e30;
     var h_max: f64 = -1e30;
-    const is_const_h = (cand.h_expr.instructions.len == 1 and cand.h_expr.instructions[0] == .Const) and
-        (eps_opt == null or (eps_opt.?.instructions.len == 1 and eps_opt.?.instructions[0] == .Const));
 
     const evalCellCenterH = struct {
         fn get(c: CellCoord, p_dim: PeriodicPeriod, he: *const autodiff.Expression, ee: ?*const autodiff.Expression) struct { h: f64, gz: f64 } {
@@ -3845,17 +3888,22 @@ fn tryMeshPeriodicThinShell(
     if (render_interior.items.len > 0) {
         var bucket_insts: [8]std.ArrayList(f32) = .{ .empty, .empty, .empty, .empty, .empty, .empty, .empty, .empty };
         defer for (&bucket_insts) |*bi| bi.deinit(alloc);
+        var bucket_insts_f64: [8]std.ArrayList(f64) = .{ .empty, .empty, .empty, .empty, .empty, .empty, .empty, .empty };
+        defer for (&bucket_insts_f64) |*bi| bi.deinit(alloc);
 
         for (render_interior.items) |ic| {
             const ch = evalCellCenterH(ic, per, &cand.h_expr, eps_opt);
             const b_idx: usize = if (num_t_buckets <= 1) 0 else @min(num_t_buckets - 1, @as(usize, @intFromFloat(@floor(((ch.h - h_min) / @max(1e-18, h_max - h_min)) * @as(f64, @floatFromInt(num_t_buckets)) * 0.9999))));
-            const tx: f32 = @floatCast(@as(f64, @floatFromInt(ic[0])) * per.px);
-            const ty: f32 = @floatCast(@as(f64, @floatFromInt(ic[1])) * per.py);
-            const tz: f32 = @floatCast(@as(f64, @floatFromInt(ic[2])) * per.pz);
+            const tx_d: f64 = @as(f64, @floatFromInt(ic[0])) * per.px;
+            const ty_d: f64 = @as(f64, @floatFromInt(ic[1])) * per.py;
+            const tz_d: f64 = @as(f64, @floatFromInt(ic[2])) * per.pz;
+            const tx: f32 = @floatCast(tx_d);
+            const ty: f32 = @floatCast(ty_d);
+            const tz: f32 = @floatCast(tz_d);
             bucket_insts[b_idx].appendSlice(alloc, &[_]f32{ tx, ty, tz, 1.0 }) catch return false;
+            bucket_insts_f64[b_idx].appendSlice(alloc, &[_]f64{ tx_d, ty_d, tz_d, 1.0 }) catch return false;
         }
 
-        const c_mid = b_min.add(b_max).scale(0.5);
         for (0..num_t_buckets) |bi| {
             if (bucket_insts[bi].items.len == 0) continue;
             const h_bucket = if (num_t_buckets <= 1)
@@ -3865,6 +3913,8 @@ fn tryMeshPeriodicThinShell(
 
             const pos_arr = alloc.alloc(f32, 2 * lv_cnt * 3) catch return false;
             errdefer alloc.free(pos_arr);
+            const pos_arr_f64 = alloc.alloc(f64, 2 * lv_cnt * 3) catch return false;
+            errdefer alloc.free(pos_arr_f64);
             const nrm_arr = alloc.alloc(f32, 2 * lv_cnt * 3) catch return false;
             errdefer alloc.free(nrm_arr);
             const idx_arr = alloc.alloc(u32, 2 * lt_cnt * 3) catch return false;
@@ -3877,11 +3927,11 @@ fn tryMeshPeriodicThinShell(
                 const nm = ulocal_nrms.items[vi];
                 const d_s = @max(1e-9 * med_cd, h_bucket * ulocal_ig.items[vi]);
                 const pp = if (need_newton and is_const_h)
-                    Offset1D.pushSheet(pt.add(Vec3d.init(c_mid.x, c_mid.y, c_mid.z)), nm, d_s, 1.0, &cand.g_expr, &cand.h_expr, eps_opt).sub(Vec3d.init(c_mid.x, c_mid.y, c_mid.z))
+                    Offset1D.pushSheet(pt, nm, d_s, 1.0, &cand.g_expr, &cand.h_expr, eps_opt)
                 else
                     pt.add(nm.scale(d_s));
                 const pm = if (need_newton and is_const_h)
-                    Offset1D.pushSheet(pt.add(Vec3d.init(c_mid.x, c_mid.y, c_mid.z)), nm, d_s, -1.0, &cand.g_expr, &cand.h_expr, eps_opt).sub(Vec3d.init(c_mid.x, c_mid.y, c_mid.z))
+                    Offset1D.pushSheet(pt, nm, d_s, -1.0, &cand.g_expr, &cand.h_expr, eps_opt)
                 else
                     pt.add(nm.scale(-d_s));
 
@@ -3889,6 +3939,9 @@ fn tryMeshPeriodicThinShell(
                 pos_arr[i_p + 0] = @floatCast(pp.x);
                 pos_arr[i_p + 1] = @floatCast(pp.y);
                 pos_arr[i_p + 2] = @floatCast(pp.z);
+                pos_arr_f64[i_p + 0] = pp.x;
+                pos_arr_f64[i_p + 1] = pp.y;
+                pos_arr_f64[i_p + 2] = pp.z;
                 nrm_arr[i_p + 0] = @floatCast(nm.x);
                 nrm_arr[i_p + 1] = @floatCast(nm.y);
                 nrm_arr[i_p + 2] = @floatCast(nm.z);
@@ -3897,6 +3950,9 @@ fn tryMeshPeriodicThinShell(
                 pos_arr[i_m + 0] = @floatCast(pm.x);
                 pos_arr[i_m + 1] = @floatCast(pm.y);
                 pos_arr[i_m + 2] = @floatCast(pm.z);
+                pos_arr_f64[i_m + 0] = pm.x;
+                pos_arr_f64[i_m + 1] = pm.y;
+                pos_arr_f64[i_m + 2] = pm.z;
                 nrm_arr[i_m + 0] = @floatCast(-nm.x);
                 nrm_arr[i_m + 1] = @floatCast(-nm.y);
                 nrm_arr[i_m + 2] = @floatCast(-nm.z);
@@ -3923,12 +3979,15 @@ fn tryMeshPeriodicThinShell(
             }
 
             const inst_slice = bucket_insts[bi].toOwnedSlice(alloc) catch return false;
+            errdefer alloc.free(inst_slice);
+            const inst_slice_f64 = bucket_insts_f64[bi].toOwnedSlice(alloc) catch return false;
+            errdefer alloc.free(inst_slice_f64);
             const inst_cnt = inst_slice.len / 4;
             var ii: usize = 0;
             while (ii < inst_cnt) : (ii += 1) {
-                const tx: f64 = inst_slice[ii * 4 + 0];
-                const ty: f64 = inst_slice[ii * 4 + 1];
-                const tz: f64 = inst_slice[ii * 4 + 2];
+                const tx: f64 = inst_slice_f64[ii * 4 + 0];
+                const ty: f64 = inst_slice_f64[ii * 4 + 1];
+                const tz: f64 = inst_slice_f64[ii * 4 + 2];
                 g_bmin.x = @min(g_bmin.x, tx + tpl_min.x);
                 g_bmin.y = @min(g_bmin.y, ty + tpl_min.y);
                 g_bmin.z = @min(g_bmin.z, tz + tpl_min.z);
@@ -3939,9 +3998,11 @@ fn tryMeshPeriodicThinShell(
 
             pack.templates.append(alloc, .{
                 .positions = pos_arr,
+                .positions_f64 = pos_arr_f64,
                 .normals = nrm_arr,
                 .indices = idx_arr,
                 .instances = inst_slice,
+                .instances_f64 = inst_slice_f64,
                 .allocator = alloc,
             }) catch return false;
             pack.total_verts += @as(u64, 2 * lv_cnt) * inst_cnt;
@@ -3960,10 +4021,14 @@ fn tryMeshPeriodicThinShell(
         local_vol: f64,
         is_empty: bool = false,
         insts: std.ArrayList(f32) = .empty,
+        insts_f64: std.ArrayList(f64) = .empty,
     };
     var bnd_recs: std.ArrayList(BndTemplateRec) = .empty;
     defer {
-        for (bnd_recs.items) |*br| br.insts.deinit(alloc);
+        for (bnd_recs.items) |*br| {
+            br.insts.deinit(alloc);
+            br.insts_f64.deinit(alloc);
+        }
         bnd_recs.deinit(alloc);
     }
     var bnd_sig_map = std.AutoHashMap(u64, usize).init(alloc);
@@ -4010,8 +4075,8 @@ fn tryMeshPeriodicThinShell(
     defer alloc.free(remap_cell);
     const tiny_b = 1e-12 * med_cd;
 
-    const b_sig_scale = 1e4 / max_p;
-    const sig_tol = 1e-5 * max_p;
+    const b_sig_scale = 1e6 / max_p;
+    const sig_tol = 1e-7 * max_p;
 
     var cuts_cell = std.AutoHashMap(u64, u32).init(alloc);
     defer cuts_cell.deinit();
@@ -4067,6 +4132,7 @@ fn tryMeshPeriodicThinShell(
             const br = &bnd_recs.items[r_idx];
             if (br.is_empty) continue;
             br.insts.appendSlice(alloc, &[_]f32{ @floatCast(origin.x), @floatCast(origin.y), @floatCast(origin.z), 1.0 }) catch return false;
+            br.insts_f64.appendSlice(alloc, &[_]f64{ origin.x, origin.y, origin.z, 1.0 }) catch return false;
             g_bmin.x = @min(g_bmin.x, origin.x + br.min_pt.x);
             g_bmin.y = @min(g_bmin.y, origin.y + br.min_pt.y);
             g_bmin.z = @min(g_bmin.z, origin.z + br.min_pt.z);
@@ -4171,6 +4237,8 @@ fn tryMeshPeriodicThinShell(
         if (non_empty_bnd_tpls < max_bnd_templates) {
             const p_arr = alloc.alloc(f32, cb_vc * 3) catch return false;
             errdefer alloc.free(p_arr);
+            const p_arr_f64 = alloc.alloc(f64, cb_vc * 3) catch return false;
+            errdefer alloc.free(p_arr_f64);
             const n_arr = alloc.alloc(f32, cb_vc * 3) catch return false;
             errdefer alloc.free(n_arr);
             const i_arr = alloc.alloc(u32, cb_tc * 3) catch return false;
@@ -4182,6 +4250,9 @@ fn tryMeshPeriodicThinShell(
                 p_arr[vi * 3 + 0] = @floatCast(lp.x);
                 p_arr[vi * 3 + 1] = @floatCast(lp.y);
                 p_arr[vi * 3 + 2] = @floatCast(lp.z);
+                p_arr_f64[vi * 3 + 0] = lp.x;
+                p_arr_f64[vi * 3 + 1] = lp.y;
+                p_arr_f64[vi * 3 + 2] = lp.z;
                 n_arr[vi * 3 + 0] = @floatCast(ln.x);
                 n_arr[vi * 3 + 1] = @floatCast(ln.y);
                 n_arr[vi * 3 + 2] = @floatCast(ln.z);
@@ -4205,9 +4276,11 @@ fn tryMeshPeriodicThinShell(
             const tpl_idx = pack.templates.items.len;
             pack.templates.append(alloc, .{
                 .positions = p_arr,
+                .positions_f64 = p_arr_f64,
                 .normals = n_arr,
                 .indices = i_arr,
                 .instances = &.{},
+                .instances_f64 = &.{},
                 .allocator = alloc,
             }) catch return false;
 
@@ -4221,6 +4294,7 @@ fn tryMeshPeriodicThinShell(
                 .is_empty = false,
             };
             rec.insts.appendSlice(alloc, &[_]f32{ @floatCast(origin.x), @floatCast(origin.y), @floatCast(origin.z), 1.0 }) catch return false;
+            rec.insts_f64.appendSlice(alloc, &[_]f64{ origin.x, origin.y, origin.z, 1.0 }) catch return false;
             bnd_recs.append(alloc, rec) catch return false;
             bnd_sig_map.put(sig_hash, rec_idx) catch return false;
             non_empty_bnd_tpls += 1;
@@ -4254,9 +4328,12 @@ fn tryMeshPeriodicThinShell(
     for (bnd_recs.items) |*br| {
         if (br.is_empty) continue;
         const inst_slice = br.insts.toOwnedSlice(alloc) catch return false;
+        errdefer alloc.free(inst_slice);
+        const inst_slice_f64 = br.insts_f64.toOwnedSlice(alloc) catch return false;
         const inst_cnt = inst_slice.len / 4;
         var tpl = &pack.templates.items[br.pack_tpl_idx];
         tpl.instances = inst_slice;
+        tpl.instances_f64 = inst_slice_f64;
         pack.total_verts += @as(u64, tpl.positions.len / 3) * inst_cnt;
         pack.total_tris += @as(u64, tpl.indices.len / 3) * inst_cnt;
     }

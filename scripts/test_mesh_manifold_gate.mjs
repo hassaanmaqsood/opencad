@@ -2,6 +2,7 @@
 // Gate 10: Automated Mesh Manifoldness, Euler-Poincaré Characteristic, Outward Normals,
 // Helical Curvature Diagnostic, and Degenerate Boolean Guard Verification.
 import fs from 'node:fs';
+import path from 'node:path';
 import assert from 'node:assert/strict';
 
 const wasmPath = './kernel-zig/zig-out/bin/cad_kernel.wasm';
@@ -82,6 +83,7 @@ function analyzeTessBuffer() {
 
   const edgeStats = new Map(); // lo_hi -> { count, dirFwd, dirRev }
   let F = 0;
+  let degen = 0;
   let signedVol6 = 0;
   let maxAspectRatio = 0;
   let needleCount = 0;
@@ -93,7 +95,10 @@ function analyzeTessBuffer() {
     const c0 = vidToCanon[i0];
     const c1 = vidToCanon[i1];
     const c2 = vidToCanon[i2];
-    if (c0 === c1 || c1 === c2 || c2 === c0) continue;
+    if (c0 === c1 || c1 === c2 || c2 === c0) {
+      degen++;
+      continue;
+    }
     F++;
 
     const x0 = pos[i0 * 3 + 0], y0 = pos[i0 * 3 + 1], z0 = pos[i0 * 3 + 2];
@@ -117,6 +122,7 @@ function analyzeTessBuffer() {
     const ny = az * ux - ax * uz;
     const nz = ax * uy - ay * ux;
     const area2 = Math.hypot(nx, ny, nz);
+    if (area2 <= 1e-12) degen++;
     const ar = area2 > 1e-12 ? (lmax * lmax) / area2 : 1e30;
     if (ar > maxAspectRatio) maxAspectRatio = ar;
     if (ar > 20.0) needleCount++;
@@ -152,7 +158,7 @@ function analyzeTessBuffer() {
   const chi = V - E + F;
   return {
     V, E, F, chi,
-    openEdges, nonManifoldEdges, orientationMismatches,
+    openEdges, nonManifoldEdges, orientationMismatches, degen,
     signedVolume: signedVol6 / 6.0,
     maxAspectRatio, needleCount,
   };
@@ -308,7 +314,8 @@ console.log('=== [GATE 10] Automated Mesh Manifoldness & Euler-Poincaré Verific
   assert.ok(Math.abs(m.signedVolume - expectedVol) / expectedVol < 0.02, `B-Rep CSG diff signedVolume=${m.signedVolume}`);
   assert.equal(m.orientationMismatches, 0, `B-Rep CSG diff orient mismatch=${m.orientationMismatches}`);
   assert.equal(m.nonManifoldEdges, 0, `B-Rep CSG diff nmE=${m.nonManifoldEdges}`);
-  assert.ok(m.openEdges <= 150, `B-Rep CSG diff openE=${m.openEdges} expected <= 150`);
+  assert.equal(m.openEdges, 0, `B-Rep CSG diff openE=${m.openEdges} expected 0`);
+  assert.equal(m.degen, 0, `B-Rep CSG diff degen=${m.degen} expected 0`);
   assert.ok(m.needleCount <= 120, `B-Rep CSG diff needles=${m.needleCount} expected <= 120`);
   console.log(`  [PASS] B-Rep CSG Diff Telemetry: V=${m.V} E=${m.E} F=${m.F} chi=${m.chi} openE=${m.openEdges} nmE=${m.nonManifoldEdges} maxAR=${m.maxAspectRatio.toFixed(2)} needles(>20)=${m.needleCount} vol=${m.signedVolume.toFixed(1)}`);
 }
@@ -348,6 +355,33 @@ console.log('=== [GATE 10] Automated Mesh Manifoldness & Euler-Poincaré Verific
   assert.equal(res.status, 0x0408, `Expected ERR_BOOLEAN_COPLANAR (0x0408), got 0x${res.status.toString(16)}`);
   assert.ok(res.diag && res.diag.name === 'ERR_BOOLEAN_COPLANAR', `Expected ERR_BOOLEAN_COPLANAR diag, got ${JSON.stringify(res.diag)}`);
   console.log(`  [PASS] Coplanar Contact Guard: ${res.diag.name} -> ${res.diag.message}`);
+}
+
+// 8. Full CDML Example Corpus + S1_PrimBoolean Zero-Gap Manifoldness Gate
+{
+  const corpusFiles = [];
+  for (const cat of fs.readdirSync('examples').sort()) {
+    const dir = path.join('examples', cat);
+    if (!fs.statSync(dir).isDirectory()) continue;
+    for (const f of fs.readdirSync(dir).sort()) {
+      if (f.endsWith('.cdml')) corpusFiles.push(path.join(dir, f));
+    }
+  }
+  corpusFiles.push('benchmarks/scenes/S1_PrimBoolean.cdml');
+  assert.equal(corpusFiles.length, 24, `Expected 24 corpus CDML files, found ${corpusFiles.length}`);
+
+  for (const file of corpusFiles) {
+    const xml = fs.readFileSync(file, 'utf-8');
+    const res = evalDoc(xml);
+    assert.equal(res.status, 0, `${file} failed with status 0x${res.status.toString(16)}: ${JSON.stringify(res.diag)}`);
+    const m = analyzeTessBuffer();
+    assert.ok(m.F > 0, `${file} produced 0 triangles`);
+    assert.equal(m.openEdges, 0, `${file}: openE=${m.openEdges}`);
+    assert.equal(m.nonManifoldEdges, 0, `${file}: nmE=${m.nonManifoldEdges}`);
+    assert.equal(m.orientationMismatches, 0, `${file}: orientMismatch=${m.orientationMismatches}`);
+    assert.equal(m.degen, 0, `${file}: degen=${m.degen}`);
+  }
+  console.log(`  [PASS] Full Corpus Manifoldness (${corpusFiles.length}/24 models): openE=0 nmE=0 om=0 degen=0`);
 }
 
 console.log('[GATE 10 PASSED] Mesh Manifoldness, Euler-Poincaré, Helical Guard & Degenerate Contact Checks Verified.');

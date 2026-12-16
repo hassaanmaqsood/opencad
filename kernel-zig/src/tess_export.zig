@@ -2613,17 +2613,18 @@ pub fn solid_export_stl(solid_h: u64, binary: bool, out_buf: *std.ArrayList(u8))
                 const inst_cnt = tpl.instances.len / 4;
                 const tpl_tris = tpl.indices.len / 3;
                 for (0..inst_cnt) |ii| {
-                    const tx: f64 = tpl.instances[ii * 4 + 0];
-                    const ty: f64 = tpl.instances[ii * 4 + 1];
-                    const tz: f64 = tpl.instances[ii * 4 + 2];
+                    const use_f64 = tpl.positions_f64.len == tpl.positions.len and tpl.instances_f64.len == tpl.instances.len;
+                    const tx: f64 = if (use_f64) tpl.instances_f64[ii * 4 + 0] else tpl.instances[ii * 4 + 0];
+                    const ty: f64 = if (use_f64) tpl.instances_f64[ii * 4 + 1] else tpl.instances[ii * 4 + 1];
+                    const tz: f64 = if (use_f64) tpl.instances_f64[ii * 4 + 2] else tpl.instances[ii * 4 + 2];
                     const shift = Vec3d.init(tx, ty, tz);
                     for (0..tpl_tris) |t| {
                         const a = tpl.indices[t * 3 + 0];
                         const b = tpl.indices[t * 3 + 1];
                         const c = tpl.indices[t * 3 + 2];
-                        const p0 = Vec3d.init(tpl.positions[a * 3 + 0], tpl.positions[a * 3 + 1], tpl.positions[a * 3 + 2]).add(shift);
-                        const p1 = Vec3d.init(tpl.positions[b * 3 + 0], tpl.positions[b * 3 + 1], tpl.positions[b * 3 + 2]).add(shift);
-                        const p2 = Vec3d.init(tpl.positions[c * 3 + 0], tpl.positions[c * 3 + 1], tpl.positions[c * 3 + 2]).add(shift);
+                        const p0 = (if (use_f64) Vec3d.init(tpl.positions_f64[a * 3 + 0], tpl.positions_f64[a * 3 + 1], tpl.positions_f64[a * 3 + 2]) else Vec3d.init(tpl.positions[a * 3 + 0], tpl.positions[a * 3 + 1], tpl.positions[a * 3 + 2])).add(shift);
+                        const p1 = (if (use_f64) Vec3d.init(tpl.positions_f64[b * 3 + 0], tpl.positions_f64[b * 3 + 1], tpl.positions_f64[b * 3 + 2]) else Vec3d.init(tpl.positions[b * 3 + 0], tpl.positions[b * 3 + 1], tpl.positions[b * 3 + 2])).add(shift);
+                        const p2 = (if (use_f64) Vec3d.init(tpl.positions_f64[c * 3 + 0], tpl.positions_f64[c * 3 + 1], tpl.positions_f64[c * 3 + 2]) else Vec3d.init(tpl.positions[c * 3 + 0], tpl.positions[c * 3 + 1], tpl.positions[c * 3 + 2])).add(shift);
                         writeBinTri(out_buf.items, &cur, p0, p1, p2);
                     }
                 }
@@ -2658,17 +2659,18 @@ pub fn solid_export_stl(solid_h: u64, binary: bool, out_buf: *std.ArrayList(u8))
                 const inst_cnt = tpl.instances.len / 4;
                 const tpl_tris = tpl.indices.len / 3;
                 for (0..inst_cnt) |ii| {
-                    const tx: f64 = tpl.instances[ii * 4 + 0];
-                    const ty: f64 = tpl.instances[ii * 4 + 1];
-                    const tz: f64 = tpl.instances[ii * 4 + 2];
+                    const use_f64 = tpl.positions_f64.len == tpl.positions.len and tpl.instances_f64.len == tpl.instances.len;
+                    const tx: f64 = if (use_f64) tpl.instances_f64[ii * 4 + 0] else tpl.instances[ii * 4 + 0];
+                    const ty: f64 = if (use_f64) tpl.instances_f64[ii * 4 + 1] else tpl.instances[ii * 4 + 1];
+                    const tz: f64 = if (use_f64) tpl.instances_f64[ii * 4 + 2] else tpl.instances[ii * 4 + 2];
                     const shift = Vec3d.init(tx, ty, tz);
                     for (0..tpl_tris) |t| {
                         const a = tpl.indices[t * 3 + 0];
                         const b = tpl.indices[t * 3 + 1];
                         const c = tpl.indices[t * 3 + 2];
-                        const p0 = Vec3d.init(tpl.positions[a * 3 + 0], tpl.positions[a * 3 + 1], tpl.positions[a * 3 + 2]).add(shift);
-                        const p1 = Vec3d.init(tpl.positions[b * 3 + 0], tpl.positions[b * 3 + 1], tpl.positions[b * 3 + 2]).add(shift);
-                        const p2 = Vec3d.init(tpl.positions[c * 3 + 0], tpl.positions[c * 3 + 1], tpl.positions[c * 3 + 2]).add(shift);
+                        const p0 = (if (use_f64) Vec3d.init(tpl.positions_f64[a * 3 + 0], tpl.positions_f64[a * 3 + 1], tpl.positions_f64[a * 3 + 2]) else Vec3d.init(tpl.positions[a * 3 + 0], tpl.positions[a * 3 + 1], tpl.positions[a * 3 + 2])).add(shift);
+                        const p1 = (if (use_f64) Vec3d.init(tpl.positions_f64[b * 3 + 0], tpl.positions_f64[b * 3 + 1], tpl.positions_f64[b * 3 + 2]) else Vec3d.init(tpl.positions[b * 3 + 0], tpl.positions[b * 3 + 1], tpl.positions[b * 3 + 2])).add(shift);
+                        const p2 = (if (use_f64) Vec3d.init(tpl.positions_f64[c * 3 + 0], tpl.positions_f64[c * 3 + 1], tpl.positions_f64[c * 3 + 2]) else Vec3d.init(tpl.positions[c * 3 + 0], tpl.positions[c * 3 + 1], tpl.positions[c * 3 + 2])).add(shift);
                         const n = p1.sub(p0).cross(p2.sub(p0)).normalize();
                         out_buf.print(alloc, "  facet normal {d:.6} {d:.6} {d:.6}\n", .{ n.x, n.y, n.z }) catch return 0;
                         out_buf.appendSlice(alloc, "    outer loop\n") catch return 0;

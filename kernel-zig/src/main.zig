@@ -2010,6 +2010,8 @@ test {
     _ = @import("autodiff.zig");
     _ = @import("constraint_sys.zig");
     _ = @import("implicit_field.zig");
+    _ = @import("math/predicates.zig");
+    _ = @import("ops/mesh_boolean.zig");
 }
 
 test "STEP C ABI and WASM round-trip export and import" {
@@ -2910,17 +2912,21 @@ pub fn buildActivePartEdgeMesh(alloc: std.mem.Allocator) !?HlrMod.PartEdgeMesh {
                 const inst_cnt = tpl.instances.len / 4;
                 const tpl_vc = tpl.positions.len / 3;
                 for (0..inst_cnt) |ii| {
-                    const tx = tpl.instances[ii * 4 + 0];
-                    const ty = tpl.instances[ii * 4 + 1];
-                    const tz = tpl.instances[ii * 4 + 2];
-                    const ts_raw = tpl.instances[ii * 4 + 3];
-                    const ts: f32 = if (ts_raw > 0.0) ts_raw else 1.0;
+                    const use_f64 = tpl.positions_f64.len == tpl.positions.len and tpl.instances_f64.len == tpl.instances.len;
+                    const tx: f64 = if (use_f64) tpl.instances_f64[ii * 4 + 0] else tpl.instances[ii * 4 + 0];
+                    const ty: f64 = if (use_f64) tpl.instances_f64[ii * 4 + 1] else tpl.instances[ii * 4 + 1];
+                    const tz: f64 = if (use_f64) tpl.instances_f64[ii * 4 + 2] else tpl.instances[ii * 4 + 2];
+                    const ts_raw: f64 = if (use_f64) tpl.instances_f64[ii * 4 + 3] else tpl.instances[ii * 4 + 3];
+                    const ts: f64 = if (ts_raw > 0.0) ts_raw else 1.0;
                     const v_off: u32 = @intCast(comb_pos.items.len / 3);
                     for (0..tpl_vc) |vi| {
+                        const lx: f64 = if (use_f64) tpl.positions_f64[vi * 3 + 0] else tpl.positions[vi * 3 + 0];
+                        const ly: f64 = if (use_f64) tpl.positions_f64[vi * 3 + 1] else tpl.positions[vi * 3 + 1];
+                        const lz: f64 = if (use_f64) tpl.positions_f64[vi * 3 + 2] else tpl.positions[vi * 3 + 2];
                         try comb_pos.appendSlice(alloc, &[_]f32{
-                            tpl.positions[vi * 3 + 0] * ts + tx,
-                            tpl.positions[vi * 3 + 1] * ts + ty,
-                            tpl.positions[vi * 3 + 2] * ts + tz,
+                            @floatCast(lx * ts + tx),
+                            @floatCast(ly * ts + ty),
+                            @floatCast(lz * ts + tz),
                         });
                     }
                     for (tpl.indices) |ti| {

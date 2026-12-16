@@ -5,6 +5,7 @@ const curve_wire = @import("curve_wire.zig");
 const topo_id = @import("topo/topo_id.zig");
 const autodiff = @import("autodiff.zig");
 const implicit_field = @import("implicit_field.zig");
+const mesh_boolean = @import("ops/mesh_boolean.zig");
 
 pub const Vec3d = nurbs.Vec3d;
 pub const TopoId = topo_id.TopoId;
@@ -2022,6 +2023,23 @@ pub fn sweepMorphingSE3(
         }
     }
 
+    // Deduplicate coincident vertices across adjacent stations (e.g., identical-diameter loft steps or runout edges)
+    const vert_alias = try allocator.alloc(u32, solid.vertices.items.len);
+    defer allocator.free(vert_alias);
+    for (vert_alias, 0..) |*va, vi| va.* = @intCast(vi);
+    for (0..total_loops) |l_idx| {
+        const M = loop_M[l_idx];
+        for (0..K - 1) |k| {
+            for (0..M) |i| {
+                const prev_v = vert_alias[loop_offsets[l_idx * K + k] + @as(u32, @intCast(i))];
+                const cur_v = loop_offsets[l_idx * K + (k + 1)] + @as(u32, @intCast(i));
+                if (solid.vertices.items[cur_v].sub(solid.vertices.items[prev_v]).length() < 1e-10) {
+                    vert_alias[cur_v] = prev_v;
+                }
+            }
+        }
+    }
+
     // 3. Emit lateral faces for outer and hole loops
     for (0..total_loops) |l_idx| {
         const M = loop_M[l_idx];
@@ -2044,10 +2062,12 @@ pub fn sweepMorphingSE3(
         for (0..K - 1) |k| {
             for (0..M) |i| {
                 const next_i = (i + 1) % M;
-                const b0 = loop_offsets[l_idx * K + k] + @as(u32, @intCast(i));
-                const b1 = loop_offsets[l_idx * K + k] + @as(u32, @intCast(next_i));
-                const t0 = loop_offsets[l_idx * K + (k + 1)] + @as(u32, @intCast(i));
-                const t1 = loop_offsets[l_idx * K + (k + 1)] + @as(u32, @intCast(next_i));
+                const b0 = vert_alias[loop_offsets[l_idx * K + k] + @as(u32, @intCast(i))];
+                const b1 = vert_alias[loop_offsets[l_idx * K + k] + @as(u32, @intCast(next_i))];
+                const t0 = vert_alias[loop_offsets[l_idx * K + (k + 1)] + @as(u32, @intCast(i))];
+                const t1 = vert_alias[loop_offsets[l_idx * K + (k + 1)] + @as(u32, @intCast(next_i))];
+
+                if ((b0 == t0 and b1 == t1) or (b0 == b1 and t0 == t1)) continue;
 
                 const p_b0 = solid.vertices.items[b0];
                 const p_b1 = solid.vertices.items[b1];
@@ -2091,11 +2111,27 @@ pub fn sweepMorphingSE3(
 
                 const reverse_winding = if (!is_hole) (area2_loop < 0.0) else (area2_loop > 0.0);
                 if (!reverse_winding) {
-                    try solid.addTriangle(b0, b1, t1, tid, curv);
-                    try solid.addTriangle(b0, t1, t0, tid, curv);
+                    if (b0 != b1 and b1 != t1 and t1 != b0 and
+                        p_b1.sub(p_b0).cross(p_t1.sub(p_b0)).length() > 1e-12)
+                    {
+                        try solid.addTriangle(b0, b1, t1, tid, curv);
+                    }
+                    if (b0 != t1 and t1 != t0 and t0 != b0 and
+                        p_t1.sub(p_b0).cross(p_t0.sub(p_b0)).length() > 1e-12)
+                    {
+                        try solid.addTriangle(b0, t1, t0, tid, curv);
+                    }
                 } else {
-                    try solid.addTriangle(b0, t1, b1, tid, curv);
-                    try solid.addTriangle(b0, t0, t1, tid, curv);
+                    if (b0 != t1 and t1 != b1 and b1 != b0 and
+                        p_t1.sub(p_b0).cross(p_b1.sub(p_b0)).length() > 1e-12)
+                    {
+                        try solid.addTriangle(b0, t1, b1, tid, curv);
+                    }
+                    if (b0 != t0 and t0 != t1 and t1 != b0 and
+                        p_t0.sub(p_b0).cross(p_t1.sub(p_b0)).length() > 1e-12)
+                    {
+                        try solid.addTriangle(b0, t0, t1, tid, curv);
+                    }
                 }
             }
         }
@@ -2156,13 +2192,47 @@ pub fn sweepMorphingSE3(
 
             const cap_tid = TopoId.init(feature_hash, sweep_branch_hash, SUBSHAPE_FACE, TopoFlags.ANALYTIC | TopoFlags.BOUNDARY, 0);
             for (cap_tris.items) |tri| {
-                const v0 = mapLocalIdx(tri[0], st_k, K, loop_M, loop_offsets);
-                const v1 = mapLocalIdx(tri[1], st_k, K, loop_M, loop_offsets);
-                const v2 = mapLocalIdx(tri[2], st_k, K, loop_M, loop_offsets);
+                const v0 = vert_alias[mapLocalIdx(tri[0], st_k, K, loop_M, loop_offsets)];
+                const v1 = vert_alias[mapLocalIdx(tri[1], st_k, K, loop_M, loop_offsets)];
+                const v2 = vert_alias[mapLocalIdx(tri[2], st_k, K, loop_M, loop_offsets)];
+                if (v0 == v1 or v1 == v2 or v2 == v0) continue;
+                const cp0 = solid.vertices.items[v0];
+                const cp1 = solid.vertices.items[v1];
+                const cp2 = solid.vertices.items[v2];
+                if (cp1.sub(cp0).cross(cp2.sub(cp0)).length() <= 1e-12) continue;
                 if (cap_i == 0) {
                     try solid.addTriangle(v0, v2, v1, cap_tid, flat_curv);
                 } else {
                     try solid.addTriangle(v0, v1, v2, cap_tid, flat_curv);
+                }
+            }
+        }
+
+        // Compact away unreferenced vertices left by station-ring aliasing
+        {
+            const n_v = solid.vertices.items.len;
+            const remap_v = try allocator.alloc(u32, n_v);
+            defer allocator.free(remap_v);
+            @memset(remap_v, std.math.maxInt(u32));
+            for (solid.indices.items) |vi| {
+                remap_v[vi] = 0;
+            }
+            var write_v: u32 = 0;
+            for (0..n_v) |vi| {
+                if (remap_v[vi] == 0) {
+                    remap_v[vi] = write_v;
+                    if (write_v != vi) {
+                        solid.vertices.items[write_v] = solid.vertices.items[vi];
+                        solid.normals.items[write_v] = solid.normals.items[vi];
+                    }
+                    write_v += 1;
+                }
+            }
+            if (write_v < n_v) {
+                solid.vertices.shrinkRetainingCapacity(write_v);
+                solid.normals.shrinkRetainingCapacity(write_v);
+                for (solid.indices.items) |*idx| {
+                    idx.* = remap_v[idx.*];
                 }
             }
         }
@@ -4801,9 +4871,110 @@ fn refineAndClipCsgOperand(
     }
 }
 
+pub fn buildBrepFromPeriodicPack(allocator: std.mem.Allocator, handle: u64, pack: *const implicit_field.PeriodicInstancePack) !BRepSolid {
+    const solid_id: u32 = @truncate(handle & 0xFFFFFFFF);
+    var brep = BRepSolid.init(allocator, solid_id);
+    errdefer brep.deinit();
+    brep.is_exact_medial_shell = true;
+
+    if (solid_brep_store.getPtr(handle)) |old_stub| {
+        brep.exact_volume_override = old_stub.exact_volume_override;
+        brep.feature_hash = old_stub.feature_hash;
+    }
+    if (pack.total_tris == 0) return brep;
+    if (pack.total_tris > 600_000) return error.OutOfMemory;
+
+    const VertKey = struct { qx: i64, qy: i64, qz: i64, nx: i16, ny: i16, nz: i16 };
+    var vmap = std.AutoHashMap(u64, u32).init(allocator);
+    defer vmap.deinit();
+    try vmap.ensureTotalCapacity(@intCast(@min(pack.total_verts, 200_000)));
+    try brep.vertices.ensureTotalCapacity(allocator, @intCast(@min(pack.total_verts, 200_000)));
+    try brep.normals.ensureTotalCapacity(allocator, @intCast(@min(pack.total_verts, 200_000)));
+    try brep.indices.ensureTotalCapacity(allocator, @intCast(pack.total_tris * 3));
+    try brep.triangle_to_topo_id.ensureTotalCapacity(allocator, @intCast(pack.total_tris));
+
+    const tid = makeTopoId(solid_id, SUBSHAPE_FACE, 1);
+
+    for (pack.templates.items) |tpl| {
+        const inst_cnt = tpl.instances.len / 4;
+        const tpl_tris = tpl.indices.len / 3;
+        const use_f64 = (tpl.positions_f64.len == tpl.positions.len) and (tpl.instances_f64.len == tpl.instances.len);
+        for (0..inst_cnt) |ii| {
+            const tx: f64 = if (use_f64) tpl.instances_f64[ii * 4 + 0] else tpl.instances[ii * 4 + 0];
+            const ty: f64 = if (use_f64) tpl.instances_f64[ii * 4 + 1] else tpl.instances[ii * 4 + 1];
+            const tz: f64 = if (use_f64) tpl.instances_f64[ii * 4 + 2] else tpl.instances[ii * 4 + 2];
+            const ts_raw: f64 = if (use_f64) tpl.instances_f64[ii * 4 + 3] else tpl.instances[ii * 4 + 3];
+            const ts: f64 = if (ts_raw > 0.0) ts_raw else 1.0;
+
+            for (0..tpl_tris) |t| {
+                var tri_out: [3]u32 = undefined;
+                for (0..3) |k| {
+                    const vi = tpl.indices[t * 3 + k];
+                    const lx: f64 = if (use_f64) tpl.positions_f64[vi * 3 + 0] else tpl.positions[vi * 3 + 0];
+                    const ly: f64 = if (use_f64) tpl.positions_f64[vi * 3 + 1] else tpl.positions[vi * 3 + 1];
+                    const lz: f64 = if (use_f64) tpl.positions_f64[vi * 3 + 2] else tpl.positions[vi * 3 + 2];
+                    const px = lx * ts + tx;
+                    const py = ly * ts + ty;
+                    const pz = lz * ts + tz;
+                    const nx: f64 = if (vi * 3 + 2 < tpl.normals.len) tpl.normals[vi * 3 + 0] else 0.0;
+                    const ny: f64 = if (vi * 3 + 2 < tpl.normals.len) tpl.normals[vi * 3 + 1] else 0.0;
+                    const nz: f64 = if (vi * 3 + 2 < tpl.normals.len) tpl.normals[vi * 3 + 2] else 1.0;
+
+                    const vk = VertKey{
+                        .qx = @intFromFloat(@round(px * 1e6)),
+                        .qy = @intFromFloat(@round(py * 1e6)),
+                        .qz = @intFromFloat(@round(pz * 1e6)),
+                        .nx = @intFromFloat(std.math.clamp(@round(nx * 50.0), -50.0, 50.0)),
+                        .ny = @intFromFloat(std.math.clamp(@round(ny * 50.0), -50.0, 50.0)),
+                        .nz = @intFromFloat(std.math.clamp(@round(nz * 50.0), -50.0, 50.0)),
+                    };
+                    const vh = std.hash.Wyhash.hash(0, std.mem.asBytes(&vk));
+                    if (vmap.get(vh)) |existing_v| {
+                        tri_out[k] = existing_v;
+                    } else {
+                        const nv: u32 = @intCast(brep.vertices.items.len);
+                        try brep.vertices.append(allocator, Vec3d.init(px, py, pz));
+                        try brep.normals.append(allocator, Vec3d.init(nx, ny, nz));
+                        try vmap.put(vh, nv);
+                        tri_out[k] = nv;
+                    }
+                }
+                if (tri_out[0] != tri_out[1] and tri_out[1] != tri_out[2] and tri_out[2] != tri_out[0]) {
+                    try brep.indices.append(allocator, tri_out[0]);
+                    try brep.indices.append(allocator, tri_out[1]);
+                    try brep.indices.append(allocator, tri_out[2]);
+                    try brep.triangle_to_topo_id.append(allocator, tid);
+                }
+            }
+        }
+    }
+    return brep;
+}
+
+/// Expands a lazy Regime-2 `PeriodicInstancePack` into a welded `f64` `BRepSolid` so exact CSG arrangements
+/// operate uniformly over periodic thin-shells and B-Rep solids with zero seam drift.
+pub fn materializePeriodicPackToBrep(allocator: std.mem.Allocator, handle: u64) !void {
+    if ((handle >> 62) != 0b10) return;
+    if (solid_brep_store.getPtr(handle)) |existing| {
+        if (existing.indices.items.len > 0) return;
+    }
+    const pack_kv = implicit_field.periodic_pack_store.fetchRemove(handle) orelse return;
+    var pack = pack_kv.value;
+    defer pack.deinit();
+
+    if (pack.total_tris == 0) return;
+    var brep = try buildBrepFromPeriodicPack(allocator, handle, &pack);
+    errdefer brep.deinit();
+
+    if (solid_brep_store.fetchRemove(handle)) |old_kv| {
+        var old_b = old_kv.value;
+        old_b.deinit();
+    }
+    try solid_brep_store.put(handle, brep);
+}
+
 /// Resolves a CSG node into an evaluated mesh stored in `solid_brep_store[handle]`,
-/// conformally refining straddling triangles along $F(\mathbf{x}) = 0$, welding shared intersection vertices,
-/// and preserving 192-bit `TopoId`s (§9.1–§9.4).
+/// running exact symbolic indirect-predicate mesh arrangement + 2D CDT + SSI seam projection (§9.1–§9.4).
 pub fn materializeCsgNode(
     allocator: std.mem.Allocator,
     handle: u64,
@@ -4811,20 +4982,44 @@ pub fn materializeCsgNode(
 ) !void {
     if (solid_brep_store.contains(handle)) return;
 
-    // Ensure children are materialized first
+    var tmp_left: ?BRepSolid = null;
+    defer if (tmp_left) |*tl| tl.deinit();
+    var tmp_right: ?BRepSolid = null;
+    defer if (tmp_right) |*tr| tr.deinit();
+
+    // Ensure children are materialized first (keep large Regime-2 periodic expansions transient to bound peak memory)
     if ((node.left >> 62) == 0b01) {
         if (csg_store.get(node.left)) |l_node| {
             try materializeCsgNode(allocator, node.left, l_node);
+        }
+    } else if ((node.left >> 62) == 0b10) {
+        const has_stored = if (solid_brep_store.getPtr(node.left)) |ex| ex.indices.items.len > 0 else false;
+        if (!has_stored) {
+            if (implicit_field.periodic_pack_store.getPtr(node.left)) |pack| {
+                tmp_left = try buildBrepFromPeriodicPack(allocator, node.left, pack);
+            }
         }
     }
     if ((node.right >> 62) == 0b01) {
         if (csg_store.get(node.right)) |r_node| {
             try materializeCsgNode(allocator, node.right, r_node);
         }
+    } else if ((node.right >> 62) == 0b10 and node.right != node.left) {
+        const has_stored = if (solid_brep_store.getPtr(node.right)) |ex| ex.indices.items.len > 0 else false;
+        if (!has_stored) {
+            if (implicit_field.periodic_pack_store.getPtr(node.right)) |pack| {
+                tmp_right = try buildBrepFromPeriodicPack(allocator, node.right, pack);
+            }
+        }
     }
 
-    const left_mesh = solid_brep_store.getPtr(node.left);
-    const right_mesh = solid_brep_store.getPtr(node.right);
+    const left_mesh: ?*const BRepSolid = if (tmp_left) |*tl| tl else solid_brep_store.getPtr(node.left);
+    const right_mesh: ?*const BRepSolid = if (node.right == node.left)
+        left_mesh
+    else if (tmp_right) |*tr|
+        tr
+    else
+        solid_brep_store.getPtr(node.right);
 
     const both_pure_brep = ((node.left >> 62) == 0b00 and (node.right >> 62) == 0b00);
     if (both_pure_brep and left_mesh != null and right_mesh != null and node.right != node.left) {
@@ -4843,46 +5038,19 @@ pub fn materializeCsgNode(
     }
 
     const solid_id: u32 = @intCast(handle & 0xFFFFFFFF);
-    var out = BRepSolid.init(allocator, solid_id);
-    errdefer out.deinit();
-
-    var weld_map = std.AutoHashMap(u64, u32).init(allocator);
-    defer weld_map.deinit();
-
-    const collar = if (node.collar_tol > 0.0) node.collar_tol else 1e-6;
-
-    // 1. Conformally refine, clip, and weld surviving triangles from left operand A
-    if (left_mesh) |lm| {
-        out.feature_hash = lm.feature_hash;
-        const other_b = if (node.right != 0 and node.right != node.left) node.right else 0;
-        const sign_mul_a: f64 = switch (node.op) {
-            0 => 1.0, // Union: keep A outside B (fb >= -collar)
-            1 => 1.0, // Subtract A \ B: keep A outside B (fb >= -collar)
-            2 => -1.0, // Intersect A n B: keep A inside B (-fb + collar >= 0)
-            else => 1.0,
-        };
-        const h_seam_a = getCsgSeamTargetEdge(other_b);
-        const max_depth_a = getCsgMaxBisectDepth(other_b);
-        try refineAndClipCsgOperand(&out, allocator, &weld_map, lm, other_b, sign_mul_a, collar, h_seam_a, max_depth_a, false, 1.0, solid_id, 1);
-    }
-
-    // 2. Conformally refine, clip, and weld surviving triangles from right operand B
-    if (right_mesh) |rm| {
-        if (node.right != node.left) {
-            const other_a = node.left;
-            const sign_mul_b: f64 = switch (node.op) {
-                0 => 1.0, // Union: keep B outside A (fa >= -collar)
-                1 => -1.0, // Subtract A \ B: keep B inside A (-fa + collar >= 0, inverted)
-                2 => -1.0, // Intersect A n B: keep B inside A (-fa + collar >= 0)
-                else => -1.0,
-            };
-            const invert_b = (node.op == 1);
-            const nrm_scale: f64 = if (invert_b) -1.0 else 1.0;
-            const h_seam_b = getCsgSeamTargetEdge(other_a);
-            const max_depth_b = getCsgMaxBisectDepth(other_a);
-            try refineAndClipCsgOperand(&out, allocator, &weld_map, rm, other_a, sign_mul_b, collar, h_seam_b, max_depth_b, invert_b, nrm_scale, solid_id, 2);
+    var out = if (left_mesh != null and right_mesh != null and node.right != node.left and
+        left_mesh.?.indices.items.len > 0 and right_mesh.?.indices.items.len > 0)
+        try mesh_boolean.booleanArrange(allocator, left_mesh.?, right_mesh.?, node.op, node.left, node.right, solid_id)
+    else if (left_mesh) |lm| blk: {
+        if (node.op == 2 and node.right != node.left and (right_mesh == null or right_mesh.?.indices.items.len == 0)) {
+            break :blk BRepSolid.init(allocator, solid_id);
         }
-    }
+        break :blk try lm.clone(allocator, solid_id);
+    } else if (right_mesh) |rm| blk: {
+        if (node.op == 0) break :blk try rm.clone(allocator, solid_id);
+        break :blk BRepSolid.init(allocator, solid_id);
+    } else BRepSolid.init(allocator, solid_id);
+    errdefer out.deinit();
 
     // Fallback if boolean classification clipped all triangles (e.g. disjoint subtract/union edge case)
     if (out.indices.items.len == 0) {
@@ -4890,9 +5058,6 @@ pub fn materializeCsgNode(
             out.deinit();
             out = try lm.clone(allocator, solid_id);
         }
-    } else if (left_mesh != null and right_mesh != null and node.right != node.left) {
-        // Post-CSG watertight seam stitching, T-junction resolution, and needle sliver cleanup
-        stitchAndCleanCsgMesh(&out, allocator) catch {};
     }
 
     try solid_brep_store.put(handle, out);
@@ -6544,10 +6709,11 @@ pub fn solid_boolean(
     const handle: u64 = (@as(u64, 0b01) << 62) | @as(u64, id);
     csg_store.put(handle, node) catch return 0;
     materializeCsgNode(memory.persistent_allocator, handle, node) catch |err| {
-        if (err == error.BooleanCoplanarOverlap or err == error.BooleanTangentContact) {
-            _ = csg_store.remove(handle);
-            return 0;
+        _ = csg_store.remove(handle);
+        if (err != error.BooleanCoplanarOverlap and err != error.BooleanTangentContact) {
+            last_brep_status = ERR_SSI_CONVERGENCE;
         }
+        return 0;
     };
 
     return handle;
