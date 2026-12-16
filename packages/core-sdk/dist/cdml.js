@@ -1631,16 +1631,23 @@ export async function renderCDML(xmlString, options) {
         const width = Math.max(64, Math.min(4096, Math.round(options.width ?? 1024)));
         const height = Math.max(64, Math.min(4096, Math.round(options.height ?? 768)));
         const fmtId = options.format === 'ppm' ? 0 : options.format === 'bmp' ? 1 : 2;
-        const flags = (includeHidden ? 0x01 : 0) | (options.shaded !== false ? 0x02 : 0) | (withCenterlines ? 0x04 : 0);
+        const flags = (includeHidden ? 0x01 : 0) |
+            (options.shaded !== false ? 0x02 : 0) |
+            (withCenterlines ? 0x04 : 0) |
+            (options.highlightOpen ? 0x08 : 0) |
+            (options.highlightBackfaces ? 0x10 : 0);
         const rSt = Number(api.hlr_render_active_image(presetId, width, height, fmtId, edgeMask, flags));
         if (rSt !== 0) {
-            return { status: rSt, diagnostic: `CPU software raster render failed (${rSt})`, format: options.format, view, bytes: new Uint8Array(0), vertexCount: evalRes.vertexCount, triangleCount: evalRes.triangleCount };
+            return { status: rSt, diagnostic: `CPU software raster render failed (${rSt})`, format: options.format, view, bytes: new Uint8Array(0), vertexCount: evalRes.vertexCount, triangleCount: evalRes.triangleCount, boundaryEdgeCount: 0 };
         }
         const ptr = Number(api.get_render_ptr());
         const len = Number(api.get_render_len());
         if (ptr && len > 0)
             outBytes = new Uint8Array(memory.buffer, ptr, len).slice();
     }
+    const boundaryEdgeCount = typeof api.hlr_get_last_boundary_edge_count === 'function'
+        ? Number(api.hlr_get_last_boundary_edge_count())
+        : 0;
     return {
         status: 0,
         diagnostic: evalRes.diagnostic,
@@ -1649,6 +1656,7 @@ export async function renderCDML(xmlString, options) {
         bytes: outBytes,
         vertexCount: evalRes.vertexCount,
         triangleCount: evalRes.triangleCount,
+        boundaryEdgeCount,
     };
 }
 export async function exportSectionCDML(xmlString, options = {}) {

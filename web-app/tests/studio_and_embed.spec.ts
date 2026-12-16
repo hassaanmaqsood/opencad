@@ -549,4 +549,102 @@ test.describe('OpenCAD Responsive Flex Studio & Minimal Embed Viewer E2E', () =>
     await expect(secPanel).toBeHidden();
   });
 
+  test('Hybrid CSG Watertight DOM Rendering: vented_brake_rotor, tpms_metamaterial_core, and corner_clamp_fixture', async ({ page }) => {
+    test.setTimeout(120000);
+    const fs = await import('node:fs');
+    const path = await import('node:path');
+    const repoRoot = path.resolve(process.cwd(), '..');
+    const models = [
+      'examples/automotive/vented_brake_rotor.cdml',
+      'examples/materials/tpms_metamaterial_core.cdml',
+      'examples/fabrication/corner_clamp_fixture.cdml',
+    ];
+
+    const consoleErrors: string[] = [];
+    page.on('console', (msg) => {
+      if (msg.type() === 'error') consoleErrors.push(msg.text());
+    });
+
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await page.goto('/');
+    await page.waitForFunction(() => typeof (window as any).__evaluateCdml === 'function', undefined, { timeout: 25000 });
+
+    for (const rel of models) {
+      const xml = fs.readFileSync(path.join(repoRoot, rel), 'utf8');
+      const result = await page.evaluate(async (docXml) => {
+        const res = await (window as any).__evaluateCdml(docXml);
+        const viewer = (window as any).__cadViewer;
+        const idxAttr = viewer?.meshManager?.solidMesh?.geometry?.getIndex();
+        const posAttr = viewer?.meshManager?.solidMesh?.geometry?.getAttribute('position');
+        let openEdges = -1;
+        if (posAttr && posAttr.count >= 3) {
+          const edgeMap = new Map<string, number>();
+          const pos = posAttr.array;
+          const vKey = (vi: number) =>
+            `${Math.round(pos[vi * 3] * 1e4)},${Math.round(pos[vi * 3 + 1] * 1e4)},${Math.round(pos[vi * 3 + 2] * 1e4)}`;
+          const addE = (u: string, v: string) => {
+            const k = u < v ? `${u}|${v}` : `${v}|${u}`;
+            edgeMap.set(k, (edgeMap.get(k) ?? 0) + 1);
+          };
+          if (idxAttr) {
+            const arr = idxAttr.array;
+            for (let i = 0; i < arr.length; i += 3) {
+              const a = vKey(arr[i]), b = vKey(arr[i + 1]), c = vKey(arr[i + 2]);
+              addE(a, b); addE(b, c); addE(c, a);
+            }
+          } else {
+            for (let i = 0; i < posAttr.count; i += 3) {
+              const a = vKey(i), b = vKey(i + 1), c = vKey(i + 2);
+              addE(a, b); addE(b, c); addE(c, a);
+            }
+          }
+          openEdges = 0;
+          for (const cnt of edgeMap.values()) {
+            if (cnt === 1) openEdges++;
+          }
+        }
+        return {
+          status: res?.status ?? -1,
+          triCount: viewer?.meshManager?.getTriangleCount() ?? 0,
+          openEdges,
+        };
+      }, xml);
+
+      expect(result.status, `${rel} failed eval`).toBe(0);
+      expect(result.triCount, `${rel} empty triangles`).toBeGreaterThan(100);
+      expect(result.openEdges, `${rel} had open edges`).toBe(0);
+    }
+
+    expect(consoleErrors).toEqual([]);
+  });
+
+  test('Opt-in GPU Bytecode SDF Preview Toggle preserves Three.js WebGLRenderer default', async ({ page }) => {
+    const consoleErrors: string[] = [];
+    page.on('console', (msg) => {
+      if (msg.type() === 'error') consoleErrors.push(msg.text());
+    });
+
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await page.goto('/');
+    await page.waitForFunction(() => (window as any).__cadViewer?.meshManager?.getTriangleCount() > 0, undefined, { timeout: 25000 });
+
+    const toggleBtn = page.locator('[data-testid="toggle-bytecode-preview"]');
+    const previewCanvas = page.locator('[data-testid="bytecode-preview-canvas"]');
+    await expect(toggleBtn).toBeVisible();
+    await expect(previewCanvas).toBeHidden();
+
+    await toggleBtn.click();
+    await expect(toggleBtn).toHaveAttribute('aria-pressed', 'true');
+    await expect(previewCanvas).toBeVisible();
+    await page.waitForFunction(() => {
+      const c = document.getElementById('bytecode-preview-canvas') as HTMLCanvasElement | null;
+      return !!c && c.width >= 64 && c.height >= 64;
+    }, undefined, { timeout: 15000 });
+
+    await toggleBtn.click();
+    await expect(toggleBtn).toHaveAttribute('aria-pressed', 'false');
+    await expect(previewCanvas).toBeHidden();
+    expect(consoleErrors).toEqual([]);
+  });
+
 });

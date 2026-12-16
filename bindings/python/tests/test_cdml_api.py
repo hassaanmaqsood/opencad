@@ -163,6 +163,48 @@ class TestCdmlPythonApi(unittest.TestCase):
         for attr in expected:
             self.assertTrue(hasattr(c, attr), f"Missing attribute/method on CdmlDocument: {attr}")
 
+    def test_render_section_reg_tape_and_cli(self) -> None:
+        import tempfile
+        from opencad import cli
+
+        doc = (
+            cad.cdml("mm")
+            .chart_xy("c_xy")
+            .sketch("sk1", chart="c_xy")
+                .rect_wire("w_out", width=30.0, height=20.0, role="outer")
+            .brep("b1")
+                .sweep_extrude("sw1", sketch="sk1", z_expr="15.0 * v")
+            .implicit("gy")
+                .domain(-16, 16, -16, 16, -2, 17, octree_depth=4, qef_reg=1e-4)
+                .field("abs(sin(0.35*x)*cos(0.35*y) + sin(0.35*y)*cos(0.35*z) + sin(0.35*z)*cos(0.35*x)) - 0.35")
+            .csg("part")
+                .intersect("op_in", "b1", "gy", preserve_brep_tags=True, collar_tol=0.05)
+            .export_tessellate("part")
+        )
+        xml = doc.to_cdml()
+        ren = cad.render_cdml(xml, format="png", width=320, height=240, highlight_open=True, highlight_backfaces=True)
+        self.assertEqual(ren.status, 0, ren.diagnostic)
+        self.assertTrue(ren.data.startswith(b"\x89PNG"))
+        self.assertEqual(ren.boundary_edge_count, 0)
+
+        sec = cad.export_section_cdml(xml, format="svg", plane="XY", offset=7.5)
+        self.assertIn(b"<svg", sec)
+
+        import struct
+        tape_blob, l_alg = cad.prepare_implicit_reg_tape(xml)
+        self.assertGreaterEqual(len(tape_blob), 64)
+        self.assertEqual(struct.unpack("<I", tape_blob[:4])[0], 0x4F435450)
+        self.assertGreater(l_alg, 0.0)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cdml_path = os.path.join(tmpdir, "part.cdml")
+            png_path = os.path.join(tmpdir, "part.png")
+            with open(cdml_path, "w", encoding="utf-8") as fh:
+                fh.write(xml)
+            rc = cli.main(["render", cdml_path, "--highlight-open", "--highlight-backfaces", "-o", png_path])
+            self.assertEqual(rc, 0)
+            self.assertTrue(os.path.exists(png_path))
+
 
 if __name__ == "__main__":
     unittest.main()

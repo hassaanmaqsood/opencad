@@ -8,6 +8,20 @@ import {
   VisualDiffData,
 } from '../types/cad';
 
+function toUnsharedFloat32(arr: Float32Array): Float32Array<ArrayBuffer> {
+  if (typeof SharedArrayBuffer !== 'undefined' && arr.buffer instanceof SharedArrayBuffer) {
+    return new Float32Array(arr);
+  }
+  return arr as Float32Array<ArrayBuffer>;
+}
+
+function toUnsharedUint32(arr: Uint32Array): Uint32Array<ArrayBuffer> {
+  if (typeof SharedArrayBuffer !== 'undefined' && arr.buffer instanceof SharedArrayBuffer) {
+    return new Uint32Array(arr);
+  }
+  return arr as Uint32Array<ArrayBuffer>;
+}
+
 export class MeshManager {
   public group: THREE.Group;
   public solidMesh: THREE.Mesh;
@@ -154,9 +168,9 @@ export class MeshManager {
         if (instCount === 0 || tpl.positions.length === 0 || tpl.indices.length === 0) continue;
 
         const tplGeom = new THREE.BufferGeometry();
-        tplGeom.setAttribute('position', new THREE.BufferAttribute(tpl.positions, 3));
-        tplGeom.setAttribute('normal', new THREE.BufferAttribute(tpl.normals, 3));
-        tplGeom.setIndex(new THREE.BufferAttribute(tpl.indices, 1));
+        tplGeom.setAttribute('position', new THREE.BufferAttribute(toUnsharedFloat32(tpl.positions), 3));
+        tplGeom.setAttribute('normal', new THREE.BufferAttribute(toUnsharedFloat32(tpl.normals), 3));
+        tplGeom.setIndex(new THREE.BufferAttribute(toUnsharedUint32(tpl.indices), 1));
         tplGeom.computeBoundingBox();
         tplGeom.computeBoundingSphere();
 
@@ -224,22 +238,26 @@ export class MeshManager {
     this.setHighlightedFace(null);
     this.setHighlightedEdge(null);
 
+    const safePositions = toUnsharedFloat32(buffers.positions);
+    const safeNormals = toUnsharedFloat32(buffers.normals);
+    const safeIndices = toUnsharedUint32(buffers.indices);
+
     // Construct Solid BufferGeometry with crisp creased normals for sharp CAD features
     let solidGeometry: THREE.BufferGeometry;
-    if (buffers.positions.length === 0 || buffers.indices.length === 0) {
+    if (safePositions.length === 0 || safeIndices.length === 0) {
       solidGeometry = new THREE.BufferGeometry();
     } else if (buffers.metadata.triangleCount > 150000) {
       solidGeometry = new THREE.BufferGeometry();
-      solidGeometry.setAttribute('position', new THREE.BufferAttribute(buffers.positions, 3));
-      solidGeometry.setAttribute('normal', new THREE.BufferAttribute(buffers.normals, 3));
-      solidGeometry.setIndex(new THREE.BufferAttribute(buffers.indices, 1));
+      solidGeometry.setAttribute('position', new THREE.BufferAttribute(safePositions, 3));
+      solidGeometry.setAttribute('normal', new THREE.BufferAttribute(safeNormals, 3));
+      solidGeometry.setIndex(new THREE.BufferAttribute(safeIndices, 1));
     } else {
       const baseGeometry = new THREE.BufferGeometry();
       baseGeometry.setAttribute(
         'position',
-        new THREE.BufferAttribute(buffers.positions, 3)
+        new THREE.BufferAttribute(safePositions, 3)
       );
-      baseGeometry.setIndex(new THREE.BufferAttribute(buffers.indices, 1));
+      baseGeometry.setIndex(new THREE.BufferAttribute(safeIndices, 1));
       solidGeometry = toCreasedNormals(baseGeometry, OPENCAD_CONFIG.viewport.creaseNormalsAngleRad);
     }
     solidGeometry.computeBoundingBox();
@@ -334,9 +352,9 @@ export class MeshManager {
     const baseGeometry = new THREE.BufferGeometry();
     baseGeometry.setAttribute(
       'position',
-      new THREE.BufferAttribute(slice.positions, 3)
+      new THREE.BufferAttribute(toUnsharedFloat32(slice.positions), 3)
     );
-    baseGeometry.setIndex(new THREE.BufferAttribute(slice.indices, 1));
+    baseGeometry.setIndex(new THREE.BufferAttribute(toUnsharedUint32(slice.indices), 1));
 
     // 2. Generate Crease-Aware Normals (30-degree threshold)
     const solidGeometry = toCreasedNormals(baseGeometry, OPENCAD_CONFIG.viewport.creaseNormalsAngleRad);

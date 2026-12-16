@@ -3274,14 +3274,18 @@ pub export fn get_sdf_slice_len() usize {
 }
 
 pub export fn cad_prepare_implicit_reg_tape(solid_h: u64) u32 {
-    const solid = implicit_field.implicit_store.get(solid_h) orelse return 0;
-    const ep = autodiff.getExpressionPtr(solid.scalar_expr_h) orelse return 0;
-    gpu_tape.packExpressionTape(
-        ep,
-        .{ solid.bbox_min.x, solid.bbox_min.y, solid.bbox_min.z },
-        .{ solid.bbox_max.x, solid.bbox_max.y, solid.bbox_max.z },
-    ) catch return 0;
-    return gpu_tape.getTapeLen();
+    if (implicit_field.implicit_store.get(solid_h)) |solid| {
+        if (autodiff.getExpressionPtr(solid.scalar_expr_h)) |ep| {
+            gpu_tape.packExpressionTape(
+                ep,
+                .{ solid.bbox_min.x, solid.bbox_min.y, solid.bbox_min.z },
+                .{ solid.bbox_max.x, solid.bbox_max.y, solid.bbox_max.z },
+            ) catch return 0;
+            return gpu_tape.getTapeLen();
+        }
+    }
+    if (gpu_tape.getTapeLen() > 0) return gpu_tape.getTapeLen();
+    return 0;
 }
 
 pub export fn cad_get_implicit_reg_tape_ptr() ?[*]const u8 {

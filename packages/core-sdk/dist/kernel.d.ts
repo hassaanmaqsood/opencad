@@ -31,6 +31,10 @@ export declare class OpenCadKernel {
     private free;
     private allocU64;
     private readU64;
+    getImplicitRegTape(handle: CadSolidHandle): {
+        bytes: Uint8Array;
+        lipschitzBound: number;
+    } | null;
     part(name?: string): FluentPart;
     private assertInitialized;
 }

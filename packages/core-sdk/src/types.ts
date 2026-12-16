@@ -294,4 +294,9 @@ export interface CadCoreWasmExports {
   ) => number;
   cad_shared_alloc?: (size: number) => number;
   cad_shared_free?: (ptr: number, size: number) => void;
+  cad_prepare_implicit_reg_tape?: (handle: number | bigint) => number;
+  cad_get_implicit_reg_tape_ptr?: () => number;
+  cad_get_implicit_reg_tape_len?: () => number;
+  cad_get_implicit_reg_tape_l_alg?: () => number;
+  hlr_get_last_boundary_edge_count?: () => number;
 }

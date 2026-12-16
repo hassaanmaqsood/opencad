@@ -153,6 +153,10 @@ const pythonSrc = path.resolve(rootDir, 'bindings/python');
 const pythonDest = path.resolve(distPublishDir, 'python');
 fs.cpSync(pythonSrc, pythonDest, { recursive: true });
 fs.copyFileSync(wasmSrc, path.resolve(pythonDest, 'opencad/cad_core.wasm'));
+const kernelWasmSrc = path.resolve(rootDir, 'web-app/public/cad_kernel.wasm');
+if (fs.existsSync(kernelWasmSrc)) {
+  fs.copyFileSync(kernelWasmSrc, path.resolve(pythonDest, 'opencad/cad_kernel.wasm'));
+}
 
 // 10. Stage Rust distribution
 console.log('[dist-publish] Staging Rust wrapper in dist-publish/rust/...');
@@ -160,6 +164,14 @@ const rustSrc = path.resolve(rootDir, 'bindings/rust');
 const rustDest = path.resolve(distPublishDir, 'rust');
 fs.cpSync(rustSrc, rustDest, { recursive: true });
 fs.copyFileSync(wasmSrc, path.resolve(rustDest, 'cad_core.wasm'));
+
+// 10a. Stage Edge SDK distribution
+console.log('[dist-publish] Staging Edge SDK in dist-publish/edge-sdk/...');
+const edgeSrc = path.resolve(rootDir, 'packages/edge-sdk');
+const edgeDest = path.resolve(distPublishDir, 'edge-sdk');
+if (fs.existsSync(edgeSrc)) {
+  fs.cpSync(edgeSrc, edgeDest, { recursive: true });
+}
 
 // 10b. Stage Examples distribution & create opencad-examples.zip
 console.log('[dist-publish] Staging examples in dist-publish/examples/...');
@@ -243,11 +255,33 @@ const portableHtml = `<!DOCTYPE html>
     const wasmBinary = Uint8Array.from(atob(WASM_B64), c => c.charCodeAt(0));
 
     let wasmInstance = null;
+    let wasmMemory = null;
     let canvas, gl;
 
+    function createPortableBoxSolid() {
+      const api = wasmInstance.exports;
+      const w = parseFloat(document.getElementById('slider-width').value);
+      const h = parseFloat(document.getElementById('slider-height').value);
+      const d = parseFloat(document.getElementById('slider-depth').value);
+      const enc = new TextEncoder();
+      const xml = '<?xml version="1.0"?><cdml version="1.0" units="mm"><body><chart id="c"><vars><vec3 id="p0" x="0" y="0" z="0" fixed="true"/><vec3 id="e1" x="1" y="0" z="0" fixed="true"/><vec3 id="e2" x="0" y="1" z="0" fixed="true"/></vars></chart><sketch id="s" chart="c"><vars><point2d id="q0" u="0" v="0" fixed="true"/><point2d id="q1" u="' + w + '" v="0" fixed="true"/><point2d id="q2" u="' + w + '" v="' + h + '" fixed="true"/><point2d id="q3" u="0" v="' + h + '" fixed="true"/></vars><wire id="wo" closed="true" role="outer"><line p0="q0" p1="q1"/><line p0="q1" p1="q2"/><line p0="q2" p1="q3"/><line p0="q3" p1="q0"/></wire></sketch><brep id="b"><sweep id="sw" sketch="s" cap-ends="true"><trajectory><translate x="0" y="0" z-expr="' + d + ' * v"/></trajectory></sweep></brep></body><exports><tessellate target="b"/></exports></cdml>';
+      const raw = enc.encode(xml);
+      const ptr = 0x300000;
+      new Uint8Array(wasmMemory.buffer, ptr, raw.length).set(raw);
+      api.kernel_init();
+      const st = api.cdml_eval_document(ptr, raw.length);
+      if (st !== 0) throw new Error('WASM eval error: ' + st);
+      return BigInt(api.cdml_get_active_solid());
+    }
+
     async function init() {
-      const res = await WebAssembly.instantiate(wasmBinary, {});
-      wasmInstance = res.instance;
+      const mod = await WebAssembly.compile(wasmBinary);
+      wasmMemory = new WebAssembly.Memory({ initial: 128, maximum: 4096 });
+      const res = await WebAssembly.instantiate(mod, {
+        env: { memory: wasmMemory },
+        opencad: { field_alloc: () => 0, field_eval_scalar: () => 0, field_eval_vec3: () => {}, cmd_write: () => {} }
+      });
+      wasmInstance = res;
       console.log('[OpenCAD Portable] Initialized inlined WebAssembly kernel:', wasmInstance.exports);
 
       canvas = document.getElementById('viewport-canvas');
@@ -271,8 +305,13 @@ const portableHtml = `<!DOCTYPE html>
 
       document.getElementById('btn-export-step').addEventListener('click', () => {
         const w = sWidth.value, h = sHeight.value, d = sDepth.value;
-        const step = "ISO-10303-21;\\nHEADER;\\nFILE_DESCRIPTION(('OpenCAD Portable STEP'), '2;1');\\nFILE_NAME('box_" + w + "x" + h + "x" + d + ".step', '2026-10-23T00:00:00', ('Engineer'), ('OpenCAD'), 'OpenCAD v0.1.0', '', '');\\nFILE_SCHEMA(('AUTOMOTIVE_DESIGN'));\\nENDSEC;\\nDATA;\\n#1=MANIFOLD_SOLID_BREP('Box',#2);\\nENDSEC;\\nEND-ISO-10303-21;\\n";
-        const blob = new Blob([step], { type: 'application/step' });
+        const solidH = createPortableBoxSolid();
+        const api = wasmInstance.exports;
+        api.solid_export_step(solidH);
+        const ptr = api.get_step_ptr();
+        const len = api.get_step_len();
+        const bytes = new Uint8Array(wasmMemory.buffer, ptr, len).slice();
+        const blob = new Blob([bytes], { type: 'application/step' });
         const a = document.createElement('a');
         a.href = URL.createObjectURL(blob);
         a.download = "box_" + w + "x" + h + "x" + d + ".step";
@@ -280,27 +319,14 @@ const portableHtml = `<!DOCTYPE html>
       });
 
       document.getElementById('btn-export-stl').addEventListener('click', () => {
-        const w = parseFloat(sWidth.value), h = parseFloat(sHeight.value), d = parseFloat(sDepth.value);
-        let stl = "solid box\\n";
-        const facets = [
-          [0,0,-1, [0,0,0], [w,0,0], [w,h,0]],
-          [0,0,-1, [0,0,0], [w,h,0], [0,h,0]],
-          [0,0,1, [0,0,d], [w,h,d], [w,0,d]],
-          [0,0,1, [0,0,d], [0,h,d], [w,h,d]],
-          [0,-1,0, [0,0,0], [w,0,d], [w,0,0]],
-          [0,-1,0, [0,0,0], [0,0,d], [w,0,d]],
-          [0,1,0, [0,h,0], [w,h,0], [w,h,d]],
-          [0,1,0, [0,h,0], [w,h,d], [0,h,d]],
-          [-1,0,0, [0,0,0], [0,h,0], [0,h,d]],
-          [-1,0,0, [0,0,0], [0,h,d], [0,0,d]],
-          [1,0,0, [w,0,0], [w,h,d], [w,h,0]],
-          [1,0,0, [w,0,0], [w,0,d], [w,h,d]]
-        ];
-        for (const [nx, ny, nz, v1, v2, v3] of facets) {
-          stl += \`  facet normal \${nx} \${ny} \${nz}\\n    outer loop\\n      vertex \${v1[0]} \${v1[1]} \${v1[2]}\\n      vertex \${v2[0]} \${v2[1]} \${v2[2]}\\n      vertex \${v3[0]} \${v3[1]} \${v3[2]}\\n    endloop\\n  endfacet\\n\`;
-        }
-        stl += "endsolid box\\n";
-        const blob = new Blob([stl], { type: 'model/stl' });
+        const w = sWidth.value, h = sHeight.value, d = sDepth.value;
+        const solidH = createPortableBoxSolid();
+        const api = wasmInstance.exports;
+        api.solid_export_stl(solidH, 1);
+        const ptr = api.get_stl_ptr();
+        const len = api.get_stl_len();
+        const bytes = new Uint8Array(wasmMemory.buffer, ptr, len).slice();
+        const blob = new Blob([bytes], { type: 'model/stl' });
         const a = document.createElement('a');
         a.href = URL.createObjectURL(blob);
         a.download = \`box_\${w}x\${h}x\${d}.stl\`;

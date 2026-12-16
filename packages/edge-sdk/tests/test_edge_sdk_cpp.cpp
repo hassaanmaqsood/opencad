@@ -3,6 +3,7 @@
 #include <stdio.h>
 #include <string.h>
 
+#if OC_ENABLE_CDML_EXPORT
 typedef struct {
   char   buf[4096];
   size_t len;
@@ -16,6 +17,7 @@ static void capture_cdml(const char *chunk, void *user) {
   acc->len += clen;
   acc->buf[acc->len] = '\0';
 }
+#endif
 
 int main(void) {
   static oc::Scene scene;

@@ -1858,8 +1858,224 @@ def eval_cdml(xml_string: str, imports_map: Optional[Dict[str, str]] = None) -> 
 
 evalCDML = eval_cdml
 
+
+class CdmlRenderResult:
+    def __init__(
+        self,
+        status: int,
+        diagnostic: str,
+        format: str,
+        view: str,
+        data: bytes,
+        boundary_edge_count: int = 0,
+    ) -> None:
+        self.status = status
+        self.diagnostic = diagnostic
+        self.format = format
+        self.view = view
+        self.data = data
+        self.boundary_edge_count = boundary_edge_count
+
+
+def _instantiate_kernel(imports_map: Optional[Dict[str, str]] = None) -> tuple[Any, wasmtime.Store, Any, Any]:
+    wasm_path = _resolve_wasm_path()
+    config = wasmtime.Config()
+    config.wasm_threads = True
+    config.shared_memory = True
+    engine = wasmtime.Engine(config)
+    store = wasmtime.Store(engine)
+    module = wasmtime.Module.from_file(engine, wasm_path)
+
+    linker = wasmtime.Linker(engine)
+    mem: Any = None
+    for imp in module.imports:
+        if imp.module == "env" and imp.name == "memory":
+            if getattr(imp.type, "shared", True):
+                mem = wasmtime.SharedMemory(engine, imp.type)
+            else:
+                mem = wasmtime.Memory(store, imp.type)
+            linker.define(store, "env", "memory", mem)
+        elif imp.module == "opencad":
+            if imp.name == "field_alloc":
+                linker.define(store, "opencad", "field_alloc", wasmtime.Func(store, imp.type, lambda *_: 0))
+            elif imp.name == "field_eval_scalar":
+                linker.define(store, "opencad", "field_eval_scalar", wasmtime.Func(store, imp.type, lambda _s, _x, _y, _z, d: d))
+            elif imp.name in ("field_eval_vec3", "cmd_write"):
+                linker.define(store, "opencad", imp.name, wasmtime.Func(store, imp.type, lambda *_: None))
+
+    if mem is None:
+        mem = wasmtime.SharedMemory(engine, wasmtime.MemoryType(wasmtime.Limits(128, 4096), shared=True))
+        linker.define(store, "env", "memory", mem)
+
+    instance = linker.instantiate(store, module)
+    exports = instance.exports(store)
+    exports["kernel_init"](store)
+    return mem, store, exports, imports_map
+
+
+def render_cdml(
+    xml_string: str,
+    *,
+    format: str = "png",
+    view: str = "iso",
+    width: int = 1024,
+    height: int = 768,
+    hidden: bool = False,
+    shaded: bool = True,
+    centerlines: bool = True,
+    highlight_open: bool = False,
+    highlight_backfaces: bool = False,
+    edge_mask: Optional[int] = None,
+    imports_map: Optional[Dict[str, str]] = None,
+) -> CdmlRenderResult:
+    mem, store, exports, _ = _instantiate_kernel(imports_map)
+    scratch_cursor = 0x300000
+
+    def write_str(s: str) -> tuple[int, int]:
+        nonlocal scratch_cursor
+        raw = s.encode("utf-8")
+        ptr = scratch_cursor
+        _write_mem_bytes(mem, store, ptr, raw)
+        scratch_cursor = (scratch_cursor + len(raw) + 16) & ~15
+        return ptr, len(raw)
+
+    if imports_map:
+        reg_fn = exports["cdml_register_import"]
+        for p_str, c_str in imports_map.items():
+            pp, pl = write_str(p_str)
+            cp, cl = write_str(c_str)
+            reg_fn(store, pp, pl, cp, cl)
+
+    doc_ptr, doc_len = write_str(xml_string)
+    status = int(exports["cdml_eval_document"](store, doc_ptr, doc_len))
+    diag = ""
+    if status != 0:
+        dp = int(exports["get_string_ptr"](store))
+        dl = int(exports["get_string_len"](store))
+        if dp and dl > 0:
+            diag = _read_mem_bytes(mem, store, dp, dl).decode("utf-8", errors="replace")
+        return CdmlRenderResult(status, diag, format, view, b"", 0)
+
+    view_map = {"front": 0, "top": 1, "right": 2, "iso": 3}
+    preset = view_map.get(view.lower(), 3)
+    mask = edge_mask if edge_mask is not None else (0x1F if centerlines else 0x0F)
+    inc_hidden = 1 if hidden else 0
+
+    out_bytes = b""
+    if format in ("svg", "dxf"):
+        fn_name = "hlr_project_active_svg" if format == "svg" else "hlr_project_active_dxf"
+        r_st = int(exports[fn_name](store, preset, mask, inc_hidden))
+        if r_st != 0:
+            return CdmlRenderResult(r_st, f"HLR {format} failed", format, view, b"", 0)
+        ptr = int(exports["get_hlr_ptr"](store))
+        length = int(exports["get_hlr_len"](store))
+        if ptr and length > 0:
+            out_bytes = _read_mem_bytes(mem, store, ptr, length)
+    else:
+        fmt_id = {"ppm": 0, "bmp": 1, "png": 2}.get(format.lower(), 2)
+        flags = (
+            (0x01 if hidden else 0)
+            | (0x02 if shaded else 0)
+            | (0x04 if centerlines else 0)
+            | (0x08 if highlight_open else 0)
+            | (0x10 if highlight_backfaces else 0)
+        )
+        r_st = int(exports["hlr_render_active_image"](store, preset, width, height, fmt_id, mask, flags))
+        if r_st != 0:
+            return CdmlRenderResult(r_st, f"Render {format} failed", format, view, b"", 0)
+        ptr = int(exports["get_render_ptr"](store))
+        length = int(exports["get_render_len"](store))
+        if ptr and length > 0:
+            out_bytes = _read_mem_bytes(mem, store, ptr, length)
+
+    bnd = int(exports["hlr_get_last_boundary_edge_count"](store)) if "hlr_get_last_boundary_edge_count" in exports else 0
+    return CdmlRenderResult(0, diag, format, view, out_bytes, bnd)
+
+
+def export_section_cdml(
+    xml_string: str,
+    *,
+    format: str = "svg",
+    plane: str = "XY",
+    offset: float = 0.0,
+    hatch_spacing: float = 2.0,
+    hatch_angle: float = 45.0,
+    background: bool = True,
+    imports_map: Optional[Dict[str, str]] = None,
+) -> bytes:
+    mem, store, exports, _ = _instantiate_kernel(imports_map)
+    scratch_cursor = 0x300000
+
+    def write_str(s: str) -> tuple[int, int]:
+        nonlocal scratch_cursor
+        raw = s.encode("utf-8")
+        ptr = scratch_cursor
+        _write_mem_bytes(mem, store, ptr, raw)
+        scratch_cursor = (scratch_cursor + len(raw) + 16) & ~15
+        return ptr, len(raw)
+
+    if imports_map:
+        reg_fn = exports["cdml_register_import"]
+        for p_str, c_str in imports_map.items():
+            pp, pl = write_str(p_str)
+            cp, cl = write_str(c_str)
+            reg_fn(store, pp, pl, cp, cl)
+
+    doc_ptr, doc_len = write_str(xml_string)
+    status = int(exports["cdml_eval_document"](store, doc_ptr, doc_len))
+    if status != 0:
+        raise RuntimeError(f"CDML evaluation failed (status=0x{status:x})")
+
+    n_map = {"XY": (0.0, 0.0, 1.0), "XZ": (0.0, 1.0, 0.0), "YZ": (1.0, 0.0, 0.0)}
+    nx, ny, nz = n_map.get(plane.upper(), (0.0, 0.0, 1.0))
+    ox, oy, oz = nx * offset, ny * offset, nz * offset
+    if format.lower() == "dxf":
+        r_st = int(exports["section_slice_active_dxf"](store, ox, oy, oz, nx, ny, nz, hatch_spacing, hatch_angle, 1 if background else 0))
+    else:
+        r_st = int(exports["section_slice_active_svg"](store, ox, oy, oz, nx, ny, nz, hatch_spacing, hatch_angle, 1 if background else 0, 200.0, 200.0))
+    if r_st != 0:
+        raise RuntimeError(f"Section export failed (status=0x{r_st:x})")
+    ptr = int(exports["get_hlr_ptr"](store))
+    length = int(exports["get_hlr_len"](store))
+    return _read_mem_bytes(mem, store, ptr, length) if (ptr and length > 0) else b""
+
+
+def prepare_implicit_reg_tape(
+    xml_string: str,
+    *,
+    imports_map: Optional[Dict[str, str]] = None,
+) -> tuple[bytes, float]:
+    mem, store, exports, _ = _instantiate_kernel(imports_map)
+    scratch_cursor = 0x300000
+
+    def write_str(s: str) -> tuple[int, int]:
+        nonlocal scratch_cursor
+        raw = s.encode("utf-8")
+        ptr = scratch_cursor
+        _write_mem_bytes(mem, store, ptr, raw)
+        scratch_cursor = (scratch_cursor + len(raw) + 16) & ~15
+        return ptr, len(raw)
+
+    doc_ptr, doc_len = write_str(xml_string)
+    status = int(exports["cdml_eval_document"](store, doc_ptr, doc_len))
+    if status != 0:
+        raise RuntimeError(f"CDML evaluation failed (status=0x{status:x})")
+    solid = int(exports["cdml_get_active_solid"](store))
+    if solid == 0 or "cad_prepare_implicit_reg_tape" not in exports:
+        return b"", 1.0
+    t_len = int(exports["cad_prepare_implicit_reg_tape"](store, solid))
+    if t_len == 0:
+        return b"", 1.0
+    ptr = int(exports["cad_get_implicit_reg_tape_ptr"](store))
+    length = int(exports["cad_get_implicit_reg_tape_len"](store))
+    l_alg = float(exports["cad_get_implicit_reg_tape_l_alg"](store))
+    blob = _read_mem_bytes(mem, store, ptr, length) if (ptr and length > 0) else b""
+    return blob, l_alg
+
+
 __all__ = [
     "CdmlEvaluationResult",
+    "CdmlRenderResult",
     "MaterialBuilder",
     "ChartBuilder",
     "WireBuilder",
@@ -1876,4 +2092,7 @@ __all__ = [
     "cdml",
     "eval_cdml",
     "evalCDML",
+    "render_cdml",
+    "export_section_cdml",
+    "prepare_implicit_reg_tape",
 ]

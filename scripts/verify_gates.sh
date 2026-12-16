@@ -116,12 +116,24 @@ print('Python 4-step CDML builder & evaluation PASSED. Volume:', res.probe('vol'
 echo "=== [GATE 7] Automated Mesh Manifoldness & Euler-Poincaré Invariant Gate ==="
 node scripts/test_mesh_manifold_gate.mjs
 
+echo "=== [GATE 8] Multi-Language SDK & Edge C99/C++17 Test Suite ==="
+npm --prefix packages/core-sdk run build
+node --test packages/core-sdk/test/*.test.js
+npm --prefix packages/kernel-sdk run build
+npm --prefix packages/kernel-sdk test
+PYTHONPATH=bindings/python python3 -m unittest discover -s bindings/python/tests -v
+rm -rf /tmp/opencad-edge-gate
+cmake -S packages/edge-sdk -B /tmp/opencad-edge-gate
+cmake --build /tmp/opencad-edge-gate
+ctest --test-dir /tmp/opencad-edge-gate --output-on-failure
+rm -rf /tmp/opencad-edge-gate
+
 if [ "$PHASE" = "phase4" ]; then
   echo "=== PHASE 4 GATES PASSED (CDML Surface SDK, Mesh Manifoldness & Canary Shared-Memory Extension Verified) ==="
   exit 0
 fi
 
 echo "=== [GATE 6] Responsive Flex Studio & Minimal URL/Data-Attr Embed E2E Check ==="
-cd web-app && npx playwright test && cd ..
+(cd web-app && npx playwright test)
 
 echo "=== ALL OPEN-CAD & CDML v1.0 GATES PASSED ==="

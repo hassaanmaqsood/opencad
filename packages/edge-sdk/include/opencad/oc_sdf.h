@@ -84,6 +84,9 @@ oc_vec3_t oc_sdf_normal(oc_sdf_fn fn, void *user, oc_vec3_t p, float eps);
 bool oc_sdf_raycast(oc_sdf_fn fn, void *user, oc_vec3_t origin, oc_vec3_t dir,
                     float t_max, int max_steps, float eps,
                     float *out_t, oc_vec3_t *out_hit);
+bool oc_sdf_raycast_lipschitz(oc_sdf_fn fn, void *user, oc_vec3_t origin, oc_vec3_t dir,
+                              float t_max, int max_steps, float eps, float l_alg,
+                              float *out_t, oc_vec3_t *out_hit);
 
 #ifdef __cplusplus
 }

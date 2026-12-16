@@ -743,14 +743,20 @@ self.onmessage = async (e: MessageEvent) => {
       }
       if (mesh && (!mesh.instanceTemplates || mesh.instanceTemplates.length === 0) && mesh.indices.length >= 3 && mesh.triangleCount <= 150000) {
         const edgeCounts = new Map<string, number>();
+        const pos = mesh.positions;
+        const vKey = (vi: number) =>
+          `${Math.round(pos[vi * 3] * 1e4)},${Math.round(pos[vi * 3 + 1] * 1e4)},${Math.round(pos[vi * 3 + 2] * 1e4)}`;
+        const addEdge = (u: string, v: string) => {
+          const k = u < v ? `${u}|${v}` : `${v}|${u}`;
+          edgeCounts.set(k, (edgeCounts.get(k) || 0) + 1);
+        };
         for (let i = 0; i < mesh.indices.length; i += 3) {
-          const a = mesh.indices[i], b = mesh.indices[i + 1], c = mesh.indices[i + 2];
-          const e0 = a < b ? `${a}_${b}` : `${b}_${a}`;
-          const e1 = b < c ? `${b}_${c}` : `${c}_${b}`;
-          const e2 = c < a ? `${c}_${a}` : `${a}_${c}`;
-          edgeCounts.set(e0, (edgeCounts.get(e0) || 0) + 1);
-          edgeCounts.set(e1, (edgeCounts.get(e1) || 0) + 1);
-          edgeCounts.set(e2, (edgeCounts.get(e2) || 0) + 1);
+          const a = vKey(mesh.indices[i]);
+          const b = vKey(mesh.indices[i + 1]);
+          const c = vKey(mesh.indices[i + 2]);
+          addEdge(a, b);
+          addEdge(b, c);
+          addEdge(c, a);
         }
         let openBoundaryEdges = 0;
         for (const cnt of edgeCounts.values()) {
@@ -1029,6 +1035,27 @@ self.onmessage = async (e: MessageEvent) => {
       stlBuf = buildBinaryStlFromCdmlMesh(cachedInstanceMeshForStl);
     }
     self.postMessage({ type: 'CDML_STL_EXPORTED', requestId: reqId, stlBuf: stlBuf.buffer }, [stlBuf.buffer]);
+    return;
+  }
+
+  if (data.type === 'GET_IMPLICIT_REG_TAPE') {
+    const reqId = data.requestId ?? 0;
+    const ok = await ensureKernelWasm();
+    if (!ok || !wasmExports || typeof (wasmExports as any).cad_prepare_implicit_reg_tape !== 'function') {
+      const empty = new Uint8Array(0);
+      self.postMessage({ type: 'IMPLICIT_REG_TAPE_READY', requestId: reqId, bytes: empty.buffer, lipschitzBound: 1.0 }, [empty.buffer]);
+      return;
+    }
+    const activeH = typeof (wasmExports as any).cdml_get_active_solid === 'function'
+      ? (wasmExports as any).cdml_get_active_solid()
+      : 0n;
+    const len = ((wasmExports as any).cad_prepare_implicit_reg_tape(activeH) ?? 0) >>> 0;
+    const ptr = ((wasmExports as any).cad_get_implicit_reg_tape_ptr?.() ?? 0) >>> 0;
+    const lAlg = Number((wasmExports as any).cad_get_implicit_reg_tape_l_alg?.() ?? 1.0);
+    const copied = (ptr && len > 0)
+      ? new Uint8Array(sharedWasmMemory.buffer, ptr, len).slice()
+      : new Uint8Array(0);
+    self.postMessage({ type: 'IMPLICIT_REG_TAPE_READY', requestId: reqId, bytes: copied.buffer, lipschitzBound: lAlg }, [copied.buffer]);
     return;
   }
 

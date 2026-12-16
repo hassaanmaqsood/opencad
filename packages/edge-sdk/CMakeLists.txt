@@ -2,6 +2,7 @@ if(ESP_PLATFORM)
   idf_component_register(
     SRCS
       "src/oc_sdf.c"
+      "src/oc_tape.c"
       "src/oc_stream.c"
       "src/oc_mesh.c"
       "src/oc_surfacenets.c"
@@ -19,6 +20,7 @@ option(OC_ENABLE_CDML_EXPORT "Enable optional CDML v1.0 XML serialization in oc_
 
 add_library(opencad_edge STATIC
   src/oc_sdf.c
+  src/oc_tape.c
   src/oc_stream.c
   src/oc_mesh.c
   src/oc_surfacenets.c

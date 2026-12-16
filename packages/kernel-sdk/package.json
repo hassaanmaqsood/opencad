@@ -6,7 +6,7 @@
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
   "bin": {
-    "opencad": "./dist/cli.js"
+    "opencad-wasm": "./dist/cli.js"
   },
   "exports": {
     ".": {
@@ -24,6 +24,8 @@
   },
   "files": [
     "dist",
+    "cad_core.wasm",
+    "cad_kernel.wasm",
     "README.md"
   ],
   "scripts": {

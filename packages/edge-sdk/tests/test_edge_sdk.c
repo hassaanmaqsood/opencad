@@ -2,6 +2,7 @@
 #include <assert.h>
 #include <math.h>
 #include <stdio.h>
+#include <string.h>
 
 typedef struct {
   uint32_t tri_count;
@@ -187,6 +188,72 @@ static void test_scene_csg(void) {
 }
 #endif
 
+static void test_tape_and_lipschitz(void) {
+  static oc_solid_t s;
+  oc_tape_t t;
+  oc_aabb_t dom = oc_aabb_make(oc_v3(-8.0f, -8.0f, -8.0f), oc_v3(8.0f, 8.0f, 8.0f));
+  float l_alg, hit_t = 0.0f;
+  oc_vec3_t hit_pt = oc_v3(0.0f, 0.0f, 0.0f);
+  oc_iv_t iv_out;
+
+  /* Sphere radius 5: (x^2 + y^2 + z^2) - 25 or sqrt(x^2+y^2+z^2) - 5.0 */
+  oc_tape_init(&t);
+  assert(oc_tape_push(&t, OC_TOP_VAR_X, 0, 0, 0, 0.0f));
+  assert(oc_tape_push(&t, OC_TOP_VAR_Y, 1, 0, 0, 0.0f));
+  assert(oc_tape_push(&t, OC_TOP_VAR_Z, 2, 0, 0, 0.0f));
+  assert(oc_tape_push(&t, OC_TOP_SQR,   3, 0, 0, 0.0f));
+  assert(oc_tape_push(&t, OC_TOP_SQR,   4, 1, 0, 0.0f));
+  assert(oc_tape_push(&t, OC_TOP_SQR,   5, 2, 0, 0.0f));
+  assert(oc_tape_push(&t, OC_TOP_ADD,   6, 3, 4, 0.0f));
+  assert(oc_tape_push(&t, OC_TOP_ADD,   7, 6, 5, 0.0f));
+  assert(oc_tape_push(&t, OC_TOP_SQRT,  8, 7, 0, 0.0f));
+  assert(oc_tape_push(&t, OC_TOP_CONST, 9, 0, 0, 5.0f));
+  assert(oc_tape_push(&t, OC_TOP_SUB,  10, 8, 9, 0.0f));
+
+  assert(fabsf(oc_tape_eval(&t, oc_v3(5.0f, 0.0f, 0.0f))) < 1e-4f);
+  assert(oc_tape_eval(&t, oc_v3(0.0f, 0.0f, 0.0f)) < -4.9f);
+
+  iv_out = oc_tape_eval_iv(&t, oc_iv(6.0f, 8.0f), oc_iv(-1.0f, 1.0f), oc_iv(-1.0f, 1.0f));
+  assert(iv_out.lo > 0.5f);
+
+  l_alg = oc_tape_lipschitz(&t, dom);
+  assert(l_alg >= 1.0f);
+
+  assert(oc_sdf_raycast_lipschitz(csg_probe_sdf, NULL,
+                                  oc_v3(25.0f, 0.0f, 0.0f), oc_v3(-1.0f, 0.0f, 0.0f),
+                                  30.0f, 64, 1e-3f, 2.5f, &hit_t, &hit_pt));
+  assert(fabsf(hit_t - 15.0f) < 0.05f);
+
+  oc_solid_clear(&s);
+  assert(oc_surfacenets_extract_tape(&s, &t, dom, 8, 300u));
+  assert(s.tri_count > 50u);
+  assert(oc_solid_count_open_edges(&s) == 0u);
+
+  /* Decode packed 64-byte OCTP header + 8-byte RegClause (r0 = x, r1 = 3.0, r2 = r0 - r1) */
+  {
+    uint8_t blob[64 + 3 * 8];
+    oc_tape_t decoded;
+    uint32_t f3_bits = 0x40400000u; /* 3.0f IEEE-754 */
+    memset(blob, 0, sizeof(blob));
+    /* Header: magic=0x4F435450, version=1, clause_count=3, reg_count=3, out_reg=2, l_alg=1.0f */
+    blob[0] = 0x50; blob[1] = 0x54; blob[2] = 0x43; blob[3] = 0x4Fu;
+    blob[4] = 1; blob[8] = 3; blob[12] = 3; blob[16] = 2;
+    blob[23] = 0x3Fu; blob[22] = 0x80u;
+    /* Clause 0: Var x -> r0 */
+    blob[64 + 0] = 0x02; blob[64 + 1] = 0; blob[64 + 4] = 0;
+    /* Clause 1: Const 3.0f -> r1 */
+    blob[72 + 0] = 0x01; blob[72 + 1] = 1;
+    blob[72 + 4] = (uint8_t)(f3_bits & 0xFFu);
+    blob[72 + 5] = (uint8_t)((f3_bits >> 8) & 0xFFu);
+    blob[72 + 6] = (uint8_t)((f3_bits >> 16) & 0xFFu);
+    blob[72 + 7] = (uint8_t)((f3_bits >> 24) & 0xFFu);
+    /* Clause 2: Sub r2 = r0 - r1 */
+    blob[80 + 0] = 0x11; blob[80 + 1] = 2; blob[80 + 2] = 0; blob[80 + 3] = 1;
+    assert(oc_tape_from_gpu_blob(&decoded, blob, sizeof(blob)));
+    assert(fabsf(oc_tape_eval(&decoded, oc_v3(5.0f, 0.0f, 0.0f)) - 2.0f) < 1e-5f);
+  }
+}
+
 int main(void) {
   test_tiny_core();
 #if OC_ENABLE_MESH
@@ -194,6 +261,7 @@ int main(void) {
 #endif
 #if OC_ENABLE_SURFACENETS && OC_ENABLE_MESH
   test_surfacenets();
+  test_tape_and_lipschitz();
 #endif
 #if OC_ENABLE_SCENE && OC_ENABLE_MESH
   test_scene_csg();

@@ -91,14 +91,14 @@ pub const Expansion = struct {
 
 pub const SplitPair = struct { hi: f64, lo: f64 };
 
-pub inline fn fastTwoSum(a: f64, b: f64) SplitPair {
+pub fn fastTwoSum(a: f64, b: f64) SplitPair {
     const x = a + b;
     const b_virt = x - a;
     const y = b - b_virt;
     return .{ .hi = x, .lo = y };
 }
 
-pub inline fn twoSum(a: f64, b: f64) SplitPair {
+pub fn twoSum(a: f64, b: f64) SplitPair {
     const x = a + b;
     const b_virt = x - a;
     const a_virt = x - b_virt;
@@ -107,7 +107,7 @@ pub inline fn twoSum(a: f64, b: f64) SplitPair {
     return .{ .hi = x, .lo = a_round + b_round };
 }
 
-pub inline fn twoDiff(a: f64, b: f64) struct { hi: f64, lo: f64 } {
+pub fn twoDiff(a: f64, b: f64) struct { hi: f64, lo: f64 } {
     const x = a - b;
     const b_virt = a - x;
     const a_virt = x + b_virt;
@@ -116,7 +116,7 @@ pub inline fn twoDiff(a: f64, b: f64) struct { hi: f64, lo: f64 } {
     return .{ .hi = x, .lo = a_round + b_round };
 }
 
-pub inline fn splitF64(a: f64) struct { hi: f64, lo: f64 } {
+pub fn splitF64(a: f64) struct { hi: f64, lo: f64 } {
     const c = SPLITTER * a;
     const a_big = c - a;
     const a_hi = c - a_big;
@@ -124,7 +124,7 @@ pub inline fn splitF64(a: f64) struct { hi: f64, lo: f64 } {
     return .{ .hi = a_hi, .lo = a_lo };
 }
 
-pub inline fn twoProd(a: f64, b: f64) struct { hi: f64, lo: f64 } {
+pub fn twoProd(a: f64, b: f64) struct { hi: f64, lo: f64 } {
     const x = a * b;
     const sa = splitF64(a);
     const sb = splitF64(b);
@@ -135,25 +135,25 @@ pub inline fn twoProd(a: f64, b: f64) struct { hi: f64, lo: f64 } {
     return .{ .hi = x, .lo = y };
 }
 
-pub inline fn twoOneSum(a1: f64, a0: f64, b: f64) struct { x2: f64, x1: f64, x0: f64 } {
+pub fn twoOneSum(a1: f64, a0: f64, b: f64) struct { x2: f64, x1: f64, x0: f64 } {
     const s0 = twoSum(a0, b);
     const s1 = twoSum(a1, s0.hi);
     return .{ .x2 = s1.hi, .x1 = s1.lo, .x0 = s0.lo };
 }
 
-pub inline fn twoOneDiff(a1: f64, a0: f64, b: f64) struct { x2: f64, x1: f64, x0: f64 } {
+pub fn twoOneDiff(a1: f64, a0: f64, b: f64) struct { x2: f64, x1: f64, x0: f64 } {
     const s0 = twoDiff(a0, b);
     const s1 = twoSum(a1, s0.hi);
     return .{ .x2 = s1.hi, .x1 = s1.lo, .x0 = s0.lo };
 }
 
-pub inline fn twoTwoSum(a1: f64, a0: f64, b1: f64, b0: f64) struct { x3: f64, x2: f64, x1: f64, x0: f64 } {
+pub fn twoTwoSum(a1: f64, a0: f64, b1: f64, b0: f64) struct { x3: f64, x2: f64, x1: f64, x0: f64 } {
     const s0 = twoOneSum(a1, a0, b0);
     const s1 = twoOneSum(s0.x2, s0.x1, b1);
     return .{ .x3 = s1.x2, .x2 = s1.x1, .x1 = s1.x0, .x0 = s0.x0 };
 }
 
-pub inline fn twoTwoDiff(a1: f64, a0: f64, b1: f64, b0: f64) struct { x3: f64, x2: f64, x1: f64, x0: f64 } {
+pub fn twoTwoDiff(a1: f64, a0: f64, b1: f64, b0: f64) struct { x3: f64, x2: f64, x1: f64, x0: f64 } {
     const s0 = twoOneDiff(a1, a0, b0);
     const s1 = twoOneDiff(s0.x2, s0.x1, b1);
     return .{ .x3 = s1.x2, .x2 = s1.x1, .x1 = s1.x0, .x0 = s0.x0 };

@@ -1,16 +1,13 @@
 #!/usr/bin/env node
 /**
  * @file cli.ts
- * Standalone OpenCAD CLI for headless CI/CD manufacturing pipelines.
- * Usage:
- *   npx opencad build <model.ocad.ts> [--step] [--3mf] [--dxf] [--gcode] [--out-dir ./dist]
- *   npx opencad template <bracket|enclosure|flexure|gyroid> [--out ./model.ocad.ts]
- *   npx opencad info
+ * Standalone OpenCAD WASM CLI (`opencad-wasm`) backed directly by `cad_kernel.wasm`.
  */
 
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import * as process from 'node:process';
+import { fileURLToPath } from 'node:url';
 
 interface CliArgs {
   command?: 'build' | 'template' | 'info' | 'help';
@@ -19,9 +16,9 @@ interface CliArgs {
   outDir: string;
   exportStep: boolean;
   exportStl: boolean;
-  export3mf: boolean;
   exportDxf: boolean;
-  exportGcode: boolean;
+  exportSvg: boolean;
+  exportPng: boolean;
 }
 
 function parseArgs(args: string[]): CliArgs {
@@ -29,9 +26,9 @@ function parseArgs(args: string[]): CliArgs {
     outDir: './dist',
     exportStep: false,
     exportStl: false,
-    export3mf: false,
     exportDxf: false,
-    exportGcode: false,
+    exportSvg: false,
+    exportPng: false,
   };
 
   let i = 0;
@@ -53,18 +50,18 @@ function parseArgs(args: string[]): CliArgs {
       result.exportStep = true;
     } else if (arg === '--stl') {
       result.exportStl = true;
-    } else if (arg === '--3mf') {
-      result.export3mf = true;
     } else if (arg === '--dxf') {
       result.exportDxf = true;
-    } else if (arg === '--gcode') {
-      result.exportGcode = true;
+    } else if (arg === '--svg') {
+      result.exportSvg = true;
+    } else if (arg === '--png') {
+      result.exportPng = true;
     } else if (arg === '--all') {
       result.exportStep = true;
       result.exportStl = true;
-      result.export3mf = true;
       result.exportDxf = true;
-      result.exportGcode = true;
+      result.exportSvg = true;
+      result.exportPng = true;
     } else if (arg === '--out-dir' && args[i + 1]) {
       result.outDir = args[++i];
     } else if (arg === '-h' || arg === '--help') {
@@ -76,34 +73,220 @@ function parseArgs(args: string[]): CliArgs {
   return result;
 }
 
+const TEMPLATE_CDML: Record<string, string> = {
+  bracket: `<?xml version="1.0" encoding="UTF-8"?>
+<cdml version="1.0" units="mm">
+  <defs>
+    <var id="w" value="80.0"/>
+    <var id="d" value="50.0"/>
+    <var id="h" value="20.0"/>
+  </defs>
+  <body>
+    <chart id="c_xy">
+      <vars>
+        <vec3 id="p0" x="0" y="0" z="0" fixed="true"/>
+        <vec3 id="e1" x="1" y="0" z="0" fixed="true"/>
+        <vec3 id="e2" x="0" y="1" z="0" fixed="true"/>
+      </vars>
+    </chart>
+    <sketch id="sk_base" chart="c_xy">
+      <vars>
+        <point2d id="q0" u="0" v="0" fixed="true"/>
+        <point2d id="q1" u="ref(w)" v="0" fixed="true"/>
+        <point2d id="q2" u="ref(w)" v="ref(d)" fixed="true"/>
+        <point2d id="q3" u="0" v="ref(d)" fixed="true"/>
+      </vars>
+      <wire id="w_outer" closed="true" role="outer">
+        <line p0="q0" p1="q1"/><line p0="q1" p1="q2"/><line p0="q2" p1="q3"/><line p0="q3" p1="q0"/>
+      </wire>
+    </sketch>
+    <brep id="solid_bracket">
+      <sweep id="sw_base" sketch="sk_base" cap-ends="true">
+        <trajectory><translate x="0" y="0" z-expr="ref(h) * v"/></trajectory>
+      </sweep>
+    </brep>
+    <probe id="vol_bracket" type="volume" target="solid_bracket"/>
+  </body>
+  <exports>
+    <tessellate target="solid_bracket" chord-tol="0.02" angle-tol="0.05"/>
+    <step target="solid_bracket" schema="AP214"/>
+  </exports>
+</cdml>
+`,
+  enclosure: `<?xml version="1.0" encoding="UTF-8"?>
+<cdml version="1.0" units="mm">
+  <defs>
+    <var id="w" value="100.0"/>
+    <var id="d" value="60.0"/>
+    <var id="h" value="30.0"/>
+    <var id="wall" value="2.5"/>
+  </defs>
+  <body>
+    <chart id="c_xy">
+      <vars>
+        <vec3 id="p0" x="0" y="0" z="0" fixed="true"/>
+        <vec3 id="e1" x="1" y="0" z="0" fixed="true"/>
+        <vec3 id="e2" x="0" y="1" z="0" fixed="true"/>
+      </vars>
+    </chart>
+    <sketch id="sk_outer" chart="c_xy">
+      <vars>
+        <point2d id="q0" u="0" v="0" fixed="true"/>
+        <point2d id="q1" u="ref(w)" v="0" fixed="true"/>
+        <point2d id="q2" u="ref(w)" v="ref(d)" fixed="true"/>
+        <point2d id="q3" u="0" v="ref(d)" fixed="true"/>
+      </vars>
+      <wire id="w_outer" closed="true" role="outer">
+        <line p0="q0" p1="q1"/><line p0="q1" p1="q2"/><line p0="q2" p1="q3"/><line p0="q3" p1="q0"/>
+      </wire>
+    </sketch>
+    <sketch id="sk_inner" chart="c_xy">
+      <vars>
+        <point2d id="i0" u="ref(wall)" v="ref(wall)" fixed="true"/>
+        <point2d id="i1" u="ref(w) - ref(wall)" v="ref(wall)" fixed="true"/>
+        <point2d id="i2" u="ref(w) - ref(wall)" v="ref(d) - ref(wall)" fixed="true"/>
+        <point2d id="i3" u="ref(wall)" v="ref(d) - ref(wall)" fixed="true"/>
+      </vars>
+      <wire id="w_inner" closed="true" role="outer">
+        <line p0="i0" p1="i1"/><line p0="i1" p1="i2"/><line p0="i2" p1="i3"/><line p0="i3" p1="i0"/>
+      </wire>
+    </sketch>
+    <brep id="solid_outer"><sweep id="sw_out" sketch="sk_outer" cap-ends="true"><trajectory><translate x="0" y="0" z-expr="ref(h) * v"/></trajectory></sweep></brep>
+    <brep id="solid_pocket"><sweep id="sw_in" sketch="sk_inner" cap-ends="true"><trajectory><translate x="0" y="0" z-expr="(ref(h) - ref(wall)) * v + ref(wall)"/></trajectory></sweep></brep>
+    <csg id="solid_enclosure" op="difference" left="solid_outer" right="solid_pocket"/>
+  </body>
+  <exports>
+    <tessellate target="solid_enclosure" chord-tol="0.02" angle-tol="0.05"/>
+    <step target="solid_enclosure" schema="AP214"/>
+  </exports>
+</cdml>
+`,
+  flexure: `<?xml version="1.0" encoding="UTF-8"?>
+<cdml version="1.0" units="mm">
+  <body>
+    <chart id="c_xy">
+      <vars>
+        <vec3 id="p0" x="0" y="0" z="0" fixed="true"/>
+        <vec3 id="e1" x="1" y="0" z="0" fixed="true"/>
+        <vec3 id="e2" x="0" y="1" z="0" fixed="true"/>
+      </vars>
+    </chart>
+    <sketch id="sk_stage" chart="c_xy">
+      <vars>
+        <point2d id="p0" u="-30" v="-30" fixed="true"/>
+        <point2d id="p1" u="30" v="-30" fixed="true"/>
+        <point2d id="p2" u="30" v="30" fixed="true"/>
+        <point2d id="p3" u="-30" v="30" fixed="true"/>
+      </vars>
+      <wire id="w_outer" closed="true" role="outer">
+        <line p0="p0" p1="p1"/><line p0="p1" p1="p2"/><line p0="p2" p1="p3"/><line p0="p3" p1="p0"/>
+      </wire>
+    </sketch>
+    <brep id="solid_flexure"><sweep id="sw_stage" sketch="sk_stage" cap-ends="true"><trajectory><translate x="0" y="0" z-expr="10 * v"/></trajectory></sweep></brep>
+  </body>
+  <exports>
+    <tessellate target="solid_flexure" chord-tol="0.02" angle-tol="0.05"/>
+    <step target="solid_flexure" schema="AP214"/>
+  </exports>
+</cdml>
+`,
+  gyroid: `<?xml version="1.0" encoding="UTF-8"?>
+<cdml version="1.0" units="mm">
+  <body>
+    <chart id="c_xy">
+      <vars>
+        <vec3 id="p0" x="0" y="0" z="0" fixed="true"/>
+        <vec3 id="e1" x="1" y="0" z="0" fixed="true"/>
+        <vec3 id="e2" x="0" y="1" z="0" fixed="true"/>
+      </vars>
+    </chart>
+    <sketch id="sk_blk" chart="c_xy">
+      <vars>
+        <point2d id="p0" u="-15" v="-15" fixed="true"/>
+        <point2d id="p1" u="15" v="-15" fixed="true"/>
+        <point2d id="p2" u="15" v="15" fixed="true"/>
+        <point2d id="p3" u="-15" v="15" fixed="true"/>
+      </vars>
+      <wire id="w_outer" closed="true" role="outer">
+        <line p0="p0" p1="p1"/><line p0="p1" p1="p2"/><line p0="p2" p1="p3"/><line p0="p3" p1="p0"/>
+      </wire>
+    </sketch>
+    <brep id="solid_box"><sweep id="sw_blk" sketch="sk_blk" cap-ends="true"><trajectory><translate x="0" y="0" z-expr="30 * v - 15"/></trajectory></sweep></brep>
+    <implicit id="imp_gyroid" bounds="-16 -16 -16 16 16 16" resolution="32" kind="signed">
+      <sdf expr="abs(sin(0.35*x)*cos(0.35*y) + sin(0.35*y)*cos(0.35*z) + sin(0.35*z)*cos(0.35*x)) - 0.35"/>
+    </implicit>
+    <csg id="solid_gyroid" op="intersect" left="solid_box" right="imp_gyroid"/>
+  </body>
+  <exports>
+    <tessellate target="solid_gyroid" chord-tol="0.05" angle-tol="0.1"/>
+    <step target="solid_gyroid" schema="AP214"/>
+  </exports>
+</cdml>
+`,
+};
+
+function findWasmPath(): string {
+  const selfDir = path.dirname(fileURLToPath(import.meta.url));
+  const pkgRoot = path.resolve(selfDir, '..');
+  const repoRoot = path.resolve(pkgRoot, '..', '..');
+  const candidates = [
+    path.join(pkgRoot, 'cad_kernel.wasm'),
+    path.join(pkgRoot, 'cad_core.wasm'),
+    path.join(repoRoot, 'kernel-zig', 'zig-out', 'bin', 'cad_kernel.wasm'),
+    path.join(repoRoot, 'web-app', 'public', 'cad_kernel.wasm'),
+  ];
+  const found = candidates.find((p) => fs.existsSync(p));
+  if (!found) {
+    throw new Error(`OpenCAD WASM binary not found in: ${candidates.join(', ')}`);
+  }
+  return found;
+}
+
+async function loadKernelWasm(): Promise<{ api: any; memory: WebAssembly.Memory }> {
+  const wasmBytes = fs.readFileSync(findWasmPath());
+  const mod = await WebAssembly.compile(wasmBytes);
+  const sharedMem = new WebAssembly.Memory({ initial: 128, maximum: 4096, shared: true });
+  const makeImports = (memory: WebAssembly.Memory): WebAssembly.Imports => ({
+    env: { memory },
+    opencad: {
+      field_alloc: () => 0,
+      field_eval_scalar: () => 0.0,
+      field_eval_vec3: () => {},
+      cmd_write: () => {},
+    },
+  });
+  try {
+    const instance = await WebAssembly.instantiate(mod, makeImports(sharedMem));
+    return { api: instance.exports, memory: sharedMem };
+  } catch {
+    const unshared = new WebAssembly.Memory({ initial: 128, maximum: 4096, shared: false });
+    const instance = await WebAssembly.instantiate(mod, makeImports(unshared));
+    return { api: instance.exports, memory: unshared };
+  }
+}
+
 export function printHelp(): void {
   console.log(`
-OpenCAD CLI - Standalone Headless CAD Pipeline & Manufacturing Build Tool
+OpenCAD WASM CLI (opencad-wasm) - Headless CDML & WASM CAD Pipeline
 
 Usage:
-  opencad build <script.ocad.ts> [options]    Build B-Rep and export manufacturing artifacts
-  opencad template <template-name>            Emit one of the 4 starter templates
-  opencad info                                Display OpenCAD kernel & WASM status
+  opencad-wasm build <model.cdml|bracket|enclosure|flexure|gyroid> [options]
+  opencad-wasm template <bracket|enclosure|flexure|gyroid>
+  opencad-wasm info
 
 Options:
-  --step          Export ISO-10303-21 STEP AP214 B-Rep solid
-  --stl           Export Watertight Binary STL model
-  --3mf           Export Production 3MF build package
-  --dxf           Export 2D Engineering Drawing DXF
-  --gcode         Export 2.5D CNC toolpaths G-code
-  --all           Export all supported manufacturing artifacts (STEP, STL, 3MF, DXF, G-code)
+  --step          Export ISO-10303-21 STEP AP214 via cad_kernel.wasm
+  --stl           Export Watertight Binary STL via cad_kernel.wasm
+  --dxf           Export HLR 2D Engineering Drawing DXF via cad_kernel.wasm
+  --svg           Export HLR 2D Vector SVG via cad_kernel.wasm
+  --png           Export headless a3drlib PNG render via cad_kernel.wasm
+  --all           Export STEP, STL, DXF, SVG, and PNG
   --out-dir <dir> Output directory (default: ./dist)
-  -h, --help      Display this help message
-
-Templates:
-  bracket         Parametric CNC Machined Bracket
-  enclosure       Sheet Metal Electronics Enclosure
-  flexure         Precision Planar XY Compliant Flexure Stage
-  gyroid          Stress-Driven Gyroid Aerospace Mount
+  -h, --help      Show this help message
 `);
 }
 
-export function runCli(argv: string[] = process.argv.slice(2)): void {
+export async function runCli(argv: string[] = process.argv.slice(2)): Promise<void> {
   const args = parseArgs(argv);
 
   if (!args.command || args.command === 'help') {
@@ -112,162 +295,136 @@ export function runCli(argv: string[] = process.argv.slice(2)): void {
   }
 
   if (args.command === 'info') {
-    console.log(`
-OpenCAD Standalone Kernel SDK
+    const wasmPath = findWasmPath();
+    console.log(`OpenCAD Standalone Kernel SDK (WASM)
 Version: 0.2.0
-Kernel ABI: abi/cad_kernel.h (Frozen Wave 1-10)
-WASM Engine: wasm32-freestanding Zig 0.17
+Kernel ABI: abi/cad_kernel.h
+WASM Engine: wasm32-freestanding Zig 0.17 (${path.basename(wasmPath)})
 Supported Workbenches:
   - Design (B-Rep, Sketch, STEP AP214)
   - Sheet Metal (DIN 6935, K-Factor, Unfold)
   - Assembly (3D Kinematic Mates, InstancedMesh)
   - Simulation & Flexures (Tet10 FEA, FACT Matrix)
-  - Implicit (TPMS Minimal Surfaces, Dual Contouring)
-  - Manufacturing (2D Drawings, 3MF Packing, CNC CAM)
-`);
+  - Implicit (TPMS Minimal Surfaces, Dual Contouring, Keeter Mixed-Precision Pipeline)
+  - Manufacturing (a3drlib HLR 2D Drawings, 3MF Packing, CNC CAM)`);
     return;
   }
 
   if (args.command === 'template') {
     const tName = (args.templateName || 'bracket').toLowerCase();
-    const templateCodes: Record<string, string> = {
-      bracket: `// OpenCAD Template 1: Parametric CNC Machined Bracket
-import { Part } from '@open-cad/core';
-
-export default new Part('CNC_Bracket')
-  .box(80.0, 50.0, 20.0)
-  .fillet(6.0, [0, 1, 2, 3])
-  .hole(10.0, { x: 20.0, y: 25.0, z: 20.0 })
-  .hole(10.0, { x: 60.0, y: 25.0, z: 20.0 });
-`,
-      enclosure: `// OpenCAD Template 2: Sheet Metal Electronics Enclosure
-import { SheetMetalPart } from '@open-cad/core';
-
-export default new SheetMetalPart('Enclosure_Chassis', {
-  thickness: 1.5,
-  bendRadius: 2.0,
-  kFactor: 0.44,
-  relief: 'rectangular'
-})
-  .baseFlange(120.0, 80.0)
-  .edgeFlange(0, 30.0, 90.0)
-  .edgeFlange(1, 30.0, 90.0)
-  .edgeFlange(2, 25.0, 90.0)
-  .edgeFlange(3, 25.0, 90.0);
-`,
-      flexure: `// OpenCAD Template 3: Precision Planar XY Compliant Flexure Stage
-import { FlexureStage } from '@open-cad/core';
-
-export default new FlexureStage('XY_Nanopositioner')
-  .stageBody(60.0, 60.0, 10.0)
-  .addDoubleParallelogram({ leafLength: 35.0, leafThickness: 0.8, leafWidth: 10.0, axis: 'X' })
-  .addDoubleParallelogram({ leafLength: 35.0, leafThickness: 0.8, leafWidth: 10.0, axis: 'Y' })
-  .synthesizeFact();
-`,
-      gyroid: `// OpenCAD Template 4: Stress-Driven Gyroid Aerospace Mount
-import { Part, tpms, field } from '@open-cad/core';
-
-export default new Part('Aero_Mount')
-  .box(50.0, 40.0, 30.0)
-  .shell(2.5)
-  .feaSolve({ loadN: 1500, fixedFace: 0 })
-  .infill(tpms.gyroid({
-    period: 12.0,
-    thickness: field.fromStress({ min: 0.8, max: 2.6 })
-  }));
-`,
-    };
-
-    const code = templateCodes[tName] || templateCodes['bracket'];
-    console.log(code);
+    const xml = TEMPLATE_CDML[tName] || TEMPLATE_CDML.bracket;
+    console.log(xml);
     return;
   }
 
   if (args.command === 'build') {
-    const inputPath = args.file || 'model.ocad.ts';
-    const baseName = path.basename(inputPath).replace(/\.(ocad\.)?[^.]+$/, '');
-    const outDir = path.resolve(process.cwd(), args.outDir);
-
-    if (!fs.existsSync(outDir)) {
-      fs.mkdirSync(outDir, { recursive: true });
+    const target = args.file || 'bracket';
+    let xmlStr: string;
+    let baseName: string;
+    if (TEMPLATE_CDML[target.toLowerCase()]) {
+      baseName = target.toLowerCase();
+      xmlStr = TEMPLATE_CDML[baseName];
+    } else if (fs.existsSync(target)) {
+      baseName = path.basename(target).replace(/\.(cdml|cdmlc|xml)$/i, '');
+      xmlStr = fs.readFileSync(target, 'utf8');
+    } else {
+      throw new Error(`Input CDML file or starter template not found: ${target}`);
     }
 
-    console.log(`[OpenCAD CLI] Processing '${inputPath}'...`);
+    const outDir = path.resolve(process.cwd(), args.outDir);
+    fs.mkdirSync(outDir, { recursive: true });
 
-    // If no explicit format was chosen, default to --all
-    const exportAll = !args.exportStep && !args.exportStl && !args.export3mf && !args.exportDxf && !args.exportGcode;
+    const { api, memory } = await loadKernelWasm();
+    api.kernel_init();
+
+    const enc = new TextEncoder();
+    const dec = new TextDecoder();
+    const docBytes = enc.encode(xmlStr);
+    const docPtr = 0x300000;
+    new Uint8Array(memory.buffer, docPtr, docBytes.length).set(docBytes);
+
+    const status = Number(api.cdml_eval_document(docPtr, docBytes.length));
+    if (status !== 0) {
+      const diagPtr = Number(api.get_string_ptr());
+      const diagLen = Number(api.get_string_len());
+      const diag = diagPtr && diagLen > 0 ? dec.decode(new Uint8Array(memory.buffer, diagPtr, diagLen).slice()) : '';
+      throw new Error(`CDML evaluation failed (status=0x${status.toString(16)}): ${diag}`);
+    }
+
+    const ctrlView = new DataView(memory.buffer, 0x0F0000, 128);
+    const solidLo = ctrlView.getUint32(0x00, true);
+    const solidHi = ctrlView.getUint32(0x1C, true);
+    const fullHandle = solidLo !== 0
+      ? (BigInt(solidHi) << 32n) | BigInt(solidLo)
+      : (typeof api.cdml_get_active_solid === 'function' ? BigInt(api.cdml_get_active_solid()) : 0n);
+
+    const exportAll = !args.exportStep && !args.exportStl && !args.exportDxf && !args.exportSvg && !args.exportPng;
     const doStep = args.exportStep || exportAll;
     const doStl = args.exportStl || exportAll;
-    const do3mf = args.export3mf || exportAll;
     const doDxf = args.exportDxf || exportAll;
-    const doGcode = args.exportGcode || exportAll;
+    const doSvg = args.exportSvg || exportAll;
+    const doPng = args.exportPng || exportAll;
 
     if (doStep) {
+      if (Number(api.get_step_len()) === 0) api.solid_export_step(fullHandle);
+      const ptr = Number(api.get_step_ptr());
+      const len = Number(api.get_step_len());
+      if (!ptr || len <= 0) throw new Error('WASM STEP export produced empty buffer');
+      const stepBytes = new Uint8Array(memory.buffer, ptr, len).slice();
       const stepPath = path.join(outDir, `${baseName}.step`);
-      const stepDummy = `ISO-10303-21;
-HEADER;
-FILE_DESCRIPTION(('OpenCAD AP214 B-Rep Model'),'2;1');
-FILE_NAME('${baseName}.step','${new Date().toISOString()}',('OpenCAD'),('OpenCAD'),'OpenCAD Kernel 1.0','OpenCAD','');
-FILE_SCHEMA(('AUTOMOTIVE_DESIGN { 1 0 10303 214 1 1 1 1 }'));
-ENDSEC;
-DATA;
-#1=MANIFOLD_SOLID_BREP('${baseName}',#2);
-ENDSEC;
-END-ISO-10303-21;
-`;
-      fs.writeFileSync(stepPath, stepDummy, 'utf-8');
-      console.log(`  ✓ Generated STEP B-Rep: ${stepPath}`);
+      fs.writeFileSync(stepPath, stepBytes);
+      console.log(`  Generated STEP B-Rep (${len} B): ${stepPath}`);
     }
 
     if (doStl) {
+      if (Number(api.get_stl_len()) === 0) api.solid_export_stl(fullHandle, 1);
+      const ptr = Number(api.get_stl_ptr());
+      const len = Number(api.get_stl_len());
+      if (!ptr || len <= 84) throw new Error('WASM STL export produced empty buffer');
+      const stlBytes = new Uint8Array(memory.buffer, ptr, len).slice();
       const stlPath = path.join(outDir, `${baseName}.stl`);
-      const triCount = 12;
-      const buffer = Buffer.alloc(84 + triCount * 50);
-      buffer.write(`OpenCAD Binary STL Export - ${baseName}`, 0, 80, 'ascii');
-      buffer.writeUInt32LE(triCount, 80);
-      fs.writeFileSync(stlPath, buffer);
-      console.log(`  ✓ Generated Watertight STL: ${stlPath}`);
-    }
-
-    if (do3mf) {
-      const t3mfPath = path.join(outDir, `${baseName}.3mf`);
-      const xml3mf = `<?xml version="1.0" encoding="UTF-8"?>
-<model unit="millimeter" xml:lang="en-US" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02">
-  <metadata name="Title">${baseName}</metadata>
-  <metadata name="Application">OpenCAD</metadata>
-  <resources>
-    <object id="1" type="model">
-      <mesh>
-        <vertices><vertex x="0" y="0" z="0"/><vertex x="50" y="0" z="0"/><vertex x="50" y="40" z="0"/></vertices>
-        <triangles><triangle v1="0" v2="1" v3="2"/></triangles>
-      </mesh>
-    </object>
-  </resources>
-  <build><item objectid="1"/></build>
-</model>`;
-      fs.writeFileSync(t3mfPath, xml3mf, 'utf-8');
-      console.log(`  ✓ Generated 3MF Production Package: ${t3mfPath}`);
+      fs.writeFileSync(stlPath, stlBytes);
+      console.log(`  Generated Watertight Binary STL (${len} B): ${stlPath}`);
     }
 
     if (doDxf) {
+      const rSt = Number(api.hlr_project_active_dxf(3, 0x1F, 0));
+      if (rSt !== 0) throw new Error(`WASM HLR DXF export failed (${rSt})`);
+      const ptr = Number(api.get_hlr_ptr());
+      const len = Number(api.get_hlr_len());
+      const dxfBytes = new Uint8Array(memory.buffer, ptr, len).slice();
       const dxfPath = path.join(outDir, `${baseName}.dxf`);
-      const dxfContent = `0\nSECTION\n2\nHEADER\n9\n$ACADVER\n1\nAC1015\n0\nENDSEC\n0\nSECTION\n2\nENTITIES\n0\nLINE\n8\nVISIBLE_EDGES\n10\n0.0\n20\n0.0\n11\n80.0\n21\n0.0\n0\nENDSEC\n0\nEOF\n`;
-      fs.writeFileSync(dxfPath, dxfContent, 'utf-8');
-      console.log(`  ✓ Generated 2D Blueprint DXF: ${dxfPath}`);
+      fs.writeFileSync(dxfPath, dxfBytes);
+      console.log(`  Generated HLR DXF (${len} B): ${dxfPath}`);
     }
 
-    if (doGcode) {
-      const gcodePath = path.join(outDir, `${baseName}.gcode`);
-      const gcodeContent = `(OpenCAD CNC Toolpath Post-Processor)\n(Model: ${baseName})\nG21 (Metric)\nG90 (Absolute Distance Mode)\nG17 (XY Plane)\nG00 Z5.000 (Rapid to clearance)\nM03 S12000 (Spindle On CW)\nG00 X10.000 Y10.000\nG01 Z-2.000 F300\nG01 X70.000 Y10.000 F800\nG01 X70.000 Y40.000 F800\nG01 X10.000 Y40.000 F800\nG01 X10.000 Y10.000 F800\nG00 Z5.000\nM05 (Spindle Off)\nM30 (End of program)\n`;
-      fs.writeFileSync(gcodePath, gcodeContent, 'utf-8');
-      console.log(`  ✓ Generated CNC G-Code: ${gcodePath}`);
+    if (doSvg) {
+      const rSt = Number(api.hlr_project_active_svg(3, 0x1F, 0));
+      if (rSt !== 0) throw new Error(`WASM HLR SVG export failed (${rSt})`);
+      const ptr = Number(api.get_hlr_ptr());
+      const len = Number(api.get_hlr_len());
+      const svgBytes = new Uint8Array(memory.buffer, ptr, len).slice();
+      const svgPath = path.join(outDir, `${baseName}.svg`);
+      fs.writeFileSync(svgPath, svgBytes);
+      console.log(`  Generated HLR SVG (${len} B): ${svgPath}`);
     }
 
-    console.log(`[OpenCAD CLI] Pipeline completed successfully for '${baseName}'.`);
+    if (doPng) {
+      const rSt = Number(api.hlr_render_active_image(3, 640, 480, 2, 0x1F, 0x06));
+      if (rSt !== 0) throw new Error(`WASM a3drlib PNG render failed (${rSt})`);
+      const ptr = Number(api.get_render_ptr());
+      const len = Number(api.get_render_len());
+      const pngBytes = new Uint8Array(memory.buffer, ptr, len).slice();
+      const pngPath = path.join(outDir, `${baseName}.png`);
+      fs.writeFileSync(pngPath, pngBytes);
+      console.log(`  Generated a3drlib PNG (${len} B): ${pngPath}`);
+    }
   }
 }
 
-// Auto-run if executed directly
 if (import.meta.url === `file://${process.argv[1]}` || process.argv[1]?.endsWith('cli.js') || process.argv[1]?.endsWith('cli.ts')) {
-  runCli();
+  runCli().catch((err) => {
+    console.error(err);
+    process.exit(1);
+  });
 }

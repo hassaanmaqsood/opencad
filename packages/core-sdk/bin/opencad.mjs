@@ -144,6 +144,8 @@ async function main() {
   let hidden = false;
   let shaded = true;
   let centerlines = true;
+  let highlightOpen = false;
+  let highlightBackfaces = false;
   let edgeMask = undefined;
   let plane = undefined;
   let offset = undefined;
@@ -191,6 +193,10 @@ async function main() {
       centerlines = false;
     } else if (a === '--no-centerlines') {
       centerlines = false;
+    } else if (a === '--highlight-open') {
+      highlightOpen = true;
+    } else if (a === '--highlight-backfaces') {
+      highlightBackfaces = true;
     } else if (a === '--ascii') {
       ascii = true;
     } else if (a === '-o' || a === '--output') {
@@ -271,6 +277,8 @@ async function main() {
       shaded,
       centerlines,
       edgeMask,
+      highlightOpen,
+      highlightBackfaces,
       importsMap,
     });
     if (res.status !== 0 || !res.bytes || res.bytes.byteLength === 0) {
@@ -291,6 +299,7 @@ async function main() {
         bytes: res.bytes.byteLength,
         vertices: res.vertexCount,
         triangles: res.triangleCount,
+        boundaryEdges: res.boundaryEdgeCount ?? 0,
       }));
     }
     return;

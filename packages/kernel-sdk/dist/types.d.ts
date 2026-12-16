@@ -62,4 +62,8 @@ export interface CadSlice2D {
     bbox: [number, number, number, number];
     totalSolidArea: number;
 }
+export interface CadImplicitRegTapeBundle {
+    bytes: Uint8Array;
+    lipschitzBound: number;
+}
 //# sourceMappingURL=types.d.ts.map

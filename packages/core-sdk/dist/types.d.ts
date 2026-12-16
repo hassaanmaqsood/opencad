@@ -235,5 +235,10 @@ export interface CadCoreWasmExports {
     cad_execute_plugin_op?: (opTypeId: number, nodePtr: number, inputSolidsPtr: number, inputCount: number, outSolidPtr: number) => number;
     cad_shared_alloc?: (size: number) => number;
     cad_shared_free?: (ptr: number, size: number) => void;
+    cad_prepare_implicit_reg_tape?: (handle: number | bigint) => number;
+    cad_get_implicit_reg_tape_ptr?: () => number;
+    cad_get_implicit_reg_tape_len?: () => number;
+    cad_get_implicit_reg_tape_l_alg?: () => number;
+    hlr_get_last_boundary_edge_count?: () => number;
 }
 //# sourceMappingURL=types.d.ts.map

@@ -301,6 +301,12 @@ pub fn solid_implicit_field_Adaptive(
         return 0;
     }
 
+    if (gpu_tape.getTapeLen() == 0) {
+        if (autodiff.getExpressionPtr(scalar_expr_h)) |ep| {
+            gpu_tape.packExpressionTape(ep, .{ b_min.x, b_min.y, b_min.z }, .{ b_max.x, b_max.y, b_max.z }) catch {};
+        }
+    }
+
     return handle;
 }
 

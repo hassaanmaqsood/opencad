@@ -4,6 +4,7 @@
 #include "opencad/oc_config.h"
 #include "opencad/oc_math.h"
 #include "opencad/oc_sdf.h"
+#include "opencad/oc_tape.h"
 #include "opencad/oc_stream.h"
 
 #if OC_ENABLE_MESH

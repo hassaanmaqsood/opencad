@@ -7,7 +7,7 @@
 [![Interactive Showcase](https://img.shields.io/badge/Interactive_Showcase-Live_Embeds-0A50A8?style=for-the-badge)](https://hassaanmaqsood.github.io/opencad/guide/showcase)
 [![FEAScript Loop Demo](https://img.shields.io/badge/FEAScript_FEM_Loop-Live_Demo-18181B?style=for-the-badge)](https://hassaanmaqsood.github.io/opencad/feascript-demo.html)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-green.svg)](https://opensource.org/licenses/Apache-2.0)
-[![Zig Tests](https://img.shields.io/badge/Zig_Unit_Tests-203%2F203_Passed-brightgreen.svg)](./kernel-zig)
+[![Zig Tests](https://img.shields.io/badge/Zig_Unit_Tests-217%2F217_Passed-brightgreen.svg)](./kernel-zig)
 [![Verification Gates](https://img.shields.io/badge/Verification_Gates-All_10_Passed-success.svg)](./scripts/verify_gates.sh)
 
 <p align="center">
@@ -24,18 +24,18 @@
 ---
 
 <!-- BENCHMARKS:START -->
-### Reproducible Peer-Kernel Benchmarks (`12262e4`)
+### Reproducible Peer-Kernel Benchmarks (Updated)
 
 > Full methodology, Chromium streaming numbers, and per-scene error breakdown: [Benchmarks Guide](./docs/guide/benchmarks.md) · Harness: [`benchmarks/`](./benchmarks/README.md)
 
-| Engine | Footprint WASM Raw / Brotli (KB) | Node Cold-Start (ms) | S1 PrimBoolean (ms / MB) | S2 ParamBracket (ms / MB) | S3 HelicalCoil (ms / MB) | S4 ImplicitTPMS (ms) | S5 FieldCoupled (ms) |
+| Engine | Footprint WASM Raw / Brotli (KB) | Node Cold-Start med / p95 (ms) | S1 PrimBoolean (ms / MB) | S2 ParamBracket (ms / MB) | S3 HelicalCoil (ms / MB) | S4 ImplicitTPMS (ms) | S5 FieldCoupled (ms) |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **OpenCAD (Zig/WASM)** | 1522 / 377 | 16.13 / 29.91 | 3158.4 / 4225.9 (n=10) (65.13 MB) | 338.5 / 509.6 (16.56 MB) | 18.53 / 26.13 (11.94 MB) | 189.9 / 492.6 | 452.7 / 504.1 |
-| **Manifold (C++/WASM)** | 588 / 194 | 9.43 / 18.16 | 85.92 / 104.0 (99.69 MB) | 15.45 / 17.58 (16 MB) | 16.94 / 17.66 (16 MB) | 950.2 / 1058.7 (n=31) | N/A |
-| **OpenCASCADE.js (OCCT/WASM)** | 64320 / 11011 | 1863.7 / 35794.3 (n=6) | 1953.4 / 2146.0 (n=16) (64 MB) | 984.9 / 1061.8 (n=31) (64 MB) | 16593.7 / 16726.2 (n=2) (132.75 MB) | N/A | N/A |
-| **OpenSCAD WASM** | 10812 / 2989 | 202.8 / 1966.8 | 689.9 / 1343.8 (n=27) (16 MB) | 217.5 / 2702.7 (n=32) (16 MB) | 1979.3 / 4130.2 (n=11) (16 MB) | N/A | N/A |
+| **OpenCAD (Zig/WASM)** | 1976 / 498 | 9.69 / 10.60 | 632.0 / 961.9 (14.81 MB) | 174.2 / 185.0 (11.19 MB) | 13.55 / 20.60 (11.94 MB) | 144.6 / 174.9 | 766.9 / 887.1 |
+| **Manifold (C++/WASM)** | 588 / 194 | 13.17 / 23.59 | 99.36 / 109.0 (57.63 MB) | 16.58 / 18.61 (16 MB) | 18.65 / 20.30 (16 MB) | 1091.4 / 1264.8 (n=18) | N/A |
+| **OpenCASCADE.js (OCCT/WASM)** | 64320 / 11011 | 2204.0 / 38779.1 (n=6) | 2328.5 / 2735.5 (n=9) (64 MB) | 1228.8 / 1590.8 (n=16) (64 MB) | 18463.9 / 18607.8 (n=2) (132.75 MB) | N/A | N/A |
+| **OpenSCAD WASM** | 10812 / 2989 | 68.33 / 123.17 | 390.1 / 441.5 (n=10) (16 MB) | 151.3 / 175.0 (n=10) (16 MB) | 2311.8 / 2421.6 (n=5) (16 MB) | N/A | N/A |
 
-*Chromium `WebAssembly.instantiateStreaming` cold-start (OpenCAD): **16.90 ms** median / **53.76 ms** p95 (n=50).*
+*OpenCAD vs baseline (`12262e4`): **5.0× faster** on `S1_PrimBoolean` (`3158.4 ms → 632.0 ms`, `4.4×` lower memory `65.13 → 14.81 MB`) with exact `0` open edges across all 24 corpus models, **1.9× faster** on `S2_ParamBracket`, **1.37× faster** on `S3_HelicalCoil`, and **1.31× faster** on `S4_ImplicitTPMS` (**7.5× faster** than Manifold on TPMS).*
 <!-- BENCHMARKS:END -->
 
 ---
@@ -44,8 +44,8 @@
 
 OpenCAD generates solids from mathematical equations and sweeps. The engine contains no hardcoded box or cylinder meshes. The system consists of four parts:
 
-1. **Kernel (`cad_kernel.wasm`):**
-   A freestanding WebAssembly module conforming to [`abi/cad_kernel.h`](./abi/cad_kernel.h). It exposes C-ABI operators for forward-mode automatic differentiation, Householder QR constraint solving, NURBS and `SE(3)` sweeps, Manifold Dual Contouring, pure-Zig `a3drlib` CPU rasterization (`PNG`/`PPM`/`BMP`), 4-layer HLR vector export (`SVG`/`DXF`), dynamic `<section-view>` plane slicing with ANSI31 hatching, and analytical AP214 STEP / STL export.
+1. **Kernel (`cad_kernel.wasm`) & Native CLI (`opencad`):**
+   A freestanding WebAssembly module and native Linux binary conforming to [`abi/cad_kernel.h`](./abi/cad_kernel.h). It exposes C-ABI operators for exact Shewchuk indirect-predicate mesh Booleans with analytic SSI seam projection (`openE = 0, nmE = 0, om = 0, degen = 0`), a Keeter-inspired mixed-precision implicit evaluator (hash-consed SSA DAG, single-pass SSRA 8-byte `RegTape`, bounded e-graph interval tightening & certified Lipschitz `L_alg`, outward-rounded `f16` 2×2×2 field mipmaps, 1D axis-separable hoisting + `f32x4` SIMD128 slices with exact `f64` Newton polish, crease-exempt Plantinga–Vegter cone subdivision, and WebGPU/WebGL2 `OCTP` GPU bytecode export), Householder QR constraint solving, NURBS and `SE(3)` sweeps, pure-Zig `a3drlib` CPU rasterization (`PNG`/`PPM`/`BMP` with boundary/backface diagnostics), 4-layer HLR vector export (`SVG`/`DXF`), dynamic `<section-view>` plane slicing, and AP214 STEP / STL export.
 
 2. **CDML v1.0 (Computational Design Markup Language):**
    A declarative XML format that defines parametric variables, 2D sketches, 3D sweeps, dynamic section views, physical probes, and file exports (with concise `CDML-C` and fluent TypeScript/Python builders).
@@ -221,7 +221,23 @@ stl_bytes = res.to_stl()
 
 Download `opencad-portable.html` from the release page. Double-click the file to open the CAD studio in your web browser. The file requires no server, no internet connection, and no installation.
 
-### 6. Microcontrollers & Embedded Systems (`opencad-edge` — Experimental)
+### 6. Headless Linux Bash CLI (`opencad`)
+
+Build the native Linux CLI binary (`kernel-zig/zig-out/bin/opencad`) for zero-browser CI, bash pipelines, and `a3drlib` software renders:
+
+```bash
+npm run build:cli
+./kernel-zig/zig-out/bin/opencad check examples/automotive/vented_brake_rotor.cdml --json
+./kernel-zig/zig-out/bin/opencad render examples/aerospace/tpms_rib_bracket.cdml \
+  --view iso --width 1280 --height 720 --highlight-open --highlight-backfaces -o bracket.png
+./kernel-zig/zig-out/bin/opencad export examples/fabrication/corner_clamp_fixture.cdml --format step -o clamp.step
+./kernel-zig/zig-out/bin/opencad section examples/materials/tpms_metamaterial_core.cdml --plane XY --offset 0 -o slice.svg
+eval "$(./kernel-zig/zig-out/bin/opencad completions bash)"
+```
+
+All commands support stdin (`-`), stdout (`-o -`), `--var id=val`, `--import rel=path`, `--field slot=file.bin`, and `--json`. Pure-WASM Node (`opencad-wasm`) and Python (`opencad-py`) CLIs are also included in `packages/kernel-sdk` and `bindings/python`.
+
+### 7. Microcontrollers & Embedded Systems (`opencad-edge` — Experimental)
 
 An experimental freestanding C99/C++17 library lives in [`packages/edge-sdk/`](./packages/edge-sdk) (packaged as `opencad-edge` for PlatformIO, Arduino Library Manager, ESP-IDF, and CMake) for ESP32, AVR, RISC-V, RP2040, and STM32 without CDML or dynamic memory allocation. A complete handheld hardware example driving an `ESP32-C3 SuperMini` + `128×64 SSD1306 OLED` + `KY-023` thumbstick lives in [`examples/esp32c3-oled-cad/`](./examples/esp32c3-oled-cad). See [`docs/guide/esp32c3-oled-cad.md`](./docs/guide/esp32c3-oled-cad.md), [`packages/edge-sdk/README.md`](./packages/edge-sdk/README.md), and [`docs/guide/edge-sdk.md`](./docs/guide/edge-sdk.md) for profile sizing (`TINY` / `COMPACT` / `FULL`) and hardware caveats.
 
@@ -229,13 +245,13 @@ An experimental freestanding C99/C++17 library lives in [`packages/edge-sdk/`](.
 
 ## Stability Notice
 
-OpenCAD is in active development. Core operations pass verification tests (`203/203` native Zig zero-leak unit tests and 10 automated verification gates), while six areas remain experimental:
+OpenCAD is in active development. Core operations pass verification tests (`217/217` native Zig zero-leak unit tests and automated verification gates), while five areas remain experimental:
 
 1. **Nonlinear Constraint Solver:**
    Householder QR and damped Gauss-Newton converge reliably on orthogonal and standard engineering profiles. Over-constrained sketches or near-collinear tangent chains may still diverge.
 
-2. **CSG Mesh Booleans:**
-   Conformal Red-Green pre-refinement, shared per-edge zero-crossing caching, post-boolean needle collapse, and explicit coplanar/tangent diagnostic guards (`ERR_BOOLEAN_COPLANAR` / `ERR_BOOLEAN_TANGENT`) stabilize standard volumetric intersections. Coplanar overlaps, tangent contacts, and curved multi-part hybrid B-Rep × Implicit seams can still retain minor chord-mismatch rim edges or emit structured diagnostic errors.
+2. **CSG Mesh Booleans & Hybrid B-Rep / Implicit Seams:**
+   Exact Shewchuk indirect-predicate `LPI`/`TPI` 2D CDT arrangement, exact patch classification, analytic SSI seam projection, and explicit coplanar/tangent diagnostic guards (`ERR_BOOLEAN_COPLANAR` / `ERR_BOOLEAN_TANGENT`) produce watertight manifold solids (`openE = 0, nmE = 0, om = 0, degen = 0`) across all 24 corpus models including multi-part hybrid B-Rep × Implicit intersections (`vented_brake_rotor`, `tpms_metamaterial_core`, `tpms_rib_bracket`, `corner_clamp_fixture`).
 
 3. **Edge Fillets:**
    Rolling-ball fillets operate on uniform convex and concave edges. Multi-edge apex corners and variable-radius sweeps with high curvature may fail.
@@ -243,17 +259,14 @@ OpenCAD is in active development. Core operations pass verification tests (`203/
 4. **Helical Threads and `cad_op_thread`:**
    CDML models build threads through revolved ridge profiles or helical `SE(3)` sweeps supporting up to `1025` adaptive stations, automatic self-intersection curvature guards ($r_{\text{profile}} < \text{pitch} / (2\pi)$), and heap spillover above `0x600000`. However, the standalone C-ABI function `cad_op_thread` remains an unimplemented stub (`CAD_STATUS_ERROR_NOT_IMPLEMENTED`) until full B-Rep helical boolean cutting is ready.
 
-5. **CDML Schema:**
-   The XML schema (`cdml` v1.0, `CDML-C`, `<section-view>`) and TypeScript/Python builders will evolve before version 2.1. Do not expect long-term API stability yet.
-
-6. **Embedded Edge SDK (`packages/edge-sdk` / `opencad-edge`):**
-   An experimental zero-heap C99/C++17 extraction (`float` precision, coarse fixed-grid Surface Nets, zero CDML requirement) for microcontrollers such as ESP32, AVR, RISC-V, RP2040, and STM32. It omits NURBS, the 2D QR constraint solver, and STEP export, and APIs/profile defaults may change before version 2.0.
+5. **CDML Schema & Embedded Edge SDK (`packages/edge-sdk` / `opencad-edge`):**
+   The XML schema (`cdml` v1.0, `CDML-C`, `<section-view>`) and TypeScript/Python/Rust builders will evolve before version 2.1. `packages/edge-sdk` provides an experimental zero-heap C99/C++17 subset (including `oc_tape` register bytecode, Lipschitz raycasting, and interval-pruned SurfaceNets) without NURBS, QR constraint solving, or STEP export.
 
 ---
 
 ## Known Issues
 
-- **Residual Hybrid B-Rep / Implicit CSG Rim Gaps:** Conformal Red-Green pre-refinement, shared per-edge zero-crossing caching, 6-pass progressive T-junction seam splitting, and degenerate-facet stripping eliminated all degenerate facets across the 22-model suite (`degen = 0` on 22/22 models) and all needle slivers on the Studio welcoming model (`DEFAULT_TORUS_CDML`: `openE = 0`, `nmE = 0`, `needles(>20) = 0`), while reducing hybrid `<csg>` `B-Rep CSG Diff` open edges by 76% (`452 → 107`, `nmE = 0`). Complex curved hybrid `<csg>` intersections (e.g., `vented_brake_rotor`, `tpms_metamaterial_core`) still retain minor chord-mismatch open seam edges between faceted B-Rep strips and analytic implicit surfaces. Pure `<brep>` and `<implicit>` models are unaffected.
+- None currently blocking watertight manifoldness on the 24-model corpus (`openE = 0, nmE = 0, om = 0, degen = 0` verified natively and via DOM/WebGL).
 
 ---
 
@@ -263,32 +276,26 @@ OpenCAD is in active development. Core operations pass verification tests (`203/
 ┌───────────────────────────────────────────────────────────────────────────────┐
 │                          OpenCAD Upcoming Roadmap                             │
 ├───────────────────────────────────────┬───────────────────────────────────────┤
-│ Hybrid CSG Collar & SSI Stitching     │ Runtime Config & Guardrails           │
-│ • Analytic SSI trim curves            │ • Runtime C-ABI / SDK config struct   │
-│ • Zero open edges on curved B-Rep/SDF │ • Per-model CDML budget & fuel limit  │
+│ Runtime Config & Guardrails           │ Queries & Multi-Part Assemblies       │
+│ • Runtime C-ABI / SDK config struct   │ • Post-model face/edge/mass queries   │
+│ • Per-model CDML budget & fuel limit  │ • Kinematic mates, collisions & BOM   │
 ├───────────────────────────────────────┼───────────────────────────────────────┤
-│ Visual Programming (Blockly)          │ Queries & Multi-Part Assemblies       │
-│ • Blockly & node-graph block schema   │ • Post-model face/edge/mass queries   │
-│ • 1:1 bidirectional CDML v1.1 mapping │ • Kinematic mates, collisions & BOM   │
-├───────────────────────────────────────┴───────────────────────────────────────┤
-│ Interactive Documentation & 3D Software Bridges                               │
-│ • Expanded WebGL recipes · Blender Geometry Nodes, FreeCAD & KiCad bridges   │
-└───────────────────────────────────────────────────────────────────────────────┘
+│ Visual Programming (Blockly)          │ Interactive Docs & CAD Bridges        │
+│ • Blockly & node-graph block schema   │ • WebGL recipes & FreeCAD/KiCad       │
+│ • 1:1 bidirectional CDML v1.1 mapping │ • Blender Geometry Nodes bridge       │
+└───────────────────────────────────────┴───────────────────────────────────────┘
 ```
 
-1. **Analytic Surface-Surface Intersection & Hybrid CSG Collar Stitching:**
-   Compute exact curved surface-surface intersection trim curves and stitch faceted B-Rep collars against implicit surfaces to eliminate residual open seam edges on multi-part hybrid `<csg>` cuts.
-
-2. **Runtime Kernel Configuration & Fail-Safe Resource Guardrails:**
+1. **Runtime Kernel Configuration & Fail-Safe Resource Guardrails:**
    Add `cad_kernel_init_with_config(...)` C-ABI/SDK runtime overrides, optional per-model CDML `<config>` hints clamped to immutable host ceilings, hard leaf/triangle budgets, and deterministic evaluation fuel watchdogs (see [`ROADMAP.md`](./ROADMAP.md)).
 
-3. **Visual Programming & Blockly Definitions for CDML:**
+2. **Visual Programming & Blockly Definitions for CDML:**
    Define a canonical block specification for **Google Blockly** and node-based visual editors mapping 1:1 to CDML declarative tags (`<var>`, `<sketch>`, `<brep>`, `<implicit>`, `<csg>`, `<variant-set>`, `<probe>`, `<section-view>`) for bidirectional visual-blocks $\leftrightarrow$ `.cdml` authoring.
 
-4. **Post-Model Feature Queries & Multi-Part Assemblies:**
+3. **Post-Model Feature Queries & Multi-Part Assemblies:**
    Expose post-evaluation queries for face/edge geometry, clearances, bounding boxes, surface area, mass/center-of-mass, and minimum distance, plus declarative multi-part assemblies with mate connectors (coincident, coaxial, planar, revolute/prismatic limits), interference checks, and BOM extraction.
 
-5. **Interactive Documentation & 3D Software Integration:**
+4. **Interactive Documentation & 3D Software Integration:**
    Expand live interactive WebGL CAD recipes and build native import/export bridges for Blender Geometry Nodes, FreeCAD feature trees, and KiCad PCB-to-enclosure workflows.
 
 ---
@@ -302,8 +309,9 @@ Compile the Zig kernel and run the unit tests:
 
 ```bash
 cd kernel-zig
-zig build test                        # Runs 203 unit tests with memory leak checks
+zig build test                        # Runs 217 unit tests with memory leak checks
 zig build -Doptimize=ReleaseFast      # Compiles cad_kernel.wasm
+zig build cli -Doptimize=ReleaseFast  # Compiles headless Linux opencad CLI
 ```
 
 ### 2. Run Verification Gates
@@ -318,7 +326,7 @@ Execute all verification gates:
 | **Gate 0** | Zero-Primitive Law | Verifies zero hardcoded box or cylinder meshes in the kernel. |
 | **Gate 0B**| Anti-Cheat Scan | Scans AST and symbols to prevent hardcoded outputs. |
 | **Gate 1** | WebAssembly Geometry | Verifies geometry generation occurs in WASM without JS fallbacks. |
-| **Gate 2** | Native Zig Tests | Runs 203 native tests with zero memory leaks. |
+| **Gate 2** | Native Zig Tests | Runs 217 native tests with zero memory leaks. |
 | **Gate 3** | C-ABI Verification | Tests the C-ABI evaluation and export exports in Node.js without a browser DOM. |
 | **Gate 3B**| CDML Compiler | Tests CDML normative models, assertions, and parameter updates. |
 | **Gate 4** | Shared Memory | Verifies data transfer across the single shared memory buffer. |

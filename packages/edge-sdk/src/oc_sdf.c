@@ -45,19 +45,20 @@ oc_vec3_t oc_sdf_normal(oc_sdf_fn fn, void *user, oc_vec3_t p, float eps) {
   return oc_v3_normalize(oc_v3(gx, gy, gz));
 }
 
-bool oc_sdf_raycast(oc_sdf_fn fn, void *user, oc_vec3_t origin, oc_vec3_t dir,
-                    float t_max, int max_steps, float eps,
-                    float *out_t, oc_vec3_t *out_hit) {
+bool oc_sdf_raycast_lipschitz(oc_sdf_fn fn, void *user, oc_vec3_t origin, oc_vec3_t dir,
+                              float t_max, int max_steps, float eps, float l_alg,
+                              float *out_t, oc_vec3_t *out_hit) {
   oc_vec3_t d_norm;
   float t = 0.0f;
   float prev_t = 0.0f;
-  float tol, min_step;
+  float tol, min_step, inv_l;
   int step;
 
   if (!fn || t_max <= 0.0f || max_steps <= 0) return false;
   d_norm = oc_v3_normalize(dir);
   tol = (eps > 1e-6f) ? eps : 1e-3f;
   min_step = tol * 0.5f;
+  inv_l = 1.0f / ((l_alg > 1.0f) ? l_alg : 1.0f);
 
   for (step = 0; step < max_steps && t <= t_max; step++) {
     oc_vec3_t p = oc_v3_add(origin, oc_v3_scale(d_norm, t));
@@ -68,7 +69,6 @@ bool oc_sdf_raycast(oc_sdf_fn fn, void *user, oc_vec3_t origin, oc_vec3_t dir,
       return true;
     }
     if (d < 0.0f) {
-      /* Entered solid (e.g. non-unit Lipschitz SDF like Rvachev R-functions): bisect [prev_t, t]. */
       float lo = prev_t, hi = t;
       int bi;
       for (bi = 0; bi < 8; bi++) {
@@ -83,8 +83,16 @@ bool oc_sdf_raycast(oc_sdf_fn fn, void *user, oc_vec3_t origin, oc_vec3_t dir,
       return true;
     }
     prev_t = t;
-    /* Conservative 0.5x step safely handles R-function Lipschitz factor <= 2. */
-    t += (d * 0.5f > min_step) ? (d * 0.5f) : min_step;
+    {
+      float step_d = d * inv_l;
+      t += (step_d > min_step) ? step_d : min_step;
+    }
   }
   return false;
+}
+
+bool oc_sdf_raycast(oc_sdf_fn fn, void *user, oc_vec3_t origin, oc_vec3_t dir,
+                    float t_max, int max_steps, float eps,
+                    float *out_t, oc_vec3_t *out_hit) {
+  return oc_sdf_raycast_lipschitz(fn, user, origin, dir, t_max, max_steps, eps, 2.0f, out_t, out_hit);
 }

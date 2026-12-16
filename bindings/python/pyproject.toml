@@ -22,6 +22,9 @@ dependencies = [
     "wasmtime>=12.0.0; sys_platform != 'emscripten'",
 ]
 
+[project.scripts]
+opencad-py = "opencad.cli:main"
+
 [tool.setuptools.packages.find]
 where = ["."]
 include = ["opencad*"]

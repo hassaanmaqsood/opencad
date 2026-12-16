@@ -1,12 +1,8 @@
 #!/usr/bin/env node
 /**
  * @file cli.ts
- * Standalone OpenCAD CLI for headless CI/CD manufacturing pipelines.
- * Usage:
- *   npx opencad build <model.ocad.ts> [--step] [--3mf] [--dxf] [--gcode] [--out-dir ./dist]
- *   npx opencad template <bracket|enclosure|flexure|gyroid> [--out ./model.ocad.ts]
- *   npx opencad info
+ * Standalone OpenCAD WASM CLI (`opencad-wasm`) backed directly by `cad_kernel.wasm`.
  */
 export declare function printHelp(): void;
-export declare function runCli(argv?: string[]): void;
+export declare function runCli(argv?: string[]): Promise<void>;
 //# sourceMappingURL=cli.d.ts.map

@@ -21,6 +21,8 @@ export interface RenderCdmlOptions {
     shaded?: boolean;
     centerlines?: boolean;
     edgeMask?: number;
+    highlightOpen?: boolean;
+    highlightBackfaces?: boolean;
     importsMap?: Record<string, string>;
 }
 export interface CdmlRenderResult {
@@ -31,6 +33,7 @@ export interface CdmlRenderResult {
     bytes: Uint8Array;
     vertexCount: number;
     triangleCount: number;
+    boundaryEdgeCount?: number;
 }
 export declare class CdmlEvaluationResult {
     readonly status: number;

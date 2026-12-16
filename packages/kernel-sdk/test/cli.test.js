@@ -4,7 +4,7 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { runCli } from '../dist/cli.js';
 
-test('OpenCAD CLI runs info command without error', () => {
+test('OpenCAD WASM CLI runs info command without error', async () => {
   let output = '';
   const originalLog = console.log;
   console.log = (...args) => {
@@ -12,7 +12,7 @@ test('OpenCAD CLI runs info command without error', () => {
   };
 
   try {
-    runCli(['info']);
+    await runCli(['info']);
     assert.match(output, /OpenCAD Standalone Kernel SDK/);
     assert.match(output, /WASM Engine/);
     assert.match(output, /Supported Workbenches/);
@@ -21,7 +21,7 @@ test('OpenCAD CLI runs info command without error', () => {
   }
 });
 
-test('OpenCAD CLI emits starter templates', () => {
+test('OpenCAD WASM CLI emits CDML starter templates', async () => {
   let output = '';
   const originalLog = console.log;
   console.log = (...args) => {
@@ -29,38 +29,54 @@ test('OpenCAD CLI emits starter templates', () => {
   };
 
   try {
-    runCli(['template', 'bracket']);
-    assert.match(output, /CNC_Bracket/);
-
-    output = '';
-    runCli(['template', 'enclosure']);
-    assert.match(output, /Enclosure_Chassis/);
-
-    output = '';
-    runCli(['template', 'flexure']);
-    assert.match(output, /XY_Nanopositioner/);
-
-    output = '';
-    runCli(['template', 'gyroid']);
-    assert.match(output, /Aero_Mount/);
+    for (const name of ['bracket', 'enclosure', 'flexure', 'gyroid']) {
+      output = '';
+      await runCli(['template', name]);
+      assert.match(output, /<cdml version="1\.0"/);
+    }
   } finally {
     console.log = originalLog;
   }
 });
 
-test('OpenCAD CLI build command generates manufacturing artifacts', () => {
+test('OpenCAD WASM CLI build command generates authentic WASM-backed STEP, STL, DXF, SVG, and PNG', async () => {
   const tmpDir = path.resolve(process.cwd(), './dist/test-cli-out');
   if (fs.existsSync(tmpDir)) {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 
-  runCli(['build', 'test_part.ocad.ts', '--all', '--out-dir', tmpDir]);
+  await runCli(['build', 'bracket', '--all', '--out-dir', tmpDir]);
 
-  assert.strictEqual(fs.existsSync(path.join(tmpDir, 'test_part.step')), true);
-  assert.strictEqual(fs.existsSync(path.join(tmpDir, 'test_part.3mf')), true);
-  assert.strictEqual(fs.existsSync(path.join(tmpDir, 'test_part.dxf')), true);
-  assert.strictEqual(fs.existsSync(path.join(tmpDir, 'test_part.gcode')), true);
+  const stepPath = path.join(tmpDir, 'bracket.step');
+  const stlPath = path.join(tmpDir, 'bracket.stl');
+  const dxfPath = path.join(tmpDir, 'bracket.dxf');
+  const svgPath = path.join(tmpDir, 'bracket.svg');
+  const pngPath = path.join(tmpDir, 'bracket.png');
 
-  // Clean up
+  assert.strictEqual(fs.existsSync(stepPath), true);
+  assert.strictEqual(fs.existsSync(stlPath), true);
+  assert.strictEqual(fs.existsSync(dxfPath), true);
+  assert.strictEqual(fs.existsSync(svgPath), true);
+  assert.strictEqual(fs.existsSync(pngPath), true);
+
+  const stepTxt = fs.readFileSync(stepPath, 'utf8');
+  assert.match(stepTxt, /ISO-10303-21/);
+  assert.match(stepTxt, /ADVANCED_FACE/);
+
+  const stlBuf = fs.readFileSync(stlPath);
+  const triCount = stlBuf.readUInt32LE(80);
+  assert.ok(triCount >= 12, `Expected >= 12 STL triangles, got ${triCount}`);
+  assert.strictEqual(stlBuf.length, 84 + triCount * 50);
+
+  const dxfTxt = fs.readFileSync(dxfPath, 'utf8');
+  assert.match(dxfTxt, /ENTITIES/);
+
+  const svgTxt = fs.readFileSync(svgPath, 'utf8');
+  assert.match(svgTxt, /<svg/);
+
+  const pngBuf = fs.readFileSync(pngPath);
+  assert.strictEqual(pngBuf[0], 0x89);
+  assert.strictEqual(pngBuf[1], 0x50);
+
   fs.rmSync(tmpDir, { recursive: true, force: true });
 });

@@ -4,6 +4,7 @@ import { xml } from '@codemirror/lang-xml';
 import { HighlightStyle, syntaxHighlighting } from '@codemirror/language';
 import { tags } from '@lezer/highlight';
 import { CadViewer } from './renderer/viewer';
+import { BytecodePreviewRenderer } from './renderer/bytecode_preview';
 import { CadWorkerBridge } from './worker/worker_bridge';
 import { LilController } from './ui/lil_controller';
 import { CaptureModal } from './ui/capture_modal';
@@ -267,6 +268,7 @@ async function initApp() {
   const btnCameraFit = document.getElementById('btn-camera-fit');
   const btnToggleSection = document.getElementById('btn-toggle-section');
   const btnToggleWireframe = document.getElementById('btn-toggle-wireframe');
+  const btnToggleBytecode = document.getElementById('btn-toggle-bytecode');
   const btnToggleGui = document.getElementById('btn-toggle-gui');
   const btnToggleTheme = document.getElementById('btn-toggle-theme');
   const telemetryDims = document.getElementById('telemetry-dims');
@@ -594,6 +596,9 @@ async function initApp() {
               sectionInspector?.refreshForUpdatedModel();
             });
           }
+          if (bytecodePreview?.isEnabled()) {
+            void refreshBytecodePreview();
+          }
         }
 
         // Update LilController controls (Excluding private variables!)
@@ -781,6 +786,37 @@ async function initApp() {
     btnToggleSection.addEventListener('click', () => {
       if (!sectionInspector) return;
       sectionInspector.setOpen(!sectionInspector.isOpened());
+    });
+  }
+
+  let bytecodePreview: BytecodePreviewRenderer | null = null;
+  const refreshBytecodePreview = async () => {
+    if (!bytecodePreview || !bytecodePreview.isEnabled() || !viewportContainer) return;
+    const tape = await bridge.getImplicitRegTape();
+    if (tape && bytecodePreview.loadTapeBlob(tape.bytes)) {
+      bytecodePreview.render(viewer.camera, viewportContainer.clientWidth, viewportContainer.clientHeight);
+    }
+  };
+
+  if (viewportContainer) {
+    bytecodePreview = new BytecodePreviewRenderer(viewportContainer);
+    viewer.controls.addEventListener('change', () => {
+      if (bytecodePreview?.isEnabled() && bytecodePreview.hasTape()) {
+        bytecodePreview.render(viewer.camera, viewportContainer.clientWidth, viewportContainer.clientHeight);
+      }
+    });
+  }
+
+  if (btnToggleBytecode) {
+    btnToggleBytecode.addEventListener('click', async () => {
+      if (!bytecodePreview) return;
+      const next = !bytecodePreview.isEnabled();
+      bytecodePreview.setEnabled(next);
+      btnToggleBytecode.classList.toggle('active', next);
+      btnToggleBytecode.setAttribute('aria-pressed', next ? 'true' : 'false');
+      if (next) {
+        await refreshBytecodePreview();
+      }
     });
   }
 
