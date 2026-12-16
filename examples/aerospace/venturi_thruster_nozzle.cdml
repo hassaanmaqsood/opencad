@@ -1,0 +1,67 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<cdml version="1.0" units="mm" linear_tol="1e-7" angular_tol="1e-11">
+  <!-- Parametric Converging-Diverging De Laval / Venturi Thruster Nozzle (5-Station G1 Loft) -->
+  <defs>
+    <var id="inlet_d"    value="52.0" min="30.0" max="90.0"  unit="mm"/>
+    <var id="throat_d"   value="24.0" min="12.0" max="45.0"  unit="mm"/>
+    <var id="exit_d"     value="64.0" min="30.0" max="110.0" unit="mm"/>
+    <var id="nozzle_len" value="95.0" min="50.0" max="160.0" unit="mm"/>
+    <var id="wall_t"     value="4.5"  min="2.5"  max="10.0"  unit="mm"/>
+
+    <expr id="ri_0" expr="inlet_d * 0.5"/>
+    <expr id="ri_1" expr="0.5 * (inlet_d + throat_d) * 0.5"/>
+    <expr id="ri_2" expr="throat_d * 0.5"/>
+    <expr id="ri_3" expr="0.5 * (throat_d + exit_d) * 0.5"/>
+    <expr id="ri_4" expr="exit_d * 0.5"/>
+
+    <assert id="conv_ok" expr="inlet_d - throat_d - 4.0" error="inlet_d must exceed throat_d + 4 mm"/>
+    <assert id="div_ok"  expr="exit_d - throat_d - 4.0"  error="exit_d must exceed throat_d + 4 mm"/>
+  </defs>
+
+  <body>
+    <chart id="ch_0"><vars><vec3 id="p0" x="0" y="0" z="0"                 fixed="true"/><vec3 id="e1" x="1" y="0" z="0" fixed="true"/><vec3 id="e2" x="0" y="1" z="0" fixed="true"/></vars></chart>
+    <chart id="ch_1"><vars><vec3 id="p0" x="0" y="0" z="ref(nozzle_len)*0.18" fixed="true"/><vec3 id="e1" x="1" y="0" z="0" fixed="true"/><vec3 id="e2" x="0" y="1" z="0" fixed="true"/></vars></chart>
+    <chart id="ch_2"><vars><vec3 id="p0" x="0" y="0" z="ref(nozzle_len)*0.36" fixed="true"/><vec3 id="e1" x="1" y="0" z="0" fixed="true"/><vec3 id="e2" x="0" y="1" z="0" fixed="true"/></vars></chart>
+    <chart id="ch_3"><vars><vec3 id="p0" x="0" y="0" z="ref(nozzle_len)*0.68" fixed="true"/><vec3 id="e1" x="1" y="0" z="0" fixed="true"/><vec3 id="e2" x="0" y="1" z="0" fixed="true"/></vars></chart>
+    <chart id="ch_4"><vars><vec3 id="p0" x="0" y="0" z="ref(nozzle_len)"      fixed="true"/><vec3 id="e1" x="1" y="0" z="0" fixed="true"/><vec3 id="e2" x="0" y="1" z="0" fixed="true"/></vars></chart>
+
+    <sketch id="sk_0" chart="ch_0">
+      <wire id="wo0" closed="true" role="outer"><param-curve id="co0" param="t" domain="0 1" u-expr="(ref(ri_0)+ref(wall_t))*cos(2*PI*t)" v-expr="(ref(ri_0)+ref(wall_t))*sin(2*PI*t)"/></wire>
+      <wire id="wi0" closed="true" role="hole"><param-curve  id="ci0" param="t" domain="0 1" u-expr="ref(ri_0)*cos(2*PI*t)"               v-expr="ref(ri_0)*sin(2*PI*t)"/></wire>
+    </sketch>
+    <sketch id="sk_1" chart="ch_1">
+      <wire id="wo1" closed="true" role="outer"><param-curve id="co1" param="t" domain="0 1" u-expr="(ref(ri_1)+ref(wall_t))*cos(2*PI*t)" v-expr="(ref(ri_1)+ref(wall_t))*sin(2*PI*t)"/></wire>
+      <wire id="wi1" closed="true" role="hole"><param-curve  id="ci1" param="t" domain="0 1" u-expr="ref(ri_1)*cos(2*PI*t)"               v-expr="ref(ri_1)*sin(2*PI*t)"/></wire>
+    </sketch>
+    <sketch id="sk_2" chart="ch_2">
+      <wire id="wo2" closed="true" role="outer"><param-curve id="co2" param="t" domain="0 1" u-expr="(ref(ri_2)+ref(wall_t))*cos(2*PI*t)" v-expr="(ref(ri_2)+ref(wall_t))*sin(2*PI*t)"/></wire>
+      <wire id="wi2" closed="true" role="hole"><param-curve  id="ci2" param="t" domain="0 1" u-expr="ref(ri_2)*cos(2*PI*t)"               v-expr="ref(ri_2)*sin(2*PI*t)"/></wire>
+    </sketch>
+    <sketch id="sk_3" chart="ch_3">
+      <wire id="wo3" closed="true" role="outer"><param-curve id="co3" param="t" domain="0 1" u-expr="(ref(ri_3)+ref(wall_t))*cos(2*PI*t)" v-expr="(ref(ri_3)+ref(wall_t))*sin(2*PI*t)"/></wire>
+      <wire id="wi3" closed="true" role="hole"><param-curve  id="ci3" param="t" domain="0 1" u-expr="ref(ri_3)*cos(2*PI*t)"               v-expr="ref(ri_3)*sin(2*PI*t)"/></wire>
+    </sketch>
+    <sketch id="sk_4" chart="ch_4">
+      <wire id="wo4" closed="true" role="outer"><param-curve id="co4" param="t" domain="0 1" u-expr="(ref(ri_4)+ref(wall_t))*cos(2*PI*t)" v-expr="(ref(ri_4)+ref(wall_t))*sin(2*PI*t)"/></wire>
+      <wire id="wi4" closed="true" role="hole"><param-curve  id="ci4" param="t" domain="0 1" u-expr="ref(ri_4)*cos(2*PI*t)"               v-expr="ref(ri_4)*sin(2*PI*t)"/></wire>
+    </sketch>
+
+    <brep id="nozzle_solid">
+      <loft id="lf_nozzle" continuity="G1" cap-ends="true">
+        <section v="0.00" sketch="sk_0"/>
+        <section v="0.18" sketch="sk_1"/>
+        <section v="0.36" sketch="sk_2"/>
+        <section v="0.68" sketch="sk_3"/>
+        <section v="1.00" sketch="sk_4"/>
+      </loft>
+    </brep>
+
+    <probe id="nozzle_volume" type="volume" target="nozzle_solid"/>
+  </body>
+
+  <exports>
+    <tessellate target="nozzle_solid" chord-tol="0.03" angle-tol="0.06"/>
+    <step target="nozzle_solid" schema="AP214"/>
+    <stl  target="nozzle_solid" binary="true"/>
+  </exports>
+</cdml>

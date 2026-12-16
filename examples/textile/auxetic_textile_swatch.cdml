@@ -1,0 +1,83 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<cdml version="1.0" units="mm" linear_tol="1e-7" angular_tol="1e-11">
+  <!-- 3D-Printable Interlocking Over-Under Woven Textile Swatch with B-Rep Tensile Grip Tabs -->
+  <defs>
+    <var id="swatch_w"   value="48.0" min="24.0" max="80.0" unit="mm"/>
+    <var id="swatch_l"   value="48.0" min="24.0" max="80.0" unit="mm"/>
+    <var id="cell_pitch" value="12.0" min="8.0"  max="20.0" unit="mm"/>
+    <var id="fiber_r"    value="1.6"  min="0.9"  max="2.6"  unit="mm"/>
+    <var id="wave_amp"   value="1.8"  min="0.8"  max="3.2"  unit="mm"/>
+    <var id="tab_w"      value="6.0"  min="3.0"  max="12.0" unit="mm"/>
+
+    <expr id="hw"      expr="swatch_w * 0.5"/>
+    <expr id="hl"      expr="swatch_l * 0.5"/>
+    <expr id="hz"      expr="wave_amp + fiber_r + 1.0"/>
+    <expr id="tab_h"   expr="fiber_r * 1.8"/>
+
+    <assert id="no_merge" expr="cell_pitch * 0.5 - 2.0 * fiber_r - 0.8" error="fiber_r too large for cell_pitch"/>
+  </defs>
+
+  <body>
+    <!-- 0b10 Periodic sinusoidal warp (along X) and weft (along Y) interlocking weave -->
+    <implicit id="weave_sheet">
+      <domain xmin="-ref(hw)" xmax="ref(hw)"
+              ymin="-ref(hl)" ymax="ref(hl)"
+              zmin="-ref(hz)" zmax="ref(hz)"
+              octree-depth="5" qef-reg="1e-4"/>
+
+      <def name="k"     expr="2 * PI / ref(cell_pitch)"/>
+      <def name="yr"    expr="y - ref(cell_pitch) * 0.5"/>
+      <!-- Modulo-equivalent periodic transverse distance via inverse trig wave: abs(asin-approx) or sin/k -->
+      <def name="dy"    expr="abs_smooth(sin(0.5 * k * y), 1e-4) * (2.0 / k)"/>
+      <def name="dx"    expr="abs_smooth(sin(0.5 * k * x), 1e-4) * (2.0 / k)"/>
+
+      <!-- Warp fibers along X, undulating in Z; Weft fibers along Y, opposite phase in Z -->
+      <def name="dz_w"  expr="z - ref(wave_amp) * cos(0.5 * k * x) * cos(0.5 * k * y)"/>
+      <def name="dz_f"  expr="z + ref(wave_amp) * cos(0.5 * k * x) * cos(0.5 * k * y)"/>
+
+      <def name="d_warp" expr="sqrt(dy^2 + dz_w^2) - ref(fiber_r)"/>
+      <def name="d_weft" expr="sqrt(dx^2 + dz_f^2) - ref(fiber_r)"/>
+      <def name="d_box"  expr="r_intersect(abs_smooth(x, 1e-3) - (ref(hw) - 0.5), abs_smooth(y, 1e-3) - (ref(hl) - 0.5))"/>
+
+      <field expr="r_intersect(r_union(d_warp, d_weft), d_box)"/>
+    </implicit>
+
+    <!-- 0b00 Tensile testing grip tabs on -X and +X edges -->
+    <chart id="ch_tab">
+      <vars>
+        <vec3 id="p0" x="0" y="0" z="-ref(tab_h)*0.5" fixed="true"/>
+        <vec3 id="e1" x="1" y="0" z="0" fixed="true"/>
+        <vec3 id="e2" x="0" y="1" z="0" fixed="true"/>
+      </vars>
+    </chart>
+    <sketch id="sk_tab_l" chart="ch_tab">
+      <vars>
+        <point2d id="t0" u="-ref(hw)-ref(tab_w)" v="-ref(hl)" fixed="true"/><point2d id="t1" u="-ref(hw)+1.5" v="-ref(hl)" fixed="true"/>
+        <point2d id="t2" u="-ref(hw)+1.5"        v="ref(hl)"  fixed="true"/><point2d id="t3" u="-ref(hw)-ref(tab_w)" v="ref(hl)" fixed="true"/>
+      </vars>
+      <wire id="w_tl" closed="true" role="outer"><line p0="t0" p1="t1"/><line p0="t1" p1="t2"/><line p0="t2" p1="t3"/><line p0="t3" p1="t0"/></wire>
+    </sketch>
+    <sketch id="sk_tab_r" chart="ch_tab">
+      <vars>
+        <point2d id="r0" u="ref(hw)-1.5" v="-ref(hl)" fixed="true"/><point2d id="r1" u="ref(hw)+ref(tab_w)" v="-ref(hl)" fixed="true"/>
+        <point2d id="r2" u="ref(hw)+ref(tab_w)" v="ref(hl)" fixed="true"/><point2d id="r3" u="ref(hw)-1.5" v="ref(hl)" fixed="true"/>
+      </vars>
+      <wire id="w_tr" closed="true" role="outer"><line p0="r0" p1="r1"/><line p0="r1" p1="r2"/><line p0="r2" p1="r3"/><line p0="r3" p1="r0"/></wire>
+    </sketch>
+
+    <brep id="tab_left"><sweep id="sw_tl" sketch="sk_tab_l" cap-ends="true"><trajectory><translate x="0" y="0" z-expr="ref(tab_h)*v"/></trajectory></sweep></brep>
+    <brep id="tab_right"><sweep id="sw_tr" sketch="sk_tab_r" cap-ends="true"><trajectory><translate x="0" y="0" z-expr="ref(tab_h)*v"/></trajectory></sweep></brep>
+
+    <csg id="textile_swatch">
+      <boolean id="u1" op="union" left="weave_sheet" right="tab_left"/>
+      <boolean id="u2" op="union" left="u1"          right="tab_right"/>
+    </csg>
+
+    <probe id="swatch_volume" type="volume" target="textile_swatch"/>
+  </body>
+
+  <exports>
+    <tessellate target="textile_swatch" chord-tol="0.03" angle-tol="0.06"/>
+    <stl target="textile_swatch" binary="true"/>
+  </exports>
+</cdml>

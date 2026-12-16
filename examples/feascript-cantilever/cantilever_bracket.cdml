@@ -1,0 +1,71 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<cdml version="1.0" units="mm" linear_tol="1e-7" angular_tol="1e-11">
+  <!-- Closed-Loop Multi-Physics Cantilevered Bracket (FEAScript Stress Field ABI v1 -> OpenCAD Rib Sizing) -->
+  <defs>
+    <var id="beam_len"   value="80.0"  unit="mm" min="40.0" max="160.0"/>
+    <var id="beam_h"     value="36.0"  unit="mm" min="20.0" max="80.0"/>
+    <var id="flange_t"   value="12.0"  unit="mm" min="6.0"  max="24.0"/>
+    <var id="rib_t"      value="3.0"   unit="mm" min="1.5"  max="20.0"/>
+    <var id="tip_load_n" value="150.0"/>
+
+    <field-slot id="von_mises_stress" slot="0"
+                semantic="stress"
+                grid-x="40" grid-y="20" grid-z="12"
+                default="0.0"/>
+  </defs>
+
+  <body>
+    <chart id="ch_xy">
+      <vars>
+        <vec3 id="p0" x="0" y="0" z="0" fixed="true"/>
+        <vec3 id="e1" x="1" y="0" z="0" fixed="true"/>
+        <vec3 id="e2" x="0" y="1" z="0" fixed="true"/>
+      </vars>
+    </chart>
+
+    <!-- L-bracket side profile swept along Z by parametric rib thickness (rib_t) -->
+    <sketch id="sk_bracket" chart="ch_xy">
+      <vars>
+        <point2d id="b0" u="0"                 v="0"               fixed="true"/>
+        <point2d id="b1" u="ref(flange_t)"     v="0"               fixed="true"/>
+        <point2d id="b2" u="ref(flange_t)"     v="ref(beam_h) - ref(flange_t)" fixed="true"/>
+        <point2d id="b3" u="ref(beam_len)"     v="ref(beam_h) - ref(flange_t)" fixed="true"/>
+        <point2d id="b4" u="ref(beam_len)"     v="ref(beam_h)"     fixed="true"/>
+        <point2d id="b5" u="0"                 v="ref(beam_h)"     fixed="true"/>
+      </vars>
+      <wire id="w_outer" closed="true" role="outer">
+        <line p0="b0" p1="b1"/><line p0="b1" p1="b2"/><line p0="b2" p1="b3"/>
+        <line p0="b3" p1="b4"/><line p0="b4" p1="b5"/><line p0="b5" p1="b0"/>
+      </wire>
+    </sketch>
+
+    <brep id="bracket_solid">
+      <sweep id="sw_rib" sketch="sk_bracket" cap-ends="true">
+        <trajectory>
+          <translate x="0" y="0" z-expr="ref(rib_t) * v"/>
+        </trajectory>
+      </sweep>
+    </brep>
+
+    <!-- Sample von Mises stress across the structural body via Field ABI v1 (0x1F0000) -->
+    <probe id="max_rib_stress"
+           type="face-max"
+           target="bracket_solid"
+           face-predicate="z >= -1.0"
+           quantity="field_scalar(0, x, y, z, 0.0)"/>
+
+    <probe id="mean_rib_stress"
+           type="face-mean"
+           target="bracket_solid"
+           face-predicate="z >= -1.0"
+           quantity="field_scalar(0, x, y, z, 0.0)"/>
+
+    <probe id="bracket_vol"
+           type="volume"
+           target="bracket_solid"/>
+  </body>
+
+  <exports>
+    <tessellate target="bracket_solid" chord-tol="0.05" angle-tol="0.08"/>
+  </exports>
+</cdml>

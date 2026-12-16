@@ -1,0 +1,87 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<cdml version="1.0" units="mm" linear_tol="1e-7" angular_tol="1e-11">
+  <!-- Parametric NEMA Stepper Motor Mount Plate (NEMA 14 / 17 / 23 / 34) -->
+  <defs>
+    <var id="plate_w"  value="56.4" min="52.0" max="95.0" unit="mm"/>
+    <var id="plate_t"  value="6.0"  min="3.0"  max="14.0" unit="mm"/>
+    <var id="pilot_d"  value="28.0" min="14.0" max="38.0" unit="mm"/>
+    <var id="bolt_pcd" value="44.0" min="40.0" max="50.0" unit="mm"/>
+    <var id="bolt_d"   value="4.5"  min="2.5"  max="6.5"  unit="mm"/>
+    <var id="fillet_r" value="3.5"  min="0.5"  max="8.0"  unit="mm"/>
+
+    <expr id="half_w"   expr="plate_w * 0.5"/>
+    <expr id="pilot_r"  expr="pilot_d * 0.5"/>
+    <expr id="bolt_off" expr="bolt_pcd * 0.5"/>
+    <expr id="bolt_r"   expr="bolt_d * 0.5"/>
+
+    <assert id="pcd_inside"   expr="plate_w - bolt_pcd - bolt_d - 2.0" error="mounting holes exceed plate width"/>
+    <assert id="pilot_inside" expr="bolt_pcd - pilot_d - bolt_d"       error="pilot_d overlaps mounting bolts"/>
+  </defs>
+
+  <body>
+    <chart id="ch_xy">
+      <vars>
+        <vec3 id="p0" x="0" y="0" z="0" fixed="true"/>
+        <vec3 id="e1" x="1" y="0" z="0" fixed="true"/>
+        <vec3 id="e2" x="0" y="1" z="0" fixed="true"/>
+      </vars>
+    </chart>
+
+    <sketch id="sk_nema" chart="ch_xy" max-iter="80">
+      <vars>
+        <point2d id="v0" u="-21.15" v="-21.15"/><point2d id="v1" u="21.15" v="-21.15"/>
+        <point2d id="v2" u="21.15"  v="21.15"/> <point2d id="v3" u="-21.15" v="21.15"/>
+      </vars>
+      <wire id="w_outer" closed="true" role="outer">
+        <curve id="s0" degree="1" ctrl="v0 v1" weights="1 1" knots="0 0 1 1"/>
+        <curve id="s1" degree="1" ctrl="v1 v2" weights="1 1" knots="0 0 1 1"/>
+        <curve id="s2" degree="1" ctrl="v2 v3" weights="1 1" knots="0 0 1 1"/>
+        <curve id="s3" degree="1" ctrl="v3 v0" weights="1 1" knots="0 0 1 1"/>
+      </wire>
+      <wire id="w_pilot" closed="true" role="hole">
+        <param-curve id="c_pilot" param="t" domain="0 1"
+          u-expr="ref(pilot_r) * cos(2 * PI * t)"
+          v-expr="ref(pilot_r) * sin(2 * PI * t)"/>
+      </wire>
+      <constraints>
+        <residual id="cx" expr="v0.u + v1.u"/><residual id="cy" expr="v0.v + v3.v"/>
+        <residual id="sy" expr="v2.u + v3.u"/><residual id="h0" expr="v1.v - v0.v"/>
+        <residual id="h1" expr="v2.v - v3.v"/><residual id="ot" expr="dot(v1 - v0, v2 - v1)"/>
+        <residual id="w1" expr="dot(v1 - v0, v1 - v0) - ref(plate_w)^2"/>
+        <residual id="w2" expr="dot(v2 - v1, v2 - v1) - ref(plate_w)^2"/>
+      </constraints>
+    </sketch>
+
+    <brep id="solid_plate">
+      <sweep id="sw_plate" sketch="sk_nema" cap-ends="true">
+        <trajectory><translate x="0" y="0" z-expr="ref(plate_t) * v"/></trajectory>
+      </sweep>
+      <fillet id="fillet_corners"
+        edge-predicate="abs(tz) > 0.99 and x^2 + y^2 > (ref(pilot_r) + 2.0)^2"
+        radius-expr="ref(fillet_r)"/>
+    </brep>
+
+    <!-- Symmetric 4-corner NEMA mounting holes -->
+    <implicit id="bolt_holes">
+      <domain xmin="-ref(half_w) - 2" xmax="ref(half_w) + 2"
+              ymin="-ref(half_w) - 2" ymax="ref(half_w) + 2"
+              zmin="-2" zmax="ref(plate_t) + 2"
+              octree-depth="5" qef-reg="1e-4"/>
+      <def name="ax" expr="abs_smooth(x, 1e-4) - ref(bolt_off)"/>
+      <def name="ay" expr="abs_smooth(y, 1e-4) - ref(bolt_off)"/>
+      <field expr="sqrt(ax^2 + ay^2) - ref(bolt_r)"/>
+    </implicit>
+
+    <csg id="nema_solid">
+      <boolean id="cut_holes" op="subtract" left="solid_plate" right="bolt_holes"/>
+    </csg>
+
+    <probe id="mount_volume" type="volume" target="nema_solid"/>
+  </body>
+
+  <exports>
+    <tessellate target="nema_solid" chord-tol="0.02" angle-tol="0.05"/>
+    <step target="solid_plate" schema="AP214"/>
+    <stl  target="nema_solid" binary="true"/>
+  </exports>
+</cdml>

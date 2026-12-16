@@ -1,0 +1,81 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<cdml version="1.0" units="mm" linear_tol="1e-7" angular_tol="1e-11">
+  <!-- Parametric Rigid-Heddle Weaving Loom Comb & Warp-Spacing Tensioner Jig -->
+  <defs>
+    <var id="comb_w"     value="96.0" min="50.0" max="180.0" unit="mm"/>
+    <var id="comb_h"     value="44.0" min="28.0" max="75.0"  unit="mm"/>
+    <var id="comb_t"     value="5.0"  min="2.5"  max="10.0"  unit="mm"/>
+    <var id="dent_pitch" value="8.0"  min="5.0"  max="16.0"  unit="mm"/>
+    <var id="slot_w"     value="2.8"  min="1.2"  max="5.0"   unit="mm"/>
+    <var id="fillet_r"   value="4.0"  min="1.0"  max="8.0"   unit="mm"/>
+
+    <expr id="hw"      expr="comb_w * 0.5"/>
+    <expr id="hh"      expr="comb_h * 0.5"/>
+    <expr id="duty"    expr="slot_w / dent_pitch"/>
+
+    <assert id="dent_ok" expr="dent_pitch - slot_w - 1.5" error="slot_w must leave dent rib material"/>
+    <assert id="rail_ok" expr="comb_h - 18.0"             error="comb_h too short for top/bottom rails"/>
+  </defs>
+
+  <body>
+    <chart id="ch_xy">
+      <vars>
+        <vec3 id="p0" x="0" y="0" z="0" fixed="true"/>
+        <vec3 id="e1" x="1" y="0" z="0" fixed="true"/>
+        <vec3 id="e2" x="0" y="1" z="0" fixed="true"/>
+      </vars>
+    </chart>
+
+    <!-- Constrained outer loom frame -->
+    <sketch id="sk_frame" chart="ch_xy" max-iter="80">
+      <vars>
+        <point2d id="v0" u="-48" v="-22"/><point2d id="v1" u="48" v="-22"/>
+        <point2d id="v2" u="48"  v="22"/> <point2d id="v3" u="-48" v="22"/>
+      </vars>
+      <wire id="w_frame" closed="true" role="outer">
+        <curve id="s0" degree="1" ctrl="v0 v1" weights="1 1" knots="0 0 1 1"/>
+        <curve id="s1" degree="1" ctrl="v1 v2" weights="1 1" knots="0 0 1 1"/>
+        <curve id="s2" degree="1" ctrl="v2 v3" weights="1 1" knots="0 0 1 1"/>
+        <curve id="s3" degree="1" ctrl="v3 v0" weights="1 1" knots="0 0 1 1"/>
+      </wire>
+      <constraints>
+        <residual id="cx" expr="v0.u + v1.u"/><residual id="cy" expr="v0.v + v3.v"/>
+        <residual id="sy" expr="v2.u + v3.u"/><residual id="h0" expr="v1.v - v0.v"/>
+        <residual id="h1" expr="v2.v - v3.v"/><residual id="ot" expr="dot(v1 - v0, v2 - v1)"/>
+        <residual id="wd" expr="dot(v1 - v0, v1 - v0) - ref(comb_w)^2"/>
+        <residual id="ht" expr="dot(v2 - v1, v2 - v1) - ref(comb_h)^2"/>
+      </constraints>
+    </sketch>
+
+    <brep id="solid_frame">
+      <sweep id="sw_frame" sketch="sk_frame" cap-ends="true">
+        <trajectory><translate x="0" y="0" z-expr="ref(comb_t) * v"/></trajectory>
+      </sweep>
+      <fillet id="fillet_frame" edge-predicate="abs(tz) > 0.99" radius-expr="ref(fillet_r)"/>
+    </brep>
+
+    <!-- Periodic warp dent slots + central warp eyelet holes -->
+    <implicit id="heddle_slots">
+      <domain xmin="-ref(hw) - 1" xmax="ref(hw) + 1"
+              ymin="-ref(hh) - 1" ymax="ref(hh) + 1"
+              zmin="-2" zmax="ref(comb_t) + 2"
+              octree-depth="5" qef-reg="1e-4"/>
+      <def name="k"      expr="2 * PI / ref(dent_pitch)"/>
+      <def name="d_wave" expr="-(cos(k * x) - cos(PI * ref(duty))) / k"/>
+      <def name="d_band" expr="r_intersect(abs_smooth(x, 1e-3) - (ref(hw) - 8.0), abs_smooth(y, 1e-3) - (ref(hh) - 7.0))"/>
+      <field expr="r_intersect(d_wave, d_band)"/>
+    </implicit>
+
+    <csg id="loom_heddle">
+      <boolean id="cut_dents" op="subtract" left="solid_frame" right="heddle_slots"/>
+    </csg>
+
+    <probe id="heddle_volume" type="volume" target="loom_heddle"/>
+  </body>
+
+  <exports>
+    <tessellate target="loom_heddle" chord-tol="0.03" angle-tol="0.06"/>
+    <step target="solid_frame" schema="AP214"/>
+    <stl  target="loom_heddle" binary="true"/>
+  </exports>
+</cdml>
