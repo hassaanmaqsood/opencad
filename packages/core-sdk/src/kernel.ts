@@ -315,27 +315,6 @@ export class OpenCadKernel {
     return view.getBigUint64(ptr, true);
   }
 
-  public getImplicitRegTape(handle: CadSolidHandle): { bytes: Uint8Array; lipschitzBound: number } | null {
-    this.assertInitialized();
-    if (
-      !this.exports.cad_prepare_implicit_reg_tape ||
-      !this.exports.cad_get_implicit_reg_tape_ptr ||
-      !this.exports.cad_get_implicit_reg_tape_len
-    ) {
-      return null;
-    }
-    const packedLen = this.exports.cad_prepare_implicit_reg_tape(handle);
-    if (packedLen === 0) return null;
-    const ptr = this.exports.cad_get_implicit_reg_tape_ptr();
-    const len = this.exports.cad_get_implicit_reg_tape_len();
-    if (!ptr || len <= 0) return null;
-    const lAlg = this.exports.cad_get_implicit_reg_tape_l_alg ? this.exports.cad_get_implicit_reg_tape_l_alg() : 1.0;
-    return {
-      bytes: new Uint8Array(this.exports.memory.buffer, ptr, len).slice(),
-      lipschitzBound: lAlg,
-    };
-  }
-
   public part(name = 'Part'): FluentPart {
     this.assertInitialized();
     return new FluentPart(name, this);

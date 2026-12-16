@@ -1,5 +1,5 @@
 import { loadWasmModule } from './loader.js';
-import type { CadWasmMemoryBuffers, CadImplicitRegTapeBundle } from './types.js';
+import type { CadWasmMemoryBuffers } from './types.js';
 
 export interface CoreKernelExports {
   memory: WebAssembly.Memory;
@@ -12,10 +12,6 @@ export interface CoreKernelExports {
   cad_wasm_get_normals_len?: () => number;
   cad_wasm_get_indices_ptr?: () => number;
   cad_wasm_get_indices_len?: () => number;
-  cad_prepare_implicit_reg_tape?: (solidHandle: number | bigint) => number;
-  cad_get_implicit_reg_tape_ptr?: () => number;
-  cad_get_implicit_reg_tape_len?: () => number;
-  cad_get_implicit_reg_tape_l_alg?: () => number;
   hlr_get_last_boundary_edge_count?: () => number;
 }
 
@@ -50,27 +46,6 @@ export class OpenCadCore {
       positions: new Float32Array(mem, posPtr, posLen).slice(),
       normals: new Float32Array(mem, nrmPtr, nrmLen).slice(),
       indices: new Uint32Array(mem, idxPtr, idxLen).slice(),
-    };
-  }
-
-  public getImplicitRegTape(solidHandle: number | bigint): CadImplicitRegTapeBundle | null {
-    if (
-      !this.exports.cad_prepare_implicit_reg_tape ||
-      !this.exports.cad_get_implicit_reg_tape_ptr ||
-      !this.exports.cad_get_implicit_reg_tape_len
-    ) {
-      return null;
-    }
-    if (this.exports.cad_prepare_implicit_reg_tape(solidHandle) === 0) return null;
-    const ptr = this.exports.cad_get_implicit_reg_tape_ptr();
-    const len = this.exports.cad_get_implicit_reg_tape_len();
-    if (!ptr || len <= 0) return null;
-    const lipschitzBound = this.exports.cad_get_implicit_reg_tape_l_alg
-      ? this.exports.cad_get_implicit_reg_tape_l_alg()
-      : 1.0;
-    return {
-      bytes: new Uint8Array(this.exports.memory.buffer, ptr, len).slice(),
-      lipschitzBound,
     };
   }
 

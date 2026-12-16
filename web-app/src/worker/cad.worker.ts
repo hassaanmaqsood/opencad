@@ -1038,27 +1038,6 @@ self.onmessage = async (e: MessageEvent) => {
     return;
   }
 
-  if (data.type === 'GET_IMPLICIT_REG_TAPE') {
-    const reqId = data.requestId ?? 0;
-    const ok = await ensureKernelWasm();
-    if (!ok || !wasmExports || typeof (wasmExports as any).cad_prepare_implicit_reg_tape !== 'function') {
-      const empty = new Uint8Array(0);
-      self.postMessage({ type: 'IMPLICIT_REG_TAPE_READY', requestId: reqId, bytes: empty.buffer, lipschitzBound: 1.0 }, [empty.buffer]);
-      return;
-    }
-    const activeH = typeof (wasmExports as any).cdml_get_active_solid === 'function'
-      ? (wasmExports as any).cdml_get_active_solid()
-      : 0n;
-    const len = ((wasmExports as any).cad_prepare_implicit_reg_tape(activeH) ?? 0) >>> 0;
-    const ptr = ((wasmExports as any).cad_get_implicit_reg_tape_ptr?.() ?? 0) >>> 0;
-    const lAlg = Number((wasmExports as any).cad_get_implicit_reg_tape_l_alg?.() ?? 1.0);
-    const copied = (ptr && len > 0)
-      ? new Uint8Array(sharedWasmMemory.buffer, ptr, len).slice()
-      : new Uint8Array(0);
-    self.postMessage({ type: 'IMPLICIT_REG_TAPE_READY', requestId: reqId, bytes: copied.buffer, lipschitzBound: lAlg }, [copied.buffer]);
-    return;
-  }
-
   if (data.type === 'CDML_EXTRACT_PART_EDGES') {
     const reqId = data.requestId ?? 0;
     const ok = await ensureKernelWasm();

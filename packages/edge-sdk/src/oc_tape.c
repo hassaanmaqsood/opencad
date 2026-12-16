@@ -51,6 +51,18 @@ static oc_iv_t iv_trig_safe(oc_iv_t a, bool is_cos) {
   return oc_iv(mn, mx);
 }
 
+static oc_iv_t iv_r_union(oc_iv_t a, oc_iv_t b) {
+  float lo = a.lo + b.lo - sqrtf(a.lo * a.lo + b.lo * b.lo);
+  float hi = a.hi + b.hi - sqrtf(a.hi * a.hi + b.hi * b.hi);
+  return oc_iv(lo, hi);
+}
+
+static oc_iv_t iv_r_intersect(oc_iv_t a, oc_iv_t b) {
+  float lo = a.lo + b.lo + sqrtf(a.lo * a.lo + b.lo * b.lo);
+  float hi = a.hi + b.hi + sqrtf(a.hi * a.hi + b.hi * b.hi);
+  return oc_iv(lo, hi);
+}
+
 void oc_tape_init(oc_tape_t *t) {
   if (!t) return;
   memset(t, 0, sizeof(*t));
@@ -159,16 +171,12 @@ oc_iv_t oc_tape_eval_iv(const oc_tape_t *t, oc_iv_t x, oc_iv_t y, oc_iv_t z) {
         break;
       case OC_TOP_MIN:   res = oc_iv(oc_fmin2(ia.lo, ib.lo), oc_fmin2(ia.hi, ib.hi)); break;
       case OC_TOP_MAX:   res = oc_iv(oc_fmax2(ia.lo, ib.lo), oc_fmax2(ia.hi, ib.hi)); break;
-      case OC_TOP_R_UNION: {
-        oc_iv_t rad = iv_sqrt(iv_add(iv_sqr(ia), iv_sqr(ib)));
-        res = iv_sub(iv_add(ia, ib), rad);
+      case OC_TOP_R_UNION:
+        res = iv_r_union(ia, ib);
         break;
-      }
-      case OC_TOP_R_INTERSECT: {
-        oc_iv_t rad = iv_sqrt(iv_add(iv_sqr(ia), iv_sqr(ib)));
-        res = iv_add(iv_add(ia, ib), rad);
+      case OC_TOP_R_INTERSECT:
+        res = iv_r_intersect(ia, ib);
         break;
-      }
       case OC_TOP_R_SMOOTH_UNION: {
         float k = fabsf(ins->imm);
         res = oc_iv(oc_fmin2(ia.lo, ib.lo) - k * 0.6932f, oc_fmin2(ia.hi, ib.hi));
@@ -232,15 +240,25 @@ float oc_tape_lipschitz(const oc_tape_t *t, oc_aabb_t domain) {
       case OC_TOP_MIN:   nl = oc_fmax2(la, lb); ni = oc_iv(oc_fmin2(ia.lo, ib.lo), oc_fmin2(ia.hi, ib.hi)); break;
       case OC_TOP_MAX:   nl = oc_fmax2(la, lb); ni = oc_iv(oc_fmax2(ia.lo, ib.lo), oc_fmax2(ia.hi, ib.hi)); break;
       case OC_TOP_R_UNION:
+        nl = la + lb + sqrtf(la * la + lb * lb);
+        ni = iv_r_union(ia, ib);
+        break;
       case OC_TOP_R_INTERSECT:
         nl = la + lb + sqrtf(la * la + lb * lb);
-        ni = iv_add(ia, ib);
+        ni = iv_r_intersect(ia, ib);
         break;
-      case OC_TOP_R_SMOOTH_UNION:
-      case OC_TOP_R_SMOOTH_INTERSECT:
+      case OC_TOP_R_SMOOTH_UNION: {
+        float k = fabsf(ins->imm);
         nl = oc_fmax2(la, lb) * 1.5f;
-        ni = iv_add(ia, ib);
+        ni = oc_iv(oc_fmin2(ia.lo, ib.lo) - k * 0.6932f, oc_fmin2(ia.hi, ib.hi));
         break;
+      }
+      case OC_TOP_R_SMOOTH_INTERSECT: {
+        float k = fabsf(ins->imm);
+        nl = oc_fmax2(la, lb) * 1.5f;
+        ni = oc_iv(oc_fmax2(ia.lo, ib.lo), oc_fmax2(ia.hi, ib.hi) + k * 0.6932f);
+        break;
+      }
       default: break;
     }
     lips[ins->out] = nl;

@@ -28,26 +28,6 @@ export class OpenCadCore {
             indices: new Uint32Array(mem, idxPtr, idxLen).slice(),
         };
     }
-    getImplicitRegTape(solidHandle) {
-        if (!this.exports.cad_prepare_implicit_reg_tape ||
-            !this.exports.cad_get_implicit_reg_tape_ptr ||
-            !this.exports.cad_get_implicit_reg_tape_len) {
-            return null;
-        }
-        if (this.exports.cad_prepare_implicit_reg_tape(solidHandle) === 0)
-            return null;
-        const ptr = this.exports.cad_get_implicit_reg_tape_ptr();
-        const len = this.exports.cad_get_implicit_reg_tape_len();
-        if (!ptr || len <= 0)
-            return null;
-        const lipschitzBound = this.exports.cad_get_implicit_reg_tape_l_alg
-            ? this.exports.cad_get_implicit_reg_tape_l_alg()
-            : 1.0;
-        return {
-            bytes: new Uint8Array(this.exports.memory.buffer, ptr, len).slice(),
-            lipschitzBound,
-        };
-    }
     getLastBoundaryEdgeCount() {
         return this.exports.hlr_get_last_boundary_edge_count
             ? Number(this.exports.hlr_get_last_boundary_edge_count())

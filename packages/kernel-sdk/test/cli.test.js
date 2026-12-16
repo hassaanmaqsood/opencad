@@ -78,5 +78,14 @@ test('OpenCAD WASM CLI build command generates authentic WASM-backed STEP, STL, 
   assert.strictEqual(pngBuf[0], 0x89);
   assert.strictEqual(pngBuf[1], 0x50);
 
+  // Verify enclosure and gyroid starter templates compile cleanly with authentic CSG & implicit evaluation
+  await runCli(['build', 'enclosure', '--stl', '--out-dir', tmpDir]);
+  const encStl = fs.readFileSync(path.join(tmpDir, 'enclosure.stl'));
+  assert.ok(encStl.readUInt32LE(80) >= 20, 'enclosure STL must have valid CSG triangles');
+
+  await runCli(['build', 'gyroid', '--stl', '--out-dir', tmpDir]);
+  const gyrStl = fs.readFileSync(path.join(tmpDir, 'gyroid.stl'));
+  assert.ok(gyrStl.readUInt32LE(80) >= 100, 'gyroid STL must have valid hybrid implicit CSG triangles');
+
   fs.rmSync(tmpDir, { recursive: true, force: true });
 });

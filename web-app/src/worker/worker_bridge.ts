@@ -83,7 +83,6 @@ export class CadWorkerBridge {
   private pendingCdmlSectionViewsRequests = new Map<number, { resolve: (val: any[]) => void; reject: (err: any) => void }>();
   private pendingCdmlSectionVecRequests = new Map<number, { resolve: (val: string) => void; reject: (err: any) => void }>();
   private pendingCdmlSdfSliceRequests = new Map<number, { resolve: (val: Float32Array) => void; reject: (err: any) => void }>();
-  private pendingRegTapeRequests = new Map<number, { resolve: (val: { bytes: Uint8Array; lipschitzBound: number } | null) => void; reject: (err: any) => void }>();
   private nextRequestId = 1;
 
   constructor() {
@@ -239,16 +238,6 @@ export class CadWorkerBridge {
       if (pending) {
         this.pendingCdmlSdfSliceRequests.delete(data.requestId);
         pending.resolve(new Float32Array(data.gridBuf));
-      }
-      return;
-    }
-
-    if (data.type === 'IMPLICIT_REG_TAPE_READY') {
-      const pending = this.pendingRegTapeRequests.get(data.requestId);
-      if (pending) {
-        this.pendingRegTapeRequests.delete(data.requestId);
-        const bytes = data.bytes ? new Uint8Array(data.bytes) : new Uint8Array(0);
-        pending.resolve(bytes.byteLength >= 64 ? { bytes, lipschitzBound: data.lipschitzBound ?? 1.0 } : null);
       }
       return;
     }
@@ -891,14 +880,6 @@ export class CadWorkerBridge {
         halfV: options.halfV,
         gridRes: options.gridRes ?? 64,
       });
-    });
-  }
-
-  public getImplicitRegTape(): Promise<{ bytes: Uint8Array; lipschitzBound: number } | null> {
-    const requestId = this.nextRequestId++;
-    return new Promise((resolve, reject) => {
-      this.pendingRegTapeRequests.set(requestId, { resolve, reject });
-      this.worker.postMessage({ type: 'GET_IMPLICIT_REG_TAPE', requestId });
     });
   }
 

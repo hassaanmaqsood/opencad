@@ -190,12 +190,6 @@ class TestCdmlPythonApi(unittest.TestCase):
         sec = cad.export_section_cdml(xml, format="svg", plane="XY", offset=7.5)
         self.assertIn(b"<svg", sec)
 
-        import struct
-        tape_blob, l_alg = cad.prepare_implicit_reg_tape(xml)
-        self.assertGreaterEqual(len(tape_blob), 64)
-        self.assertEqual(struct.unpack("<I", tape_blob[:4])[0], 0x4F435450)
-        self.assertGreater(l_alg, 0.0)
-
         with tempfile.TemporaryDirectory() as tmpdir:
             cdml_path = os.path.join(tmpdir, "part.cdml")
             png_path = os.path.join(tmpdir, "part.png")

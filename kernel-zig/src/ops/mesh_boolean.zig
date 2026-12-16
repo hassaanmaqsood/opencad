@@ -2034,18 +2034,22 @@ fn classifyPatchAgainstBrep(
     bvh: ?*const CompactRayBvh,
     brep: *const BRepSolid,
     tri_pts: [3][3]f64,
+    orig_pts: [3][3]f64,
     tri_n: Vec3d,
     pt: Vec3d,
 ) PatchClass {
     const checkCoplanarTri = struct {
-        fn hit(a: Vec3d, b: Vec3d, c: Vec3d, t_pts: [3][3]f64, pt_c: Vec3d, pt_n: Vec3d) ?PatchClass {
+        fn hit(a: Vec3d, b: Vec3d, c: Vec3d, t_pts: [3][3]f64, o_pts: [3][3]f64, pt_c: Vec3d, pt_n: Vec3d) ?PatchClass {
             const aa = [3]f64{ a.x, a.y, a.z };
             const ba = [3]f64{ b.x, b.y, b.z };
             const ca = [3]f64{ c.x, c.y, c.z };
-            if (predicates.orient3d(aa, ba, ca, t_pts[0]) != 0.0 or
-                predicates.orient3d(aa, ba, ca, t_pts[1]) != 0.0 or
-                predicates.orient3d(aa, ba, ca, t_pts[2]) != 0.0)
-            {
+            const pts_cop = predicates.orient3d(aa, ba, ca, t_pts[0]) == 0.0 and
+                predicates.orient3d(aa, ba, ca, t_pts[1]) == 0.0 and
+                predicates.orient3d(aa, ba, ca, t_pts[2]) == 0.0;
+            const orig_cop = predicates.orient3d(aa, ba, ca, o_pts[0]) == 0.0 and
+                predicates.orient3d(aa, ba, ca, o_pts[1]) == 0.0 and
+                predicates.orient3d(aa, ba, ca, o_pts[2]) == 0.0;
+            if (!pts_cop and !orig_cop) {
                 return null;
             }
             const da = dominantDropAxis(aa, ba, ca);
@@ -2083,7 +2087,7 @@ fn classifyPatchAgainstBrep(
                         const tmin = Vec3d.init(@min(p0.x, @min(p1.x, p2.x)), @min(p0.y, @min(p1.y, p2.y)), @min(p0.z, @min(p1.z, p2.z)));
                         const tmax = Vec3d.init(@max(p0.x, @max(p1.x, p2.x)), @max(p0.y, @max(p1.y, p2.y)), @max(p0.z, @max(p1.z, p2.z)));
                         if (!boxesOverlap(tmin, tmax, pt, pt, 1e-6)) continue;
-                        if (checkCoplanarTri(p0, p1, p2, tri_pts, pt, tri_n)) |cls| return cls;
+                        if (checkCoplanarTri(p0, p1, p2, tri_pts, orig_pts, pt, tri_n)) |cls| return cls;
                     }
                 } else if (sp + 2 <= stack.len) {
                     stack[sp] = node.left_or_start;
@@ -2101,7 +2105,7 @@ fn classifyPatchAgainstBrep(
             const tmin = Vec3d.init(@min(p0.x, @min(p1.x, p2.x)), @min(p0.y, @min(p1.y, p2.y)), @min(p0.z, @min(p1.z, p2.z)));
             const tmax = Vec3d.init(@max(p0.x, @max(p1.x, p2.x)), @max(p0.y, @max(p1.y, p2.y)), @max(p0.z, @max(p1.z, p2.z)));
             if (!boxesOverlap(tmin, tmax, pt, pt, 1e-6)) continue;
-            if (checkCoplanarTri(p0, p1, p2, tri_pts, pt, tri_n)) |cls| return cls;
+            if (checkCoplanarTri(p0, p1, p2, tri_pts, orig_pts, pt, tri_n)) |cls| return cls;
         }
     }
 
@@ -3450,6 +3454,12 @@ pub fn booleanArrange(
                 const bp0 = st.coords_f64.items[bt.v[0]];
                 const bp1 = st.coords_f64.items[bt.v[1]];
                 const bp2 = st.coords_f64.items[bt.v[2]];
+                const ot = st.tris.items[bt.origTri()].v;
+                const op_pts = [3][3]f64{
+                    st.coords_f64.items[ot[0]],
+                    st.coords_f64.items[ot[1]],
+                    st.coords_f64.items[ot[2]],
+                };
                 const centroid = Vec3d.init(
                     (bp0[0] + bp1[0] + bp2[0]) / 3.0,
                     (bp0[1] + bp1[1] + bp2[1]) / 3.0,
@@ -3458,9 +3468,9 @@ pub fn booleanArrange(
                 const bt_n = Vec3d.init(bp1[0] - bp0[0], bp1[1] - bp0[1], bp1[2] - bp0[2])
                     .cross(Vec3d.init(bp2[0] - bp0[0], bp2[1] - bp0[1], bp2[2] - bp0[2]));
                 const pcls = if (cur_op == 0)
-                    classifyPatchAgainstBrep(patch_scratch.allocator(), if (orig_bvh_b) |*b| b else null, src_b, .{ bp0, bp1, bp2 }, bt_n, centroid)
+                    classifyPatchAgainstBrep(patch_scratch.allocator(), if (orig_bvh_b) |*b| b else null, src_b, .{ bp0, bp1, bp2 }, op_pts, bt_n, centroid)
                 else
-                    classifyPatchAgainstBrep(patch_scratch.allocator(), if (orig_bvh_a) |*b| b else null, src_a, .{ bp0, bp1, bp2 }, bt_n, centroid);
+                    classifyPatchAgainstBrep(patch_scratch.allocator(), if (orig_bvh_a) |*b| b else null, src_a, .{ bp0, bp1, bp2 }, op_pts, bt_n, centroid);
                 _ = patch_scratch.reset(.retain_capacity);
 
                 const decision: TriState = switch (pcls) {

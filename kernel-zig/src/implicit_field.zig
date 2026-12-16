@@ -2,7 +2,6 @@ const std = @import("std");
 const config = @import("config.zig");
 const memory = @import("memory.zig");
 const autodiff = @import("autodiff.zig");
-const gpu_tape = @import("gpu_tape.zig");
 const constraint_sys = @import("constraint_sys.zig");
 const surface_brep = @import("surface_brep.zig");
 const nurbs = @import("geom/nurbs.zig");
@@ -301,12 +300,6 @@ pub fn solid_implicit_field_Adaptive(
         return 0;
     }
 
-    if (gpu_tape.getTapeLen() == 0) {
-        if (autodiff.getExpressionPtr(scalar_expr_h)) |ep| {
-            gpu_tape.packExpressionTape(ep, .{ b_min.x, b_min.y, b_min.z }, .{ b_max.x, b_max.y, b_max.z }) catch {};
-        }
-    }
-
     return handle;
 }
 
@@ -381,7 +374,6 @@ const OctreeContext = struct {
             rt.deinit();
             return;
         };
-        gpu_tape.packRegTape(&rt, l_alg, .{ self.domain_min.x, self.domain_min.y, self.domain_min.z }, .{ self.domain_max.x, self.domain_max.y, self.domain_max.z }) catch {};
         self.reg_tape_opt = rt;
         self.hoisted_plan = plan;
     }
@@ -4446,11 +4438,6 @@ fn tryMeshPeriodicThinShell(
     last_thin_sheet_triggered = true;
     last_folds_before_repair = 0;
     last_folds_after_repair = 0;
-    if (implicit_store.get(handle)) |solid| {
-        if (autodiff.getExpressionPtr(solid.scalar_expr_h)) |ep| {
-            gpu_tape.packExpressionTape(ep, .{ solid.bbox_min.x, solid.bbox_min.y, solid.bbox_min.z }, .{ solid.bbox_max.x, solid.bbox_max.y, solid.bbox_max.z }) catch {};
-        }
-    }
     return true;
 }
 
@@ -4988,11 +4975,6 @@ fn tryMeshMedialOffsetShell(
     last_thin_sheet_triggered = true;
     last_folds_before_repair = 0;
     last_folds_after_repair = 0;
-    if (implicit_store.get(handle)) |solid| {
-        if (autodiff.getExpressionPtr(solid.scalar_expr_h)) |ep| {
-            gpu_tape.packExpressionTape(ep, .{ solid.bbox_min.x, solid.bbox_min.y, solid.bbox_min.z }, .{ solid.bbox_max.x, solid.bbox_max.y, solid.bbox_max.z }) catch {};
-        }
-    }
     return true;
 }
 

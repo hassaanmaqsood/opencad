@@ -267,7 +267,7 @@ pub fn getOrBuildPyramid(
 ) ?*const FieldMipPyramid {
     const s_idx = if (slot < MAX_SLOTS) slot else 0;
     if (cached_pyramids[s_idx]) |*existing| {
-        if (existing.generation == generation and
+        if (existing.slot == slot and existing.generation == generation and
             existing.src_gx == gx and existing.src_gy == gy and existing.src_gz == gz and
             existing.is_f64 == is_f64)
         {

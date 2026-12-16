@@ -618,33 +618,4 @@ test.describe('OpenCAD Responsive Flex Studio & Minimal Embed Viewer E2E', () =>
     expect(consoleErrors).toEqual([]);
   });
 
-  test('Opt-in GPU Bytecode SDF Preview Toggle preserves Three.js WebGLRenderer default', async ({ page }) => {
-    const consoleErrors: string[] = [];
-    page.on('console', (msg) => {
-      if (msg.type() === 'error') consoleErrors.push(msg.text());
-    });
-
-    await page.setViewportSize({ width: 1280, height: 800 });
-    await page.goto('/');
-    await page.waitForFunction(() => (window as any).__cadViewer?.meshManager?.getTriangleCount() > 0, undefined, { timeout: 25000 });
-
-    const toggleBtn = page.locator('[data-testid="toggle-bytecode-preview"]');
-    const previewCanvas = page.locator('[data-testid="bytecode-preview-canvas"]');
-    await expect(toggleBtn).toBeVisible();
-    await expect(previewCanvas).toBeHidden();
-
-    await toggleBtn.click();
-    await expect(toggleBtn).toHaveAttribute('aria-pressed', 'true');
-    await expect(previewCanvas).toBeVisible();
-    await page.waitForFunction(() => {
-      const c = document.getElementById('bytecode-preview-canvas') as HTMLCanvasElement | null;
-      return !!c && c.width >= 64 && c.height >= 64;
-    }, undefined, { timeout: 15000 });
-
-    await toggleBtn.click();
-    await expect(toggleBtn).toHaveAttribute('aria-pressed', 'false');
-    await expect(previewCanvas).toBeHidden();
-    expect(consoleErrors).toEqual([]);
-  });
-
 });

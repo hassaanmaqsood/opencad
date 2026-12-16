@@ -1,16 +1,14 @@
 //! OpenCAD Pure-WASM Parametric CAD, B-Rep & Implicit Kernel Bindings for Rust.
 //!
 //! Embeds `cad_core.wasm` via `include_bytes!`, provides `#[repr(C)]` FFI structs
-//! matching `abi/cad_kernel.h` (including `CadGpuTapeHeader` / `CadRegClause`), and
-//! offers a parametric CDML v1.0 document builder without fake placeholder STEP/STL generators.
+//! matching `abi/cad_kernel.h`, and offers a parametric CDML v1.0 document builder
+//! without fake placeholder STEP/STL generators.
 
 use std::fmt::Write as _;
 
 /// Embedded `cad_core.wasm` binary slice compiled from Zig (`wasm32-freestanding`).
 pub const CAD_CORE_WASM: &[u8] = include_bytes!("../cad_core.wasm");
 
-pub const CAD_GPU_TAPE_MAGIC: u32 = 0x4F43_5450; // "OCTP"
-pub const CAD_GPU_TAPE_VERSION: u32 = 1;
 pub const CAD_INVALID_HANDLE: u64 = 0;
 
 #[repr(i32)]
@@ -47,33 +45,6 @@ pub struct CadKernelLimits {
     pub _pad: u32,
 }
 
-/// 64-byte std140/std430 header matching `cad_gpu_tape_header_t` in `abi/cad_kernel.h`.
-#[repr(C)]
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct CadGpuTapeHeader {
-    pub magic: u32,
-    pub version: u32,
-    pub clause_count: u32,
-    pub reg_count: u32,
-    pub output_reg: u32,
-    pub l_alg: f32,
-    pub _pad0: u32,
-    pub _pad1: u32,
-    pub bbox_min: [f32; 4],
-    pub bbox_max: [f32; 4],
-}
-
-/// 8-byte register-allocated SSA bytecode instruction matching Zig `RegClause`.
-#[repr(C)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct CadRegClause {
-    pub op: u8,
-    pub dst: u8,
-    pub src0: u8,
-    pub src1: u8,
-    pub imm_or_aux: u32,
-}
-
 /// Binary mesh descriptor matching `cad_mesh_t` on 32-bit WASM or native 64-bit ABI.
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
@@ -105,34 +76,6 @@ pub struct CadFieldSlotHeader {
     pub _pad: u32,
     pub bbox_min: [f64; 3],
     pub bbox_max: [f64; 3],
-}
-
-impl CadGpuTapeHeader {
-    pub fn from_le_bytes(bytes: &[u8]) -> Option<Self> {
-        if bytes.len() < 64 {
-            return None;
-        }
-        let u32_at = |off: usize| -> u32 {
-            u32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]])
-        };
-        let f32_at = |off: usize| -> f32 { f32::from_bits(u32_at(off)) };
-        let magic = u32_at(0);
-        if magic != CAD_GPU_TAPE_MAGIC {
-            return None;
-        }
-        Some(Self {
-            magic,
-            version: u32_at(4),
-            clause_count: u32_at(8),
-            reg_count: u32_at(12),
-            output_reg: u32_at(16),
-            l_alg: f32_at(20),
-            _pad0: u32_at(24),
-            _pad1: u32_at(28),
-            bbox_min: [f32_at(32), f32_at(36), f32_at(40), f32_at(44)],
-            bbox_max: [f32_at(48), f32_at(52), f32_at(56), f32_at(60)],
-        })
-    }
 }
 
 /// Parametric CDML v1.0 document builder ready for evaluation by `cad_core.wasm` or `opencad` CLI.
@@ -191,19 +134,24 @@ impl CdmlDocument {
         resolution: u32,
         sdf_expr: &str,
     ) -> Self {
+        let depth = ((resolution.max(8) as f64).log2().round() as u32).clamp(3, 6);
         self.body.push(format!(
-            "    <implicit id=\"{id}\" bounds=\"{} {} {} {} {} {}\" resolution=\"{res}\" kind=\"signed\">\n      <sdf expr=\"{expr}\"/>\n    </implicit>",
-            bounds[0], bounds[1], bounds[2], bounds[3], bounds[4], bounds[5],
-            id = id, res = resolution, expr = sdf_expr
+            "    <implicit id=\"{id}\">\n      <domain xmin=\"{}\" xmax=\"{}\" ymin=\"{}\" ymax=\"{}\" zmin=\"{}\" zmax=\"{}\" octree-depth=\"{depth}\"/>\n      <field expr=\"{expr}\"/>\n    </implicit>",
+            bounds[0], bounds[3], bounds[1], bounds[4], bounds[2], bounds[5],
+            id = id, depth = depth, expr = sdf_expr
         ));
         self.last_target = Some(id.to_string());
         self
     }
 
     pub fn csg(mut self, id: &str, op: &str, left: &str, right: &str) -> Self {
+        let op_norm = match op {
+            "difference" => "subtract",
+            other => other,
+        };
         self.body.push(format!(
-            "    <csg id=\"{id}\" op=\"{op}\" left=\"{left}\" right=\"{right}\"/>",
-            id = id, op = op, left = left, right = right
+            "    <csg id=\"{id}\">\n      <boolean id=\"{id}_op\" op=\"{op}\" left=\"{left}\" right=\"{right}\"/>\n    </csg>",
+            id = id, op = op_norm, left = left, right = right
         ));
         self.last_target = Some(id.to_string());
         self
@@ -273,37 +221,6 @@ impl CdmlDocument {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::mem::{offset_of, size_of};
-
-    #[test]
-    fn gpu_tape_header_matches_c_abi_layout() {
-        assert_eq!(size_of::<CadGpuTapeHeader>(), 64);
-        assert_eq!(size_of::<CadRegClause>(), 8);
-        assert_eq!(offset_of!(CadGpuTapeHeader, magic), 0);
-        assert_eq!(offset_of!(CadGpuTapeHeader, version), 4);
-        assert_eq!(offset_of!(CadGpuTapeHeader, clause_count), 8);
-        assert_eq!(offset_of!(CadGpuTapeHeader, reg_count), 12);
-        assert_eq!(offset_of!(CadGpuTapeHeader, output_reg), 16);
-        assert_eq!(offset_of!(CadGpuTapeHeader, l_alg), 20);
-        assert_eq!(offset_of!(CadGpuTapeHeader, bbox_min), 32);
-        assert_eq!(offset_of!(CadGpuTapeHeader, bbox_max), 48);
-    }
-
-    #[test]
-    fn gpu_tape_header_parses_octp_blob() {
-        let mut raw = [0u8; 64];
-        raw[0..4].copy_from_slice(&CAD_GPU_TAPE_MAGIC.to_le_bytes());
-        raw[4..8].copy_from_slice(&1u32.to_le_bytes());
-        raw[8..12].copy_from_slice(&12u32.to_le_bytes());
-        raw[12..16].copy_from_slice(&4u32.to_le_bytes());
-        raw[16..20].copy_from_slice(&3u32.to_le_bytes());
-        raw[20..24].copy_from_slice(&2.25f32.to_le_bytes());
-        let hdr = CadGpuTapeHeader::from_le_bytes(&raw).expect("valid OCTP header");
-        assert_eq!(hdr.clause_count, 12);
-        assert_eq!(hdr.reg_count, 4);
-        assert_eq!(hdr.output_reg, 3);
-        assert!((hdr.l_alg - 2.25).abs() < 1e-6);
-    }
 
     #[test]
     fn cdml_document_builder_emits_valid_hybrid_xml() {
@@ -317,8 +234,11 @@ mod tests {
             .to_cdml();
         assert!(xml.contains("<cdml version=\"1.0\""));
         assert!(xml.contains("<brep id=\"blk\">"));
-        assert!(xml.contains("<implicit id=\"gyroid\""));
-        assert!(xml.contains("<csg id=\"hybrid\" op=\"intersect\" left=\"blk\" right=\"gyroid\"/>"));
+        assert!(xml.contains("<implicit id=\"gyroid\">"));
+        assert!(xml.contains("<domain xmin=\"-16\" xmax=\"16\""));
+        assert!(xml.contains("<field expr=\"sin(x)*cos(y) + sin(y)*cos(z) + sin(z)*cos(x)\"/>"));
+        assert!(xml.contains("<csg id=\"hybrid\">"));
+        assert!(xml.contains("<boolean id=\"hybrid_op\" op=\"intersect\" left=\"blk\" right=\"gyroid\"/>"));
         assert!(xml.contains("<step target=\"hybrid\" schema=\"AP214\"/>"));
     }
 

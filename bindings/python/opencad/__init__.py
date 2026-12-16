@@ -2040,39 +2040,6 @@ def export_section_cdml(
     return _read_mem_bytes(mem, store, ptr, length) if (ptr and length > 0) else b""
 
 
-def prepare_implicit_reg_tape(
-    xml_string: str,
-    *,
-    imports_map: Optional[Dict[str, str]] = None,
-) -> tuple[bytes, float]:
-    mem, store, exports, _ = _instantiate_kernel(imports_map)
-    scratch_cursor = 0x300000
-
-    def write_str(s: str) -> tuple[int, int]:
-        nonlocal scratch_cursor
-        raw = s.encode("utf-8")
-        ptr = scratch_cursor
-        _write_mem_bytes(mem, store, ptr, raw)
-        scratch_cursor = (scratch_cursor + len(raw) + 16) & ~15
-        return ptr, len(raw)
-
-    doc_ptr, doc_len = write_str(xml_string)
-    status = int(exports["cdml_eval_document"](store, doc_ptr, doc_len))
-    if status != 0:
-        raise RuntimeError(f"CDML evaluation failed (status=0x{status:x})")
-    solid = int(exports["cdml_get_active_solid"](store))
-    if solid == 0 or "cad_prepare_implicit_reg_tape" not in exports:
-        return b"", 1.0
-    t_len = int(exports["cad_prepare_implicit_reg_tape"](store, solid))
-    if t_len == 0:
-        return b"", 1.0
-    ptr = int(exports["cad_get_implicit_reg_tape_ptr"](store))
-    length = int(exports["cad_get_implicit_reg_tape_len"](store))
-    l_alg = float(exports["cad_get_implicit_reg_tape_l_alg"](store))
-    blob = _read_mem_bytes(mem, store, ptr, length) if (ptr and length > 0) else b""
-    return blob, l_alg
-
-
 __all__ = [
     "CdmlEvaluationResult",
     "CdmlRenderResult",
@@ -2094,5 +2061,4 @@ __all__ = [
     "evalCDML",
     "render_cdml",
     "export_section_cdml",
-    "prepare_implicit_reg_tape",
 ]

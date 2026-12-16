@@ -2793,29 +2793,6 @@ size_t section_eval_sdf_slice(
 const float* get_sdf_slice_ptr(void);
 size_t get_sdf_slice_len(void);
 
-/* ------------------------------------------------------------------------- */
-/* GPU Register Bytecode Tape Export (WebGPU / WebGL2 Interactive Preview)   */
-/* ------------------------------------------------------------------------- */
-#define CAD_GPU_TAPE_MAGIC 0x4F435450U
-
-typedef struct cad_gpu_tape_header_s {
-    uint32_t magic;        /* 0x00: CAD_GPU_TAPE_MAGIC ("OCTP") */
-    uint32_t version;      /* 0x04: 1 */
-    uint32_t clause_count; /* 0x08: count of 8-byte RegClause instructions */
-    uint32_t reg_count;    /* 0x0C: physical registers required */
-    uint32_t output_reg;   /* 0x10: register containing final SDF scalar */
-    float    l_alg;        /* 0x14: certified algebraic Lipschitz upper bound */
-    uint32_t _pad0;        /* 0x18: reserved */
-    uint32_t _pad1;        /* 0x1C: reserved */
-    float    bbox_min[4];  /* 0x20: vec4<f32> min XYZ */
-    float    bbox_max[4];  /* 0x30: vec4<f32> max XYZ */
-} cad_gpu_tape_header_t;
-
-uint32_t cad_prepare_implicit_reg_tape(uint64_t solid_h);
-const uint8_t* cad_get_implicit_reg_tape_ptr(void);
-uint32_t cad_get_implicit_reg_tape_len(void);
-float cad_get_implicit_reg_tape_l_alg(void);
-
 #ifdef __cplusplus
 }
 #endif

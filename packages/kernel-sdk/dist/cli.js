@@ -3,10 +3,8 @@
  * @file cli.ts
  * Standalone OpenCAD WASM CLI (`opencad-wasm`) backed directly by `cad_kernel.wasm`.
  */
-import * as fs from 'node:fs';
-import * as path from 'node:path';
-import * as process from 'node:process';
-import { fileURLToPath } from 'node:url';
+const loadNodeBuiltin = (specifier) => import(specifier);
+const getNodeProcess = () => globalThis.process;
 function parseArgs(args) {
     const result = {
         outDir: './dist',
@@ -146,7 +144,9 @@ const TEMPLATE_CDML = {
     </sketch>
     <brep id="solid_outer"><sweep id="sw_out" sketch="sk_outer" cap-ends="true"><trajectory><translate x="0" y="0" z-expr="ref(h) * v"/></trajectory></sweep></brep>
     <brep id="solid_pocket"><sweep id="sw_in" sketch="sk_inner" cap-ends="true"><trajectory><translate x="0" y="0" z-expr="(ref(h) - ref(wall)) * v + ref(wall)"/></trajectory></sweep></brep>
-    <csg id="solid_enclosure" op="difference" left="solid_outer" right="solid_pocket"/>
+    <csg id="solid_enclosure">
+      <boolean id="op_enclosure" op="subtract" left="solid_outer" right="solid_pocket"/>
+    </csg>
   </body>
   <exports>
     <tessellate target="solid_enclosure" chord-tol="0.02" angle-tol="0.05"/>
@@ -205,10 +205,13 @@ const TEMPLATE_CDML = {
       </wire>
     </sketch>
     <brep id="solid_box"><sweep id="sw_blk" sketch="sk_blk" cap-ends="true"><trajectory><translate x="0" y="0" z-expr="30 * v - 15"/></trajectory></sweep></brep>
-    <implicit id="imp_gyroid" bounds="-16 -16 -16 16 16 16" resolution="32" kind="signed">
-      <sdf expr="abs(sin(0.35*x)*cos(0.35*y) + sin(0.35*y)*cos(0.35*z) + sin(0.35*z)*cos(0.35*x)) - 0.35"/>
+    <implicit id="imp_gyroid">
+      <domain xmin="-16" xmax="16" ymin="-16" ymax="16" zmin="-16" zmax="16" octree-depth="5"/>
+      <field expr="abs_smooth(sin(0.35*x)*cos(0.35*y) + sin(0.35*y)*cos(0.35*z) + sin(0.35*z)*cos(0.35*x), 1e-4) - 0.35"/>
     </implicit>
-    <csg id="solid_gyroid" op="intersect" left="solid_box" right="imp_gyroid"/>
+    <csg id="solid_gyroid">
+      <boolean id="op_gyroid" op="intersect" left="solid_box" right="imp_gyroid"/>
+    </csg>
   </body>
   <exports>
     <tessellate target="solid_gyroid" chord-tol="0.05" angle-tol="0.1"/>
@@ -217,8 +220,8 @@ const TEMPLATE_CDML = {
 </cdml>
 `,
 };
-function findWasmPath() {
-    const selfDir = path.dirname(fileURLToPath(import.meta.url));
+function findWasmPath(fs, path, url) {
+    const selfDir = path.dirname(url.fileURLToPath(import.meta.url));
     const pkgRoot = path.resolve(selfDir, '..');
     const repoRoot = path.resolve(pkgRoot, '..', '..');
     const candidates = [
@@ -233,8 +236,8 @@ function findWasmPath() {
     }
     return found;
 }
-async function loadKernelWasm() {
-    const wasmBytes = fs.readFileSync(findWasmPath());
+async function loadKernelWasm(fs, path, url) {
+    const wasmBytes = fs.readFileSync(findWasmPath(fs, path, url));
     const mod = await WebAssembly.compile(wasmBytes);
     const sharedMem = new WebAssembly.Memory({ initial: 128, maximum: 4096, shared: true });
     const makeImports = (memory) => ({
@@ -276,14 +279,20 @@ Options:
   -h, --help      Show this help message
 `);
 }
-export async function runCli(argv = process.argv.slice(2)) {
+export async function runCli(argv = (getNodeProcess()?.argv ?? []).slice(2)) {
     const args = parseArgs(argv);
     if (!args.command || args.command === 'help') {
         printHelp();
         return;
     }
+    const [fs, path, url] = await Promise.all([
+        loadNodeBuiltin('node:fs'),
+        loadNodeBuiltin('node:path'),
+        loadNodeBuiltin('node:url'),
+    ]);
+    const proc = getNodeProcess();
     if (args.command === 'info') {
-        const wasmPath = findWasmPath();
+        const wasmPath = findWasmPath(fs, path, url);
         console.log(`OpenCAD Standalone Kernel SDK (WASM)
 Version: 0.2.0
 Kernel ABI: abi/cad_kernel.h
@@ -318,9 +327,9 @@ Supported Workbenches:
         else {
             throw new Error(`Input CDML file or starter template not found: ${target}`);
         }
-        const outDir = path.resolve(process.cwd(), args.outDir);
+        const outDir = path.resolve(proc?.cwd?.() ?? '.', args.outDir);
         fs.mkdirSync(outDir, { recursive: true });
-        const { api, memory } = await loadKernelWasm();
+        const { api, memory } = await loadKernelWasm(fs, path, url);
         api.kernel_init();
         const enc = new TextEncoder();
         const dec = new TextDecoder();
@@ -405,10 +414,12 @@ Supported Workbenches:
         }
     }
 }
-if (import.meta.url === `file://${process.argv[1]}` || process.argv[1]?.endsWith('cli.js') || process.argv[1]?.endsWith('cli.ts')) {
+const cliProc = getNodeProcess();
+const cliArgv1 = cliProc?.argv?.[1] ?? '';
+if (import.meta.url === `file://${cliArgv1}` || cliArgv1.endsWith('cli.js') || cliArgv1.endsWith('cli.ts')) {
     runCli().catch((err) => {
         console.error(err);
-        process.exit(1);
+        cliProc?.exit?.(1);
     });
 }
 //# sourceMappingURL=cli.js.map
