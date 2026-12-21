@@ -7,7 +7,7 @@
 [![Interactive Showcase](https://img.shields.io/badge/Interactive_Showcase-Live_Embeds-0A50A8?style=for-the-badge)](https://hassaanmaqsood.github.io/opencad/guide/showcase)
 [![FEAScript Loop Demo](https://img.shields.io/badge/FEAScript_FEM_Loop-Live_Demo-18181B?style=for-the-badge)](https://hassaanmaqsood.github.io/opencad/feascript-demo.html)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-green.svg)](https://opensource.org/licenses/Apache-2.0)
-[![Zig Tests](https://img.shields.io/badge/Zig_Unit_Tests-217%2F217_Passed-brightgreen.svg)](./kernel-zig)
+[![Zig Tests](https://img.shields.io/badge/Zig_Unit_Tests-219%2F219_Passed-brightgreen.svg)](./kernel-zig)
 [![Verification Gates](https://img.shields.io/badge/Verification_Gates-All_10_Passed-success.svg)](./scripts/verify_gates.sh)
 
 <p align="center">
@@ -45,7 +45,7 @@
 OpenCAD generates solids from mathematical equations and sweeps. The engine contains no hardcoded box or cylinder meshes. The system consists of four parts:
 
 1. **Kernel (`cad_kernel.wasm`) & Native CLI (`opencad`):**
-   A freestanding WebAssembly module and native Linux binary conforming to [`abi/cad_kernel.h`](./abi/cad_kernel.h). It exposes C-ABI operators for exact Shewchuk indirect-predicate mesh Booleans with analytic SSI seam projection (`openE = 0, nmE = 0, om = 0, degen = 0`), a Keeter-inspired mixed-precision implicit evaluator (hash-consed SSA DAG, single-pass SSRA 8-byte `RegTape`, bounded e-graph interval tightening & certified Lipschitz `L_alg`, outward-rounded `f16` 2×2×2 field mipmaps, 1D axis-separable hoisting + `f32x4` SIMD128 slices with exact `f64` Newton polish, crease-exempt Plantinga–Vegter cone subdivision, and WebGPU/WebGL2 `OCTP` GPU bytecode export), Householder QR constraint solving, NURBS and `SE(3)` sweeps, pure-Zig `a3drlib` CPU rasterization (`PNG`/`PPM`/`BMP` with boundary/backface diagnostics), 4-layer HLR vector export (`SVG`/`DXF`), dynamic `<section-view>` plane slicing, and AP214 STEP / STL export.
+   A freestanding WebAssembly module and native Linux binary conforming to [`abi/cad_kernel.h`](./abi/cad_kernel.h). It exposes C-ABI operators for exact Shewchuk indirect-predicate mesh Booleans with analytic SSI seam projection (`openE = 0, nmE = 0, om = 0, degen = 0`), a Keeter-inspired mixed-precision implicit evaluator (hash-consed SSA DAG, single-pass SSRA 8-byte `RegTape`, bounded e-graph interval tightening & certified Lipschitz `L_alg`, outward-rounded `f16` 2×2×2 field mipmaps, 1D axis-separable hoisting + `f32x4` SIMD128 slices with exact `f64` Newton polish, crease-exempt Plantinga–Vegter cone subdivision), Householder QR constraint solving, NURBS and `SE(3)` sweeps, pure-Zig `a3drlib` CPU rasterization (`PNG`/`PPM`/`BMP` with boundary/backface diagnostics), 4-layer HLR vector export (`SVG`/`DXF`), dynamic `<section-view>` plane slicing, and AP214 STEP / STL export.
 
 2. **CDML v1.0 (Computational Design Markup Language):**
    A declarative XML format that defines parametric variables, 2D sketches, 3D sweeps, dynamic section views, physical probes, and file exports (with concise `CDML-C` and fluent TypeScript/Python builders).
@@ -245,7 +245,7 @@ An experimental freestanding C99/C++17 library lives in [`packages/edge-sdk/`](.
 
 ## Stability Notice
 
-OpenCAD is in active development. Core operations pass verification tests (`217/217` native Zig zero-leak unit tests and automated verification gates), while five areas remain experimental:
+OpenCAD is in active development. Core operations pass verification tests (`219/219` native Zig zero-leak unit tests and automated verification gates), while five areas remain experimental:
 
 1. **Nonlinear Constraint Solver:**
    Householder QR and damped Gauss-Newton converge reliably on orthogonal and standard engineering profiles. Over-constrained sketches or near-collinear tangent chains may still diverge.
@@ -309,7 +309,7 @@ Compile the Zig kernel and run the unit tests:
 
 ```bash
 cd kernel-zig
-zig build test                        # Runs 217 unit tests with memory leak checks
+zig build test                        # Runs 219 unit tests with memory leak checks
 zig build -Doptimize=ReleaseFast      # Compiles cad_kernel.wasm
 zig build cli -Doptimize=ReleaseFast  # Compiles headless Linux opencad CLI
 ```
@@ -326,7 +326,7 @@ Execute all verification gates:
 | **Gate 0** | Zero-Primitive Law | Verifies zero hardcoded box or cylinder meshes in the kernel. |
 | **Gate 0B**| Anti-Cheat Scan | Scans AST and symbols to prevent hardcoded outputs. |
 | **Gate 1** | WebAssembly Geometry | Verifies geometry generation occurs in WASM without JS fallbacks. |
-| **Gate 2** | Native Zig Tests | Runs 217 native tests with zero memory leaks. |
+| **Gate 2** | Native Zig Tests | Runs 219 native tests with zero memory leaks. |
 | **Gate 3** | C-ABI Verification | Tests the C-ABI evaluation and export exports in Node.js without a browser DOM. |
 | **Gate 3B**| CDML Compiler | Tests CDML normative models, assertions, and parameter updates. |
 | **Gate 4** | Shared Memory | Verifies data transfer across the single shared memory buffer. |

@@ -2549,6 +2549,7 @@ fn flipCoplanarSlivers(
     alloc: std.mem.Allocator,
     coords: [][3]f64,
     tris: []ArrangedTri,
+    seam_vert_flags: []const u8,
 ) !void {
     if (tris.len < 4) return;
     const EdgeAdj = struct { t0: u32 = 0, e0: u8 = 0, t1: u32 = 0, e1: u8 = 0, count: u8 = 0 };
@@ -2559,19 +2560,28 @@ fn flipCoplanarSlivers(
     var touched_verts = std.AutoHashMap(u32, void).init(alloc);
     defer touched_verts.deinit();
 
+    var has_seam_verts = false;
+    for (seam_vert_flags) |sf| {
+        if (sf == 3) {
+            has_seam_verts = true;
+            break;
+        }
+    }
+    const allow_ar_flips = tris.len <= 100_000 and has_seam_verts;
+    const max_passes: usize = if (allow_ar_flips) 6 else 4;
     var pass: usize = 0;
-    while (pass < 4) : (pass += 1) {
+    while (pass < max_passes) : (pass += 1) {
         emap.clearRetainingCapacity();
         diag_set.clearRetainingCapacity();
         touched_verts.clearRetainingCapacity();
 
-        // Seed emap ONLY with edges of near-zero-area triangles (`l < 2e-11`)
+        // Seed emap with edges of near-zero-area triangles or high-AR sliver triangles (`AR > 15` on <=100K-tri intersecting meshes)
         for (tris) |tr| {
             if (!tr.isAlive()) continue;
             const p0 = Vec3d.init(coords[tr.v[0]][0], coords[tr.v[0]][1], coords[tr.v[0]][2]);
             const p1 = Vec3d.init(coords[tr.v[1]][0], coords[tr.v[1]][1], coords[tr.v[1]][2]);
             const p2 = Vec3d.init(coords[tr.v[2]][0], coords[tr.v[2]][1], coords[tr.v[2]][2]);
-            if (p1.sub(p0).cross(p2.sub(p0)).length() < 2e-11) {
+            if (p1.sub(p0).cross(p2.sub(p0)).length() < 2e-11 or (allow_ar_flips and surface_brep.triAspectRatio(p0, p1, p2) > 15.0)) {
                 inline for (0..3) |ei| {
                     try emap.put(makeEdgeKey(tr.v[ei], tr.v[(ei + 1) % 3]), .{});
                 }
@@ -2626,6 +2636,7 @@ fn flipCoplanarSlivers(
             if (adj.count != 2) continue;
             const t0 = tris[adj.t0];
             const t1 = tris[adj.t1];
+            const same_operand = t0.operand() == t1.operand();
             const u = t0.v[adj.e0];
             const v = t0.v[(adj.e0 + 1) % 3];
             const a = t0.v[(adj.e0 + 2) % 3];
@@ -2640,6 +2651,14 @@ fn flipCoplanarSlivers(
             const pa = Vec3d.init(coords[a][0], coords[a][1], coords[a][2]);
             const pb = Vec3d.init(coords[b][0], coords[b][1], coords[b][2]);
 
+            const qa_x: i64 = @intFromFloat(@round(pa.x * 1e5));
+            const qa_y: i64 = @intFromFloat(@round(pa.y * 1e5));
+            const qa_z: i64 = @intFromFloat(@round(pa.z * 1e5));
+            const qb_x: i64 = @intFromFloat(@round(pb.x * 1e5));
+            const qb_y: i64 = @intFromFloat(@round(pb.y * 1e5));
+            const qb_z: i64 = @intFromFloat(@round(pb.z * 1e5));
+            const diag_distinct_q = !(qa_x == qb_x and qa_y == qb_y and qa_z == qb_z);
+
             const n0 = pv.sub(pu).cross(pa.sub(pu));
             const n1 = pu.sub(pv).cross(pb.sub(pv));
             const l0 = n0.length();
@@ -2650,19 +2669,36 @@ fn flipCoplanarSlivers(
             const lb = nb.length();
             if (la < 2e-11 or lb < 2e-11) continue;
 
-            // Only flip if strictly coplanar (or one side had near-zero area on a planar quad)
             const ref_n = if (l0 >= l1) n0 else n1;
             const ref_l = @max(l0, l1);
             if (ref_l < 1e-12) continue;
-            if (l0 > 1e-11 and l1 > 1e-11 and n0.dot(n1) < 0.995 * l0 * l1) continue;
-            if (na.dot(ref_n) <= 0.05 * la * ref_l or nb.dot(ref_n) <= 0.05 * lb * ref_l) continue;
 
-            // Only flip when it fixes a zero-area/high-aspect-ratio sliver without worsening healthy triangles
             const before_min_a = @min(l0, l1);
             const after_min_a = @min(la, lb);
-            if (before_min_a < 2e-11 and after_min_a > before_min_a * 2.0) {
+            const coplanar_zero_fix = (before_min_a < 2e-11 and after_min_a > before_min_a * 2.0 and
+                !(l0 > 1e-11 and l1 > 1e-11 and n0.dot(n1) < 0.995 * l0 * l1) and
+                na.dot(ref_n) > 0.05 * la * ref_l and nb.dot(ref_n) > 0.05 * lb * ref_l);
+
+            const uv_len = pv.sub(pu).length();
+            const max_t0 = @max(uv_len, @max(pa.sub(pv).length(), pu.sub(pa).length()));
+            const max_t1 = @max(uv_len, @max(pb.sub(pu).length(), pv.sub(pb).length()));
+            const uv_is_longest = uv_len >= 0.90 * @min(max_t0, max_t1);
+
+            const ar_old = @max(surface_brep.triAspectRatio(pu, pv, pa), surface_brep.triAspectRatio(pv, pu, pb));
+            const ar_new = @max(surface_brep.triAspectRatio(pa, pb, pv), surface_brep.triAspectRatio(pb, pa, pu));
+            const sliver_ar_fix = (allow_ar_flips and same_operand and diag_distinct_q and !coplanar_zero_fix and ar_old > 15.0 and l0 > 1e-11 and l1 > 1e-11 and
+                n0.dot(n1) >= 0.85 * l0 * l1 and
+                na.dot(ref_n) > 0.25 * la * ref_l and nb.dot(ref_n) > 0.25 * lb * ref_l and
+                ar_new < ar_old * 0.72);
+            const obtuse_cap_fix = (allow_ar_flips and same_operand and diag_distinct_q and !coplanar_zero_fix and ar_old > 25.0 and uv_is_longest and l0 > 1e-11 and l1 > 1e-11 and
+                n0.dot(n1) >= 0.50 * l0 * l1 and na.dot(nb) >= 0.80 * la * lb and
+                na.dot(ref_n) > 0.25 * la * ref_l and nb.dot(ref_n) > 0.25 * lb * ref_l and
+                ar_new < ar_old * 0.65);
+
+            if (coplanar_zero_fix or sliver_ar_fix or obtuse_cap_fix) {
                 tris[adj.t0].v = .{ a, b, v };
                 tris[adj.t1].v = .{ b, a, u };
+                try diag_set.put(makeEdgeKey(a, b), true);
                 try touched_verts.put(u, {});
                 try touched_verts.put(v, {});
                 try touched_verts.put(a, {});
@@ -2828,9 +2864,8 @@ fn eliminateZeroAreaBridges(
     }
 }
 
-/// Stage 3: Topology-safe 3D link-condition collapse of sub-micron edges (`len < min_edge`) and ultra-thin slivers.
-/// Strictly preserves closed 2-manifold topology (`openE=0, nmE=0, om=0, degen=0`).
-fn collapseSliversLinkCondition(
+/// Memory-lean exact `HEAD` link-condition collapse path used for large (`> 100,000`-tri) assemblies.
+fn collapseSliversLinkConditionFast(
     alloc: std.mem.Allocator,
     coords: [][3]f64,
     tris: *std.ArrayList(ArrangedTri),
@@ -2840,7 +2875,7 @@ fn collapseSliversLinkCondition(
 
     // 1. Absorb zero-area collinear bridge triangles and flip coplanar flat slivers first
     try eliminateZeroAreaBridges(alloc, coords, tris);
-    try flipCoplanarSlivers(alloc, coords, tris.items);
+    try flipCoplanarSlivers(alloc, coords, tris.items, seam_vert_flags);
 
     // Check if any triangle is a collapse candidate before building adjacency
     var has_candidates = false;
@@ -2861,7 +2896,7 @@ fn collapseSliversLinkCondition(
     }
     if (!has_candidates) {
         try eliminateZeroAreaBridges(alloc, coords, tris);
-        try flipCoplanarSlivers(alloc, coords, tris.items);
+        try flipCoplanarSlivers(alloc, coords, tris.items, seam_vert_flags);
         return;
     }
 
@@ -3115,7 +3150,499 @@ fn collapseSliversLinkCondition(
         if (!collapsed_any) break;
     }
     try eliminateZeroAreaBridges(alloc, coords, tris);
-    try flipCoplanarSlivers(alloc, coords, tris.items);
+    try flipCoplanarSlivers(alloc, coords, tris.items, seam_vert_flags);
+}
+
+/// Stage 3: Topology-safe 3D link-condition collapse of sub-micron edges (`len < min_edge`) and ultra-thin slivers.
+/// Strictly preserves closed 2-manifold topology (`openE=0, nmE=0, om=0, degen=0`).
+fn collapseSliversLinkCondition(
+    alloc: std.mem.Allocator,
+    coords: [][3]f64,
+    tris: *std.ArrayList(ArrangedTri),
+    seam_vert_flags: []const u8,
+) !void {
+    if (tris.items.len < 4 or coords.len == 0) return;
+    if (tris.items.len > 100_000) {
+        return collapseSliversLinkConditionFast(alloc, coords, tris, seam_vert_flags);
+    }
+
+    // 1. Absorb zero-area collinear bridge triangles and flip coplanar/curved-face slivers first
+    try eliminateZeroAreaBridges(alloc, coords, tris);
+    try flipCoplanarSlivers(alloc, coords, tris.items, seam_vert_flags);
+
+    var has_seam_verts = false;
+    for (seam_vert_flags) |sf| {
+        if (sf == 3) {
+            has_seam_verts = true;
+            break;
+        }
+    }
+    const allow_needle_collapse = has_seam_verts;
+    const min_edge_sq: f64 = if (allow_needle_collapse) 1.0e-3 * 1.0e-3 else 3.0e-5 * 3.0e-5;
+    const cand_thresh_sq: f64 = 0.25;
+    const outer_rounds: usize = if (allow_needle_collapse) 2 else 1;
+    const CollapseMode = enum { micro_or_degen, needle, exact_planar };
+    const n_v = coords.len;
+
+    for (0..outer_rounds) |_| {
+        var has_candidates = false;
+        for (tris.items) |tr| {
+            if (!tr.isAlive()) continue;
+            var best_len_sq: f64 = 1e30;
+            for (0..3) |ei| {
+                const u = tr.v[ei];
+                const v = tr.v[(ei + 1) % 3];
+                const d2 = Vec3d.init(coords[u][0] - coords[v][0], coords[u][1] - coords[v][1], coords[u][2] - coords[v][2]).normSq();
+                if (d2 < best_len_sq) best_len_sq = d2;
+            }
+            if (best_len_sq < cand_thresh_sq) {
+                has_candidates = true;
+                break;
+            }
+        }
+        if (!has_candidates) break;
+
+        {
+            const v_counts = try alloc.alloc(u32, n_v);
+            defer alloc.free(v_counts);
+            const v_offsets = try alloc.alloc(u32, n_v + 1);
+            defer alloc.free(v_offsets);
+            const vert_locked = try alloc.alloc(bool, n_v);
+            defer alloc.free(vert_locked);
+            var v_csr: std.ArrayList(u32) = .empty;
+            defer v_csr.deinit(alloc);
+            var nbr_u: std.ArrayList(u32) = .empty;
+            defer nbr_u.deinit(alloc);
+            var nbr_v: std.ArrayList(u32) = .empty;
+            defer nbr_v.deinit(alloc);
+
+            var pass: usize = 0;
+        while (pass < 16) : (pass += 1) {
+            // Rebuild fresh CSR adjacency at the start of every inner pass
+            @memset(v_counts, 0);
+            var total_inc: usize = 0;
+            for (tris.items) |tr| {
+                if (!tr.isAlive()) continue;
+                for (tr.v) |vi| {
+                    v_counts[vi] += 1;
+                    total_inc += 1;
+                }
+            }
+            var running: u32 = 0;
+            for (0..n_v) |vi| {
+                v_offsets[vi] = running;
+                running += v_counts[vi];
+                v_counts[vi] = 0;
+            }
+            v_offsets[n_v] = running;
+            if (total_inc > v_csr.capacity) {
+                try v_csr.ensureTotalCapacityPrecise(alloc, total_inc);
+            }
+            v_csr.items.len = total_inc;
+            for (tris.items, 0..) |tr, ti| {
+                if (!tr.isAlive()) continue;
+                for (tr.v) |vi| {
+                    const pos = v_offsets[vi] + v_counts[vi];
+                    v_csr.items[pos] = @intCast(ti);
+                    v_counts[vi] += 1;
+                }
+            }
+            @memset(vert_locked, false);
+
+            var collapsed_any = false;
+            for (0..tris.items.len) |ti| {
+                const tr = tris.items[ti];
+                if (!tr.isAlive()) continue;
+
+                // Check shortest and longest edge of triangle
+                var best_ei: ?usize = null;
+                var best_len_sq: f64 = 1e30;
+                var max_len_sq: f64 = 0.0;
+                for (0..3) |ei| {
+                    const u_e = tr.v[ei];
+                    const v_e = tr.v[(ei + 1) % 3];
+                    const d2 = Vec3d.init(coords[u_e][0] - coords[v_e][0], coords[u_e][1] - coords[v_e][1], coords[u_e][2] - coords[v_e][2]).normSq();
+                    if (d2 < best_len_sq) {
+                        best_len_sq = d2;
+                        best_ei = ei;
+                    }
+                    if (d2 > max_len_sq) max_len_sq = d2;
+                }
+                if (best_ei == null) continue;
+
+                const p0 = Vec3d.init(coords[tr.v[0]][0], coords[tr.v[0]][1], coords[tr.v[0]][2]);
+                const p1 = Vec3d.init(coords[tr.v[1]][0], coords[tr.v[1]][1], coords[tr.v[1]][2]);
+                const p2 = Vec3d.init(coords[tr.v[2]][0], coords[tr.v[2]][1], coords[tr.v[2]][2]);
+                const area2 = p1.sub(p0).cross(p2.sub(p0)).length();
+                const ar = surface_brep.triAspectRatio(p0, p1, p2);
+                const is_micro_edge = best_len_sq < min_edge_sq;
+                const is_degen_area = area2 < 2e-11 and best_len_sq < 1e-2;
+                const is_needle = allow_needle_collapse and !is_micro_edge and !is_degen_area and ar > 18.0 and best_len_sq < 0.25 * max_len_sq and best_len_sq < 0.25;
+                const is_collinear_candidate = !is_micro_edge and !is_degen_area and !is_needle and best_len_sq < 0.25;
+                if (!is_micro_edge and !is_degen_area and !is_needle and !is_collinear_candidate) continue;
+                const mode: CollapseMode = if (is_micro_edge or is_degen_area) .micro_or_degen else if (is_needle) .needle else .exact_planar;
+
+                var u = tr.v[best_ei.?];
+                var v = tr.v[(best_ei.? + 1) % 3];
+                if (vert_locked[u] or vert_locked[v]) continue;
+                if (seam_vert_flags[u] != 3 and seam_vert_flags[v] == 3) {
+                    std.mem.swap(u32, &u, &v);
+                }
+
+                const list_u = v_csr.items[v_offsets[u]..v_offsets[u + 1]];
+                const list_v = v_csr.items[v_offsets[v]..v_offsets[v + 1]];
+
+                var t_uv: [4]usize = undefined;
+                var n_uv: usize = 0;
+                var opp_verts: [4]u32 = undefined;
+                var dir_fwd = false;
+                var dir_rev = false;
+                for (list_u) |uti| {
+                    const ut = tris.items[uti];
+                    if (!ut.isAlive()) continue;
+                    inline for (0..3) |ek| {
+                        const a = ut.v[ek];
+                        const b = ut.v[(ek + 1) % 3];
+                        if ((a == u and b == v) or (a == v and b == u)) {
+                            if (a == u and b == v) dir_fwd = true;
+                            if (a == v and b == u) dir_rev = true;
+                            if (n_uv < 4) {
+                                t_uv[n_uv] = uti;
+                                opp_verts[n_uv] = ut.v[(ek + 2) % 3];
+                            }
+                            n_uv += 1;
+                        }
+                    }
+                }
+                if (n_uv != 2 or t_uv[0] == t_uv[1] or opp_verts[0] == opp_verts[1] or !dir_fwd or !dir_rev) continue;
+
+                // Confirm list_v agrees on the exact two shared triangles
+                var nv_uv: usize = 0;
+                var v_match_ok = true;
+                for (list_v) |vti| {
+                    const vt = tris.items[vti];
+                    if (!vt.isAlive()) continue;
+                    inline for (0..3) |ek| {
+                        const a = vt.v[ek];
+                        const b = vt.v[(ek + 1) % 3];
+                        if ((a == u and b == v) or (a == v and b == u)) {
+                            if (vti != t_uv[0] and vti != t_uv[1]) v_match_ok = false;
+                            nv_uv += 1;
+                        }
+                    }
+                }
+                if (!v_match_ok or nv_uv != 2) continue;
+
+                // Collect 1-ring neighbors (excluding u, v)
+                nbr_u.clearRetainingCapacity();
+                nbr_v.clearRetainingCapacity();
+                for (list_u) |uti| {
+                    if (!tris.items[uti].isAlive()) continue;
+                    for (tris.items[uti].v) |wv| {
+                        if (wv == u or wv == v) continue;
+                        var has = false;
+                        for (nbr_u.items) |x| {
+                            if (x == wv) {
+                                has = true;
+                                break;
+                            }
+                        }
+                        if (!has) try nbr_u.append(alloc, wv);
+                    }
+                }
+                for (list_v) |vti| {
+                    if (!tris.items[vti].isAlive()) continue;
+                    for (tris.items[vti].v) |wv| {
+                        if (wv == u or wv == v) continue;
+                        var has = false;
+                        for (nbr_v.items) |x| {
+                            if (x == wv) {
+                                has = true;
+                                break;
+                            }
+                        }
+                        if (!has) try nbr_v.append(alloc, wv);
+                    }
+                }
+
+                // Reject only when both endpoints have valence 3 (tetrahedron / degree-2 pinch)
+                if (nbr_u.items.len < 3 and nbr_v.items.len < 3) continue;
+
+                // 0-simplex Link condition: neighbors(u) \intersect neighbors(v) must equal {opp0, opp1}
+                var common_count: usize = 0;
+                var link_ok = true;
+                for (nbr_u.items) |nu| {
+                    for (nbr_v.items) |nv| {
+                        if (nu == nv) {
+                            common_count += 1;
+                            if (nu != opp_verts[0] and nu != opp_verts[1]) link_ok = false;
+                        }
+                    }
+                }
+                if (!link_ok or common_count != 2) continue;
+
+                // 1-simplex Link condition: Lk_1(u) \intersect Lk_1(v) == \emptyset (reject iff BOTH {u,opp0,opp1} and {v,opp0,opp1} exist)
+                var has_u_opp = false;
+                for (list_u) |uti| {
+                    if (!tris.items[uti].isAlive()) continue;
+                    const tv = tris.items[uti].v;
+                    const has0 = tv[0] == opp_verts[0] or tv[1] == opp_verts[0] or tv[2] == opp_verts[0];
+                    const has1 = tv[0] == opp_verts[1] or tv[1] == opp_verts[1] or tv[2] == opp_verts[1];
+                    if (has0 and has1) {
+                        has_u_opp = true;
+                        break;
+                    }
+                }
+                var has_v_opp = false;
+                if (has_u_opp) {
+                    for (list_v) |vti| {
+                        if (!tris.items[vti].isAlive()) continue;
+                        const tv = tris.items[vti].v;
+                        const has0 = tv[0] == opp_verts[0] or tv[1] == opp_verts[0] or tv[2] == opp_verts[0];
+                        const has1 = tv[0] == opp_verts[1] or tv[1] == opp_verts[1] or tv[2] == opp_verts[1];
+                        if (has0 and has1) {
+                            has_v_opp = true;
+                            break;
+                        }
+                    }
+                }
+                if (has_u_opp and has_v_opp) continue;
+
+                const canCollapseDir = struct {
+                    fn check(
+                        keep_u: u32,
+                        drop_v: u32,
+                        tri_list: []const ArrangedTri,
+                        vt_list: []const u32,
+                        c_arr: [][3]f64,
+                        seam_flags: []const u8,
+                        skip0: usize,
+                        skip1: usize,
+                        c_mode: CollapseMode,
+                        edge_len: f64,
+                        needle_ar: f64,
+                    ) bool {
+                        if ((c_mode == .needle or (c_mode == .micro_or_degen and edge_len > 3.0e-5)) and seam_flags[drop_v] == 3 and seam_flags[keep_u] != 3) return false;
+                        const p_keep = Vec3d.init(c_arr[keep_u][0], c_arr[keep_u][1], c_arr[keep_u][2]);
+                        const max_dev = if (edge_len <= 0.025) edge_len + 1e-6 else @min(0.025, @max(4.0e-3, 0.25 * edge_len));
+                        for (vt_list) |vti| {
+                            if (!tri_list[vti].isAlive() or vti == skip0 or vti == skip1) continue;
+                            const vt = tri_list[vti];
+                            const op0 = Vec3d.init(c_arr[vt.v[0]][0], c_arr[vt.v[0]][1], c_arr[vt.v[0]][2]);
+                            const op1 = Vec3d.init(c_arr[vt.v[1]][0], c_arr[vt.v[1]][1], c_arr[vt.v[1]][2]);
+                            const op2 = Vec3d.init(c_arr[vt.v[2]][0], c_arr[vt.v[2]][1], c_arr[vt.v[2]][2]);
+                            const nv0 = if (vt.v[0] == drop_v) keep_u else vt.v[0];
+                            const nv1 = if (vt.v[1] == drop_v) keep_u else vt.v[1];
+                            const nv2 = if (vt.v[2] == drop_v) keep_u else vt.v[2];
+                            if (nv0 == nv1 or nv1 == nv2 or nv2 == nv0) return false;
+                            const np0 = Vec3d.init(c_arr[nv0][0], c_arr[nv0][1], c_arr[nv0][2]);
+                            const np1 = Vec3d.init(c_arr[nv1][0], c_arr[nv1][1], c_arr[nv1][2]);
+                            const np2 = Vec3d.init(c_arr[nv2][0], c_arr[nv2][1], c_arr[nv2][2]);
+
+                            // Quantized 1e-5 coordinate safety guard (matches cli_main/checker welding grid).
+                            // Only reject when a previously non-degenerate neighbor would become quantized/f32 degenerate
+                            // so pairs of already-degenerate 0 mm triangles never deadlock.
+                            const isQuantOrF32Degen = struct {
+                                fn check(a: Vec3d, b: Vec3d, c: Vec3d) bool {
+                                    const ax: i64 = @intFromFloat(@round(a.x * 1e5));
+                                    const ay: i64 = @intFromFloat(@round(a.y * 1e5));
+                                    const az: i64 = @intFromFloat(@round(a.z * 1e5));
+                                    const bx: i64 = @intFromFloat(@round(b.x * 1e5));
+                                    const by: i64 = @intFromFloat(@round(b.y * 1e5));
+                                    const bz: i64 = @intFromFloat(@round(b.z * 1e5));
+                                    const cx: i64 = @intFromFloat(@round(c.x * 1e5));
+                                    const cy: i64 = @intFromFloat(@round(c.y * 1e5));
+                                    const cz: i64 = @intFromFloat(@round(c.z * 1e5));
+                                    if ((ax == bx and ay == by and az == bz) or
+                                        (bx == cx and by == cy and bz == cz) or
+                                        (cx == ax and cy == ay and cz == az)) return true;
+                                    const fa = Vec3d.init(@as(f32, @floatCast(a.x)), @as(f32, @floatCast(a.y)), @as(f32, @floatCast(a.z)));
+                                    const fb = Vec3d.init(@as(f32, @floatCast(b.x)), @as(f32, @floatCast(b.y)), @as(f32, @floatCast(b.z)));
+                                    const fc = Vec3d.init(@as(f32, @floatCast(c.x)), @as(f32, @floatCast(c.y)), @as(f32, @floatCast(c.z)));
+                                    return fb.sub(fa).cross(fc.sub(fa)).length() < 1e-11;
+                                }
+                            }.check;
+                            const old_degen = isQuantOrF32Degen(op0, op1, op2);
+                            const new_degen = isQuantOrF32Degen(np0, np1, np2);
+                            if (!old_degen and new_degen) return false;
+
+                            const n_old = op1.sub(op0).cross(op2.sub(op0));
+                            const n_new = np1.sub(np0).cross(np2.sub(np0));
+                            const lo = n_old.length();
+                            const ln = n_new.length();
+                            switch (c_mode) {
+                                .exact_planar => {
+                                    if (lo < 1e-11 or ln < 1e-11) return false;
+                                    if (n_old.dot(n_new) < 0.99999 * lo * ln) return false;
+                                    if (@abs(p_keep.sub(op0).dot(n_old)) > 1e-7 * lo) return false;
+                                },
+                                .needle => {
+                                    if (ln < 1e-12) return false;
+                                    if (lo >= 1e-11) {
+                                        if (n_old.dot(n_new) <= 0.70 * lo * ln) return false;
+                                        if (@abs(p_keep.sub(op0).dot(n_old)) > max_dev * lo) return false;
+                                        const ar_o = surface_brep.triAspectRatio(op0, op1, op2);
+                                        const ar_n = surface_brep.triAspectRatio(np0, np1, np2);
+                                        if (ar_n > @max(ar_o * 1.02, 18.0) and !(ar_n < 0.5 * needle_ar)) return false;
+                                    }
+                                },
+                                .micro_or_degen => {
+                                    if (lo >= 1e-11) {
+                                        const dot_min: f64 = if (edge_len <= 3.0e-5) 0.05 else 0.25;
+                                        if (ln < 1e-12 or n_old.dot(n_new) <= dot_min * lo * ln) return false;
+                                    }
+                                },
+                            }
+                        }
+                        return true;
+                    }
+                }.check;
+
+                const edge_len = @sqrt(best_len_sq);
+                var keep_u = u;
+                var drop_v = v;
+                var drop_list = list_v;
+                if (!canCollapseDir(keep_u, drop_v, tris.items, list_v, coords, seam_vert_flags, t_uv[0], t_uv[1], mode, edge_len, ar)) {
+                    if (canCollapseDir(v, u, tris.items, list_u, coords, seam_vert_flags, t_uv[0], t_uv[1], mode, edge_len, ar)) {
+                        keep_u = v;
+                        drop_v = u;
+                        drop_list = list_u;
+                    } else {
+                        continue;
+                    }
+                }
+
+                // Commit collapse drop_v -> keep_u and lock entire 1-ring of both endpoints for this pass
+                tris.items[t_uv[0]].setAlive(false);
+                tris.items[t_uv[1]].setAlive(false);
+                for (drop_list) |vti| {
+                    if (!tris.items[vti].isAlive()) continue;
+                    for (&tris.items[vti].v) |*vx| {
+                        if (vx.* == drop_v) vx.* = keep_u;
+                    }
+                }
+                vert_locked[u] = true;
+                vert_locked[v] = true;
+                for (nbr_u.items) |w| vert_locked[w] = true;
+                for (nbr_v.items) |w| vert_locked[w] = true;
+                collapsed_any = true;
+            }
+            if (!collapsed_any) break;
+        }
+        }
+        try eliminateZeroAreaBridges(alloc, coords, tris);
+        try flipCoplanarSlivers(alloc, coords, tris.items, seam_vert_flags);
+    }
+    if (allow_needle_collapse) {
+        try cancelQuantizedOppositeTwins(alloc, coords, tris);
+    }
+}
+
+/// Cancels pairs of alive triangles that map to the exact same 1e-5 mm quantized vertex triplet
+/// with opposite winding parity (e.g. sub-micron `abs_smooth` fins separated by ~80 nm in f64
+/// that snap to zero-volume opposite-twin flaps when quantized to STL / checker / a3drlib).
+/// Uses a compact sorted (hash64, ti, parity) slice (16 B/tri) instead of a 72 B-key HashMap
+/// so large CSG assemblies stay well within WASM linear memory budgets.
+fn cancelQuantizedOppositeTwins(
+    alloc: std.mem.Allocator,
+    coords: [][3]f64,
+    tris: *std.ArrayList(ArrangedTri),
+) !void {
+    const QPt = struct { x: i64, y: i64, z: i64 };
+    const helpers = struct {
+        fn quant(c: [3]f64) QPt {
+            return .{
+                .x = @intFromFloat(@round(c[0] * 1e5)),
+                .y = @intFromFloat(@round(c[1] * 1e5)),
+                .z = @intFromFloat(@round(c[2] * 1e5)),
+            };
+        }
+        fn less(a: QPt, b: QPt) bool {
+            if (a.x != b.x) return a.x < b.x;
+            if (a.y != b.y) return a.y < b.y;
+            return a.z < b.z;
+        }
+        fn canonicalTri(c_arr: [][3]f64, v: [3]u32) ?struct { key: [3]QPt, parity_even: bool } {
+            var q = [3]QPt{
+                quant(c_arr[v[0]]),
+                quant(c_arr[v[1]]),
+                quant(c_arr[v[2]]),
+            };
+            if (std.meta.eql(q[0], q[1]) or std.meta.eql(q[1], q[2]) or std.meta.eql(q[2], q[0])) return null;
+            var swaps: u8 = 0;
+            if (less(q[1], q[0])) {
+                std.mem.swap(QPt, &q[0], &q[1]);
+                swaps += 1;
+            }
+            if (less(q[2], q[1])) {
+                std.mem.swap(QPt, &q[1], &q[2]);
+                swaps += 1;
+            }
+            if (less(q[1], q[0])) {
+                std.mem.swap(QPt, &q[0], &q[1]);
+                swaps += 1;
+            }
+            return .{ .key = q, .parity_even = (swaps & 1) == 0 };
+        }
+        fn hashKey(key: [3]QPt) u64 {
+            return std.hash.Wyhash.hash(0, std.mem.asBytes(&key));
+        }
+    };
+
+    const Rec = struct { hash: u64, ti: u32, parity_even: bool };
+    var rec_cnt: usize = 0;
+    for (tris.items) |tr| {
+        if (!tr.isAlive()) continue;
+        if (helpers.canonicalTri(coords, tr.v) != null) rec_cnt += 1;
+    }
+    if (rec_cnt < 2) return;
+
+    const recs = alloc.alloc(Rec, rec_cnt) catch return;
+    defer alloc.free(recs);
+    var write_i: usize = 0;
+    for (tris.items, 0..) |tr, ti| {
+        if (!tr.isAlive()) continue;
+        const ct = helpers.canonicalTri(coords, tr.v) orelse continue;
+        recs[write_i] = .{
+            .hash = helpers.hashKey(ct.key),
+            .ti = @intCast(ti),
+            .parity_even = ct.parity_even,
+        };
+        write_i += 1;
+    }
+
+    std.sort.pdq(Rec, recs[0..write_i], {}, struct {
+        fn lt(_: void, a: Rec, b: Rec) bool {
+            return a.hash < b.hash;
+        }
+    }.lt);
+
+    var i: usize = 0;
+    while (i < write_i) {
+        var j = i + 1;
+        while (j < write_i and recs[j].hash == recs[i].hash) : (j += 1) {}
+        if (j - i >= 2) {
+            var a = i;
+            while (a < j) : (a += 1) {
+                const ta = recs[a].ti;
+                if (!tris.items[ta].isAlive()) continue;
+                const ca = helpers.canonicalTri(coords, tris.items[ta].v) orelse continue;
+                var b = a + 1;
+                while (b < j) : (b += 1) {
+                    const tb = recs[b].ti;
+                    if (!tris.items[tb].isAlive()) continue;
+                    if (recs[a].parity_even == recs[b].parity_even) continue;
+                    const cb = helpers.canonicalTri(coords, tris.items[tb].v) orelse continue;
+                    if (std.meta.eql(ca.key, cb.key)) {
+                        tris.items[ta].setAlive(false);
+                        tris.items[tb].setAlive(false);
+                        break;
+                    }
+                }
+            }
+        }
+        i = j;
+    }
 }
 
 pub fn booleanArrange(
@@ -3529,8 +4056,10 @@ pub fn booleanArrange(
         // 4. Optional Post-Arrangement Analytic SSI Seam Projection onto Implicit Surfaces (f_B = 0)
         try projectSeamVerticesToImplicit(work_alloc, st.coords_f64.items, kept_tris.items, other_a_h, other_b_h);
 
-        // 5. Topology-Safe 3D Link-Condition Collapse of Sub-Micron Edges & Slivers
-        try collapseSliversLinkCondition(work_alloc, st.coords_f64.items, &kept_tris, seam_vert_flags);
+        // 5. Topology-Safe 3D Link-Condition Collapse of Sub-Micron Edges & Slivers (non-fatal on WASM OOM)
+        collapseSliversLinkCondition(work_alloc, st.coords_f64.items, &kept_tris, seam_vert_flags) catch |err| {
+            if (err != error.OutOfMemory) return err;
+        };
     }
 
     // 6. Emit final watertight BRepSolid preserving sharp crease normals
@@ -3651,4 +4180,165 @@ pub fn booleanArrange(
     }
 
     return out;
+}
+
+test "mesh_boolean: curved sliver flip and needle link collapse preserve watertightness and reduce maxAR" {
+    const alloc = std.testing.allocator;
+    // Closed triangular bipyramid/wedge strip on a gentle slope containing high-AR sliver edge (1,2)
+    var coords = [_][3]f64{
+        .{ 0.0, 0.0, 0.0 },
+        .{ 1.0, 0.0, 0.01 },
+        .{ 1.0005, 0.02, 0.012 },
+        .{ 2.0, 0.0, 0.0 },
+        .{ 1.0, 2.0, 0.0 },
+        .{ 1.0, 1.0, -1.0 },
+    };
+    const raw = [_][3]u32{
+        .{ 0, 1, 2 },
+        .{ 2, 1, 3 },
+        .{ 0, 2, 4 },
+        .{ 2, 3, 4 },
+        .{ 0, 5, 1 },
+        .{ 1, 5, 3 },
+        .{ 3, 5, 4 },
+        .{ 4, 5, 0 },
+    };
+    var tris: std.ArrayList(ArrangedTri) = .empty;
+    defer tris.deinit(alloc);
+    for (raw) |tv| try tris.append(alloc, ArrangedTri.init(tv, 0, 0, false, true));
+    const seam_flags = [_]u8{ 3, 3, 3, 1, 1, 1 };
+
+    var before_max: f64 = 0.0;
+    for (tris.items) |tr| {
+        before_max = @max(before_max, surface_brep.triAspectRatio(
+            Vec3d.init(coords[tr.v[0]][0], coords[tr.v[0]][1], coords[tr.v[0]][2]),
+            Vec3d.init(coords[tr.v[1]][0], coords[tr.v[1]][1], coords[tr.v[1]][2]),
+            Vec3d.init(coords[tr.v[2]][0], coords[tr.v[2]][1], coords[tr.v[2]][2]),
+        ));
+    }
+
+    try collapseSliversLinkCondition(alloc, &coords, &tris, &seam_flags);
+
+    var after_max: f64 = 0.0;
+    var alive_cnt: usize = 0;
+    var emap = std.AutoHashMap(u64, u32).init(alloc);
+    defer emap.deinit();
+    for (tris.items) |tr| {
+        if (!tr.isAlive()) continue;
+        alive_cnt += 1;
+        after_max = @max(after_max, surface_brep.triAspectRatio(
+            Vec3d.init(coords[tr.v[0]][0], coords[tr.v[0]][1], coords[tr.v[0]][2]),
+            Vec3d.init(coords[tr.v[1]][0], coords[tr.v[1]][1], coords[tr.v[1]][2]),
+            Vec3d.init(coords[tr.v[2]][0], coords[tr.v[2]][1], coords[tr.v[2]][2]),
+        ));
+        inline for (0..3) |ei| {
+            const ek = makeEdgeKey(tr.v[ei], tr.v[(ei + 1) % 3]);
+            const gop = try emap.getOrPut(ek);
+            if (!gop.found_existing) gop.value_ptr.* = 0;
+            gop.value_ptr.* += 1;
+        }
+    }
+    try std.testing.expect(alive_cnt >= 4);
+    try std.testing.expect(after_max < before_max);
+    var eit = emap.valueIterator();
+    while (eit.next()) |cnt| try std.testing.expectEqual(@as(u32, 2), cnt.*);
+}
+
+test "mesh_boolean: collapseSliversLinkCondition rejects valence-3 and Lk_1 pinch collapse keeping nmE=0" {
+    const alloc = std.testing.allocator;
+    // Closed triangular bipyramid where top cap (0, 1, 2) has a short needle edge (1, 2)
+    // and vertices opp0=0, opp1=3 already share triangle (0, 3, 4) vs (1, 2) sharing 0,3 AND 4?
+    // Even simpler: tetrahedron-like pinch / 5-vertex double bipyramid with micro-edge (1, 2) where
+    // {0, 3} are opp0, opp1 AND face (0, 3, 1) exists on the other side?
+    // Construct a 6-vertex manifold mesh where (1, 2) has opp0=0, opp1=3, and BOTH {1,0,3} and {2,0,3} are prevented,
+    // plus a valence-3 vertex `3` adjacent to micro-edge (3, 0):
+    var coords = [_][3]f64{
+        .{ 0.0, 0.0, 0.0 }, // 0
+        .{ 1.0, 0.0, 0.0 }, // 1
+        .{ 1.0002, 0.0001, 0.0 }, // 2 (micro edge 1-2 AND triangle (0,3) test)
+        .{ 0.5, 1.0, 0.0 }, // 3 (valence-3 apex over (0, 1, 4)? Let's use 4 vertices around 1-2)
+        .{ 0.5, 0.2, 1.0 }, // 4
+        .{ 0.5, 0.2, -1.0 }, // 5
+    };
+    // Make vertex 1 have valence 3 if possible, and create a 3-cycle {1, 2, 0} + {1, 2, 3} + {1, 0, 3}?
+    // Wait: a closed 2-manifold containing triangles (1,2,0), (2,1,3), (1,0,3), (2,3,0) IS a tetrahedron!
+    // Every edge in a tetrahedron has Lk_1(u) \cap Lk_1(v) = edge {opp0, opp1}, so collapsing any edge would create nmE > 0!
+    // Verify with a tetrahedron with one sub-micron edge (1, 2): collapse MUST be rejected and nmE must stay 0!
+    coords[0] = .{ 0.0, 0.0, 0.0 };
+    coords[1] = .{ 1.0, 0.0, 0.0 };
+    coords[2] = .{ 1.0001, 0.0, 0.0001 };
+    coords[3] = .{ 0.5, 1.0, 0.5 };
+    const tet = [_][3]u32{
+        .{ 0, 1, 2 },
+        .{ 2, 1, 3 },
+        .{ 1, 0, 3 },
+        .{ 0, 2, 3 },
+    };
+    var tris: std.ArrayList(ArrangedTri) = .empty;
+    defer tris.deinit(alloc);
+    for (tet) |tv| try tris.append(alloc, ArrangedTri.init(tv, 0, 0, false, true));
+    const seam_flags = [_]u8{ 3, 3, 3, 3, 1, 1 };
+
+    try collapseSliversLinkCondition(alloc, &coords, &tris, &seam_flags);
+
+    var emap = std.AutoHashMap(u64, u32).init(alloc);
+    defer emap.deinit();
+    var alive_cnt: usize = 0;
+    for (tris.items) |tr| {
+        if (!tr.isAlive()) continue;
+        alive_cnt += 1;
+        inline for (0..3) |ei| {
+            const ek = makeEdgeKey(tr.v[ei], tr.v[(ei + 1) % 3]);
+            const gop = try emap.getOrPut(ek);
+            if (!gop.found_existing) gop.value_ptr.* = 0;
+            gop.value_ptr.* += 1;
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 4), alive_cnt);
+    var eit = emap.valueIterator();
+    while (eit.next()) |cnt| try std.testing.expectEqual(@as(u32, 2), cnt.*);
+}
+
+test "mesh_boolean: cancelQuantizedOppositeTwins removes sub-micron abs_smooth opposite-twin fin restoring nmE=0" {
+    const alloc = std.testing.allocator;
+    // Closed 4-tri tetrahedron (0,1,2,3) plus a 2-tri opposite-winding fin hanging off edge (0,1)
+    // with distinct vertex IDs 4 and 5 separated by 83 nm along Z (snapping together at 1e-5 mm quantization).
+    var coords = [_][3]f64{
+        .{ 0.0, 0.0, 14.0 }, // 0
+        .{ 1.0, 0.0, 14.0 }, // 1
+        .{ 0.5, 1.0, 14.0 }, // 2
+        .{ 0.5, 0.3, 15.0 }, // 3
+        .{ 0.5, 0.5, 14.0 }, // 4 (C_0)
+        .{ 0.5, 0.5, 13.999999917 }, // 5 (C_1: 83 nm offset)
+    };
+    const raw = [_][3]u32{
+        .{ 0, 1, 2 },
+        .{ 2, 1, 3 },
+        .{ 1, 0, 3 },
+        .{ 0, 2, 3 },
+        .{ 1, 0, 4 }, // fin tri A (opposite winding)
+        .{ 0, 1, 5 }, // fin tri B (matches quantized triplet of A with opposite parity)
+    };
+    var tris: std.ArrayList(ArrangedTri) = .empty;
+    defer tris.deinit(alloc);
+    for (raw) |tv| try tris.append(alloc, ArrangedTri.init(tv, 0, 0, false, true));
+
+    try cancelQuantizedOppositeTwins(alloc, &coords, &tris);
+
+    var alive_cnt: usize = 0;
+    var emap = std.AutoHashMap(u64, u32).init(alloc);
+    defer emap.deinit();
+    for (tris.items) |tr| {
+        if (!tr.isAlive()) continue;
+        alive_cnt += 1;
+        inline for (0..3) |ei| {
+            const ek = makeEdgeKey(tr.v[ei], tr.v[(ei + 1) % 3]);
+            const gop = try emap.getOrPut(ek);
+            if (!gop.found_existing) gop.value_ptr.* = 0;
+            gop.value_ptr.* += 1;
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 4), alive_cnt);
+    var eit = emap.valueIterator();
+    while (eit.next()) |cnt| try std.testing.expectEqual(@as(u32, 2), cnt.*);
 }

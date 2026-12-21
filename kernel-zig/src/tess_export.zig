@@ -108,7 +108,7 @@ pub fn getSolidMesh(solid_h: u64) ?*const BRepSolid {
 pub fn cleanMeshSlivers(solid: *BRepSolid) void {
     if (!config.sliver_cleanup_enabled or config.sliver_cleanup_passes == 0) return;
     const tri_count = solid.indices.items.len / 3;
-    if (tri_count < 2 or solid.vertices.items.len < 4) return;
+    if (tri_count < 2 or tri_count > 120_000 or solid.vertices.items.len < 4) return;
 
     const alloc = solid.allocator;
     const EdgeAdj = struct {
@@ -122,18 +122,48 @@ pub fn cleanMeshSlivers(solid: *BRepSolid) void {
     var edge_adj = std.AutoHashMap(u64, EdgeAdj).init(alloc);
     defer edge_adj.deinit();
 
+    // Build canonical 1e-5 mm quantized position IDs so sliver flips never collide with
+    // existing edges living on different normal-split vertex IDs at identical 3D positions.
+    const QPt = struct { x: i64, y: i64, z: i64 };
+    const v_count = solid.vertices.items.len;
+    const canon_vid = alloc.alloc(u32, v_count) catch return;
+    defer alloc.free(canon_vid);
+    var qmap = std.AutoHashMap(QPt, u32).init(alloc);
+    defer qmap.deinit();
+    qmap.ensureTotalCapacity(@intCast(@min(v_count, 200_000))) catch return;
+    var next_canon: u32 = 0;
+    for (solid.vertices.items, 0..) |vp, vi| {
+        const qk = QPt{
+            .x = @intFromFloat(@round(vp.x * 1e5)),
+            .y = @intFromFloat(@round(vp.y * 1e5)),
+            .z = @intFromFloat(@round(vp.z * 1e5)),
+        };
+        const gop = qmap.getOrPut(qk) catch return;
+        if (!gop.found_existing) {
+            gop.value_ptr.* = next_canon;
+            next_canon += 1;
+        }
+        canon_vid[vi] = gop.value_ptr.*;
+    }
+
+    var pos_edges = std.AutoHashMap(u64, void).init(alloc);
+    defer pos_edges.deinit();
+
     const is_implicit = (solid.feature_hash == ((@as(u64, solid.solid_id) << 32) | 1)) and (tri_count >= 16);
 
     var any_mutated = false;
     for (0..config.sliver_cleanup_passes) |_| {
         edge_adj.clearRetainingCapacity();
+        pos_edges.clearRetainingCapacity();
         for (0..tri_count) |t| {
             const idx0 = solid.indices.items[t * 3 + 0];
             const idx1 = solid.indices.items[t * 3 + 1];
             const idx2 = solid.indices.items[t * 3 + 2];
             const tri = [3]u32{ idx0, idx1, idx2 };
             for (0..3) |ei| {
-                const ek = surface_brep.makeEdgeKey(tri[ei], tri[(ei + 1) % 3]);
+                const a_i = tri[ei];
+                const b_i = tri[(ei + 1) % 3];
+                const ek = surface_brep.makeEdgeKey(a_i, b_i);
                 if (edge_adj.getPtr(ek)) |adj| {
                     if (adj.count == 1) {
                         adj.t1 = t;
@@ -142,6 +172,11 @@ pub fn cleanMeshSlivers(solid: *BRepSolid) void {
                     adj.count +|= 1;
                 } else {
                     edge_adj.put(ek, .{ .t0 = t, .e0 = @intCast(ei) }) catch return;
+                }
+                const c0 = canon_vid[a_i];
+                const c1 = canon_vid[b_i];
+                if (c0 != c1) {
+                    pos_edges.put(surface_brep.makeEdgeKey(c0, c1), {}) catch return;
                 }
             }
         }
@@ -184,6 +219,11 @@ pub fn cleanMeshSlivers(solid: *BRepSolid) void {
 
             const new_ek = surface_brep.makeEdgeKey(opp0, opp1);
             if (edge_adj.contains(new_ek)) continue;
+            const ca = canon_vid[opp0];
+            const cb = canon_vid[opp1];
+            if (ca == cb) continue;
+            const new_pos_ek = surface_brep.makeEdgeKey(ca, cb);
+            if (pos_edges.contains(new_pos_ek)) continue;
 
             const pu = solid.vertices.items[u];
             const pv = solid.vertices.items[v];
@@ -236,6 +276,7 @@ pub fn cleanMeshSlivers(solid: *BRepSolid) void {
                 tri_locked[adj.t0] = true;
                 tri_locked[adj.t1] = true;
                 edge_adj.put(new_ek, .{ .t0 = adj.t0, .e0 = 0, .t1 = adj.t1, .e1 = 0, .count = 2 }) catch return;
+                pos_edges.put(new_pos_ek, {}) catch return;
                 flipped_any = true;
                 any_mutated = true;
             }
@@ -2528,27 +2569,35 @@ pub fn solid_export_step(solid_h: u64, out_buf: *std.ArrayList(u8)) u32 {
 
 fn storeStlOutput(out_items: []const u8) u32 {
     const full_len = out_items.len;
-    export_stl_len = full_len;
     if (full_len <= STL_MAX_SCRATCH_BYTES) {
         export_stl_is_heap = false;
         const scratch = memory_map.getMemorySlice(STL_EXPORT_OFFSET, full_len);
         @memcpy(scratch, out_items);
     } else {
-        export_stl_is_heap = true;
-        const prefix_s = memory_map.getMemorySlice(STL_EXPORT_OFFSET, STL_MAX_SCRATCH_BYTES);
-        @memcpy(prefix_s, out_items[0..STL_MAX_SCRATCH_BYTES]);
-
         const needed = full_len + 16;
         if (dynamic_stl_buf) |existing| {
             if (existing.len < needed) {
                 memory.persistent_allocator.free(existing);
-                dynamic_stl_buf = memory.persistent_allocator.alignedAlloc(u8, .@"8", needed) catch return 0;
+                dynamic_stl_buf = null;
+                dynamic_stl_buf = memory.persistent_allocator.alignedAlloc(u8, .@"8", needed) catch {
+                    export_stl_is_heap = false;
+                    export_stl_len = 0;
+                    return 0;
+                };
             }
         } else {
-            dynamic_stl_buf = memory.persistent_allocator.alignedAlloc(u8, .@"8", needed) catch return 0;
+            dynamic_stl_buf = memory.persistent_allocator.alignedAlloc(u8, .@"8", needed) catch {
+                export_stl_is_heap = false;
+                export_stl_len = 0;
+                return 0;
+            };
         }
+        export_stl_is_heap = true;
+        const prefix_s = memory_map.getMemorySlice(STL_EXPORT_OFFSET, STL_MAX_SCRATCH_BYTES);
+        @memcpy(prefix_s, out_items[0..STL_MAX_SCRATCH_BYTES]);
         @memcpy(dynamic_stl_buf.?[0..full_len], out_items);
     }
+    export_stl_len = full_len;
     return @intCast(full_len);
 }
 
@@ -2573,16 +2622,44 @@ pub fn solid_export_stl(solid_h: u64, binary: bool, out_buf: *std.ArrayList(u8))
     if (tri_count == 0) return 0;
 
     if (binary) {
+        // Release any prior ASCII buffer capacity before allocating/reusing the single binary destination
+        out_buf.clearAndFree(alloc);
+
         // Standard Binary STL: 80-byte header + u32 tri_count + 50 * tri_count bytes
         const total_size = 84 + tri_count * 50;
-        out_buf.resize(alloc, total_size) catch return 0;
+        var dest: []u8 = undefined;
+        if (total_size <= STL_MAX_SCRATCH_BYTES) {
+            export_stl_is_heap = false;
+            dest = memory_map.getMemorySlice(STL_EXPORT_OFFSET, total_size);
+        } else {
+            const needed = total_size + 16;
+            if (dynamic_stl_buf) |existing| {
+                if (existing.len < needed) {
+                    memory.persistent_allocator.free(existing);
+                    dynamic_stl_buf = null;
+                    dynamic_stl_buf = memory.persistent_allocator.alignedAlloc(u8, .@"8", needed) catch {
+                        export_stl_is_heap = false;
+                        export_stl_len = 0;
+                        return 0;
+                    };
+                }
+            } else {
+                dynamic_stl_buf = memory.persistent_allocator.alignedAlloc(u8, .@"8", needed) catch {
+                    export_stl_is_heap = false;
+                    export_stl_len = 0;
+                    return 0;
+                };
+            }
+            export_stl_is_heap = true;
+            dest = dynamic_stl_buf.?[0..total_size];
+        }
 
         var header = std.mem.zeroes([80]u8);
         const msg = "OpenCAD Watertight Binary STL Export (Pure-Math Kernel)";
         @memcpy(header[0..msg.len], msg);
-        @memcpy(out_buf.items[0..80], &header);
+        @memcpy(dest[0..80], &header);
 
-        std.mem.writeInt(u32, out_buf.items[80..][0..4], @intCast(tri_count), .little);
+        std.mem.writeInt(u32, dest[80..][0..4], @intCast(tri_count), .little);
 
         var cur: usize = 84;
         const writeBinTri = struct {
@@ -2606,7 +2683,7 @@ pub fn solid_export_stl(solid_h: u64, binary: bool, out_buf: *std.ArrayList(u8))
             const idx0 = mesh.indices.items[t * 3];
             const idx1 = mesh.indices.items[t * 3 + 1];
             const idx2 = mesh.indices.items[t * 3 + 2];
-            writeBinTri(out_buf.items, &cur, mesh.vertices.items[idx0], mesh.vertices.items[idx1], mesh.vertices.items[idx2]);
+            writeBinTri(dest, &cur, mesh.vertices.items[idx0], mesh.vertices.items[idx1], mesh.vertices.items[idx2]);
         }
         if (include_pack) {
             for (pack_opt.?.templates.items) |tpl| {
@@ -2625,11 +2702,17 @@ pub fn solid_export_stl(solid_h: u64, binary: bool, out_buf: *std.ArrayList(u8))
                         const p0 = (if (use_f64) Vec3d.init(tpl.positions_f64[a * 3 + 0], tpl.positions_f64[a * 3 + 1], tpl.positions_f64[a * 3 + 2]) else Vec3d.init(tpl.positions[a * 3 + 0], tpl.positions[a * 3 + 1], tpl.positions[a * 3 + 2])).add(shift);
                         const p1 = (if (use_f64) Vec3d.init(tpl.positions_f64[b * 3 + 0], tpl.positions_f64[b * 3 + 1], tpl.positions_f64[b * 3 + 2]) else Vec3d.init(tpl.positions[b * 3 + 0], tpl.positions[b * 3 + 1], tpl.positions[b * 3 + 2])).add(shift);
                         const p2 = (if (use_f64) Vec3d.init(tpl.positions_f64[c * 3 + 0], tpl.positions_f64[c * 3 + 1], tpl.positions_f64[c * 3 + 2]) else Vec3d.init(tpl.positions[c * 3 + 0], tpl.positions[c * 3 + 1], tpl.positions[c * 3 + 2])).add(shift);
-                        writeBinTri(out_buf.items, &cur, p0, p1, p2);
+                        writeBinTri(dest, &cur, p0, p1, p2);
                     }
                 }
             }
         }
+        if (total_size > STL_MAX_SCRATCH_BYTES) {
+            const prefix_s = memory_map.getMemorySlice(STL_EXPORT_OFFSET, STL_MAX_SCRATCH_BYTES);
+            @memcpy(prefix_s, dest[0..STL_MAX_SCRATCH_BYTES]);
+        }
+        export_stl_len = total_size;
+        return @intCast(total_size);
     } else {
         // Standard ASCII STL
         out_buf.appendSlice(alloc, "solid OpenCAD_Model\n") catch return 0;
@@ -2938,4 +3021,37 @@ test "Analytic STEP AP214 emission for CONICAL_SURFACE, SPHERICAL_SURFACE, and T
         try std.testing.expect(std.mem.indexOf(u8, step_buf.items, "TOROIDAL_SURFACE(") != null);
         try std.testing.expect(std.mem.indexOf(u8, step_buf.items, "CIRCLE(") != null);
     }
+}
+
+test "cleanMeshSlivers prevents flipping onto an existing edge on a different normal-split vertex ID" {
+    const alloc = std.testing.allocator;
+    var solid = BRepSolid.init(alloc, 9301);
+    defer solid.deinit();
+
+    // Flat diamond (0, 1, 2) + (1, 0, 3) with very thin shared edge (0, 1) -> normally flips to (2, 3)
+    try solid.vertices.append(alloc, Vec3d.init(-1.0, 0.0, 0.0)); // 0 (u)
+    try solid.vertices.append(alloc, Vec3d.init(1.0, 0.0, 0.0)); // 1 (v)
+    try solid.vertices.append(alloc, Vec3d.init(0.0, 0.05, 0.0)); // 2 (opp0)
+    try solid.vertices.append(alloc, Vec3d.init(0.0, -0.05, 0.0)); // 3 (opp1)
+    // Duplicate normal-split vertices at identical 3D positions to (2, 3), forming an existing vertical edge (4, 5)
+    try solid.vertices.append(alloc, Vec3d.init(0.0, 0.05, 0.0)); // 4 == pos(2)
+    try solid.vertices.append(alloc, Vec3d.init(0.0, -0.05, 0.0)); // 5 == pos(3)
+    try solid.vertices.append(alloc, Vec3d.init(0.0, 0.0, 1.0)); // 6
+    const n_up = Vec3d.init(0, 0, 1);
+    for (0..7) |_| try solid.normals.append(alloc, n_up);
+
+    const tid = surface_brep.makeTopoId(9301, surface_brep.SUBSHAPE_FACE, 1);
+    try solid.addTriangle(0, 1, 2, tid, .{});
+    try solid.addTriangle(1, 0, 3, tid, .{});
+    try solid.addTriangle(4, 5, 6, tid, .{});
+
+    cleanMeshSlivers(&solid);
+
+    // Must NOT flip (0, 1) onto (2, 3) because canonical position edge (pos(2), pos(3)) already exists via (4, 5)
+    try std.testing.expectEqual(@as(u32, 0), solid.indices.items[0]);
+    try std.testing.expectEqual(@as(u32, 1), solid.indices.items[1]);
+    try std.testing.expectEqual(@as(u32, 2), solid.indices.items[2]);
+    try std.testing.expectEqual(@as(u32, 1), solid.indices.items[3]);
+    try std.testing.expectEqual(@as(u32, 0), solid.indices.items[4]);
+    try std.testing.expectEqual(@as(u32, 3), solid.indices.items[5]);
 }
