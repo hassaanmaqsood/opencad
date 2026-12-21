@@ -208,6 +208,40 @@ cad_status_t cad_kernel_init_json(const char* json_ptr, uint32_t json_len);
 cad_status_t cad_kernel_get_effective_config(uint32_t* out_ptr, uint32_t* out_len);
 
 /**
+ * @brief Render a 2D engineering cross-section (ANSI31 hatch + contour) to PNG/PPM/BMP.
+ * format_id: 0 = PPM, 1 = BMP, 2 = PNG. Output retrieved via get_render_ptr/get_render_len.
+ */
+uint32_t section_render_active_image(
+    double ox, double oy, double oz,
+    double nx, double ny, double nz,
+    double hatch_spacing, double hatch_angle_deg,
+    uint32_t include_bg,
+    uint32_t width, uint32_t height, uint32_t format_id
+);
+
+/**
+ * @brief Render a 3D cutaway image clipped by half-space (origin, normal) with hatched cut cap.
+ */
+uint32_t hlr_render_active_cutaway_image(
+    double dx, double dy, double dz,
+    double ux, double uy, double uz,
+    double ox, double oy, double oz,
+    double nx, double ny, double nz,
+    double hatch_spacing, double hatch_angle_deg,
+    uint32_t width, uint32_t height, uint32_t format_id,
+    uint32_t edge_mask, uint32_t flags
+);
+
+/**
+ * @brief Deterministically repair malformed CDML XML or CDML-C source.
+ * Returns byte length of repaired buffer accessible via get_autofix_ptr/get_autofix_len.
+ */
+size_t cdml_autofix(const char* src_ptr, size_t src_len);
+const char* get_autofix_ptr(void);
+size_t get_autofix_len(void);
+uint32_t cdml_get_materials_json(uint32_t* out_ptr, uint32_t* out_len);
+
+/**
  * @brief Deinitialize the CAD kernel subsystem and reclaim all registry memory.
  */
 cad_status_t cad_kernel_deinit(void);

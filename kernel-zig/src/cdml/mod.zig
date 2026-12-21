@@ -1,6 +1,7 @@
 pub const types = @import("types.zig");
 pub const xml = @import("xml.zig");
 pub const compact = @import("compact.zig");
+pub const autofix = @import("autofix.zig");
 pub const evaluator = @import("evaluator.zig");
 
 pub const cdml_register_import = evaluator.cdml_register_import;
@@ -16,4 +17,5 @@ pub const cdml_get_materials_json_len = evaluator.cdml_get_materials_json_len;
 test {
     _ = xml;
     _ = compact;
+    _ = autofix;
 }

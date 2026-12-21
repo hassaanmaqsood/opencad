@@ -54,6 +54,7 @@ const CliOptions = struct {
     hatch_spacing: f64 = 2.0,
     hatch_angle: f64 = 45.0,
     include_bg: bool = true,
+    cutaway: bool = false,
     half_u: f64 = 50.0,
     half_v: f64 = 50.0,
     grid_res: u32 = 64,
@@ -166,6 +167,7 @@ fn printUsage(io: std.Io) void {
         \\  --hatch-spacing <mm>       Cross-hatch spacing (default: 2.0)
         \\  --hatch-angle <deg>        Cross-hatch angle in degrees (default: 45.0)
         \\  --no-bg                    Disable background HLR edges in section view
+        \\  --cutaway                  Render 3D half-space cutaway PNG/PPM/BMP with hatched cut cap
         \\  --half-u <mm>              SDF slice half-extent U (default: 50.0)
         \\  --half-v <mm>              SDF slice half-extent V (default: 50.0)
         \\  --res <N>                  SDF slice grid resolution (default: 64)
@@ -183,7 +185,7 @@ fn printBashCompletions(io: std.Io, out_path: ?[]const u8) !void {
         \\  prev="${COMP_WORDS[COMP_CWORD-1]}"
         \\
         \\  local cmds="eval check export render section info completions help version"
-        \\  local flags="-o --output --config --var --import --field --chord-tol --angle-tol --json --format --view --up --width --height --shaded --no-shaded --hidden --centerlines --edges --highlight-open --highlight-backfaces --plane --offset --origin --normal --hatch-spacing --hatch-angle --no-bg --half-u --half-v --res -h --help -V --version"
+        \\  local flags="-o --output --config --var --import --field --chord-tol --angle-tol --json --format --view --up --width --height --shaded --no-shaded --hidden --centerlines --edges --highlight-open --highlight-backfaces --plane --offset --origin --normal --hatch-spacing --hatch-angle --no-bg --cutaway --half-u --half-v --res -h --help -V --version"
         \\
         \\  if [[ ${COMP_CWORD} -eq 1 ]]; then
         \\    COMPREPLY=( $(compgen -W "${cmds}" -- "${cur}") )
@@ -337,6 +339,8 @@ fn parseArgs(alloc: std.mem.Allocator, raw_args: std.process.Args) !CliOptions {
             opts.hatch_angle = std.fmt.parseFloat(f64, v) catch return error.InvalidFlagValue;
         } else if (std.mem.eql(u8, arg, "--no-bg")) {
             opts.include_bg = false;
+        } else if (std.mem.eql(u8, arg, "--cutaway")) {
+            opts.cutaway = true;
         } else if (std.mem.eql(u8, arg, "--half-u")) {
             const v = it.next() orelse return error.MissingFlagValue;
             opts.half_u = std.fmt.parseFloat(f64, v) catch return error.InvalidFlagValue;
@@ -984,10 +988,63 @@ fn runSection(alloc: std.mem.Allocator, io: std.Io, opts: *const CliOptions) !u8
         origin = parseVec3(os) orelse return error.InvalidOriginVector;
     }
 
-    const fmt = opts.format orelse inferFormatFromOutput(opts.output_path) orelse "svg";
+    const fmt = opts.format orelse inferFormatFromOutput(opts.output_path) orelse (if (opts.cutaway) "png" else "svg");
     const inc_bg: u32 = if (opts.include_bg) 1 else 0;
 
-    if (std.ascii.eqlIgnoreCase(fmt, "svg")) {
+    if (std.ascii.eqlIgnoreCase(fmt, "png") or std.ascii.eqlIgnoreCase(fmt, "ppm") or std.ascii.eqlIgnoreCase(fmt, "bmp")) {
+        const fmt_id: u32 = if (std.ascii.eqlIgnoreCase(fmt, "ppm")) 0 else if (std.ascii.eqlIgnoreCase(fmt, "bmp")) 1 else 2;
+        var rc: u32 = 0;
+        if (opts.cutaway) {
+            var dir: [3]f64 = .{ 1.0, -1.0, 0.75 };
+            var up_v: [3]f64 = .{ 0.0, 0.0, 1.0 };
+            if (viewPresetId(opts.view)) |pid| {
+                const vb = switch (pid) {
+                    0 => k.HlrMod.ViewBasis.fromPreset(.front),
+                    1 => k.HlrMod.ViewBasis.fromPreset(.top),
+                    2 => k.HlrMod.ViewBasis.fromPreset(.right),
+                    else => k.HlrMod.ViewBasis.fromPreset(.iso),
+                };
+                dir = .{ vb.dir.x, vb.dir.y, vb.dir.z };
+                up_v = .{ vb.up.x, vb.up.y, vb.up.z };
+            } else if (parseVec3(opts.view)) |dv| {
+                dir = dv;
+                if (opts.up) |u| {
+                    if (parseVec3(u)) |uv| up_v = uv;
+                }
+            }
+            var flags: u32 = 0;
+            if (opts.shaded) flags |= k.HlrRaster.FLAG_SHADED;
+            if (opts.highlight_backfaces) flags |= k.HlrRaster.FLAG_HIGHLIGHT_BACKFACE;
+            const mask: u32 = opts.edge_mask orelse k.HlrMod.EDGE_ALL_PART;
+            rc = k.hlr_render_active_cutaway_image(
+                dir[0], dir[1], dir[2],
+                up_v[0], up_v[1], up_v[2],
+                origin[0], origin[1], origin[2],
+                normal[0], normal[1], normal[2],
+                opts.hatch_spacing,
+                opts.hatch_angle,
+                opts.width,
+                opts.height,
+                fmt_id,
+                mask,
+                flags,
+            );
+        } else {
+            rc = k.section_render_active_image(
+                origin[0], origin[1], origin[2],
+                normal[0], normal[1], normal[2],
+                opts.hatch_spacing,
+                opts.hatch_angle,
+                inc_bg,
+                opts.width,
+                opts.height,
+                fmt_id,
+            );
+        }
+        if (rc != 0) return error.SectionFailed;
+        const ptr = k.get_render_ptr() orelse return error.SectionFailed;
+        try writeOutputTarget(io, opts.output_path, ptr[0..k.get_render_len()]);
+    } else if (std.ascii.eqlIgnoreCase(fmt, "svg")) {
         const rc = k.section_slice_active_svg(
             origin[0],
             origin[1],

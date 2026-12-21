@@ -3,6 +3,7 @@
 
 const std = @import("std");
 const hlr = @import("mod.zig");
+const section = @import("section.zig");
 
 pub const ImageFormat = enum(u32) {
     ppm = 0,
@@ -491,6 +492,499 @@ pub fn renderToImageWithFlags(
     };
 }
 
+/// Render a 2D engineering cross-section (background HLR edges + ANSI31 cross-hatch + bold contour)
+/// purely in Zig CPU memory to PNG, BMP, or PPM.
+pub fn renderSection2DToImage(
+    allocator: std.mem.Allocator,
+    sec: *const section.SectionSliceResult,
+    req_width: u32,
+    req_height: u32,
+    format: ImageFormat,
+) ![]u8 {
+    const width: u32 = std.math.clamp(req_width, 64, 4096);
+    const height: u32 = std.math.clamp(req_height, 64, 4096);
+    const pixel_count: usize = @as(usize, width) * @as(usize, height);
+
+    const rgb = try allocator.alloc(u8, pixel_count * 3);
+    defer allocator.free(rgb);
+    @memset(rgb, 0xFF); // Crisp white engineering drafting paper
+
+    var minx: f64 = 1e300;
+    var maxx: f64 = -1e300;
+    var miny: f64 = 1e300;
+    var maxy: f64 = -1e300;
+
+    for (sec.outline.items) |s| {
+        minx = @min(minx, @min(s.u0, s.u1));
+        maxx = @max(maxx, @max(s.u0, s.u1));
+        miny = @min(miny, @min(s.v0, s.v1));
+        maxy = @max(maxy, @max(s.v0, s.v1));
+    }
+    for (sec.hatch.items) |s| {
+        minx = @min(minx, @min(s.u0, s.u1));
+        maxx = @max(maxx, @max(s.u0, s.u1));
+        miny = @min(miny, @min(s.v0, s.v1));
+        maxy = @max(maxy, @max(s.v0, s.v1));
+    }
+    for (sec.background.items) |s| {
+        minx = @min(minx, @min(s.ax, s.bx));
+        maxx = @max(maxx, @max(s.ax, s.bx));
+        miny = @min(miny, @min(s.ay, s.by));
+        maxy = @max(maxy, @max(s.ay, s.by));
+    }
+    if (!(maxx > minx) and !(maxy > miny)) {
+        minx = -10.0;
+        maxx = 10.0;
+        miny = -10.0;
+        maxy = 10.0;
+    }
+
+    const span_x = @max(1e-6, maxx - minx);
+    const span_y = @max(1e-6, maxy - miny);
+    const avail_w = @as(f64, @floatFromInt(width)) * 0.84;
+    const avail_h = @as(f64, @floatFromInt(height)) * 0.84;
+    const scale = @min(avail_w / span_x, avail_h / span_y);
+
+    const xf = RenderTransform{
+        .cx = @as(f64, @floatFromInt(width)) * 0.5,
+        .cy = @as(f64, @floatFromInt(height)) * 0.5,
+        .mid_x = 0.5 * (minx + maxx),
+        .mid_y = 0.5 * (miny + maxy),
+        .scale = scale,
+    };
+
+    const stroke_base = @max(1.0, @as(f64, @floatFromInt(@min(width, height))) / 640.0);
+
+    // 1. Background HLR edges (light technical slate)
+    for (sec.background.items) |s| {
+        const p0 = xf.toPx(s.ax, s.ay);
+        const p1 = xf.toPx(s.bx, s.by);
+        const dash: u8 = if (s.layer == .hidden) 1 else if (s.layer == .centerline) 2 else 0;
+        drawAntiAliasedSegment(rgb, width, height, p0[0], p0[1], p1[0], p1[1], 0.85 * stroke_base, 0x94, 0xA3, 0xB8, dash);
+    }
+
+    // 2. ANSI31 cross-hatch lines (technical blueprint cobalt-slate)
+    for (sec.hatch.items) |h| {
+        const p0 = xf.toPx(h.u0, h.v0);
+        const p1 = xf.toPx(h.u1, h.v1);
+        drawAntiAliasedSegment(rgb, width, height, p0[0], p0[1], p1[0], p1[1], 1.0 * stroke_base, 0x25, 0x63, 0xEB, 0);
+    }
+
+    // 3. Bold section cut contour outline
+    for (sec.outline.items) |o| {
+        const p0 = xf.toPx(o.u0, o.v0);
+        const p1 = xf.toPx(o.u1, o.v1);
+        drawAntiAliasedSegment(rgb, width, height, p0[0], p0[1], p1[0], p1[1], 2.0 * stroke_base, 0x09, 0x09, 0x0B, 0);
+    }
+
+    return switch (format) {
+        .ppm => try encodePpm(allocator, width, height, rgb),
+        .bmp => try encodeBmp(allocator, width, height, rgb),
+        .png => try encodePng(allocator, width, height, rgb),
+    };
+}
+
+fn drawDepthTestedSegment3D(
+    rgb: []u8,
+    zbuf: []f32,
+    width: u32,
+    height: u32,
+    view: hlr.ViewBasis,
+    xf: RenderTransform,
+    pa: hlr.Vec3,
+    pb: hlr.Vec3,
+    thickness: f64,
+    cr: u8,
+    cg: u8,
+    cb: u8,
+    z_bias: f32,
+) void {
+    const s0 = xf.toPx(pa.dot(view.right), pa.dot(view.up));
+    const s1 = xf.toPx(pb.dot(view.right), pb.dot(view.up));
+    const z0: f32 = @floatCast(-pa.dot(view.dir));
+    const z1: f32 = @floatCast(-pb.dot(view.dir));
+
+    const dx = s1[0] - s0[0];
+    const dy = s1[1] - s0[1];
+    const len_sq = dx * dx + dy * dy;
+    if (!(len_sq > 1e-9)) return;
+    const half_w = @max(0.35, thickness * 0.5);
+    const pad = half_w + 1.0;
+
+    const min_x: i32 = @max(0, @as(i32, @intFromFloat(@floor(@min(s0[0], s1[0]) - pad))));
+    const max_x: i32 = @min(@as(i32, @intCast(width)) - 1, @as(i32, @intFromFloat(@ceil(@max(s0[0], s1[0]) + pad))));
+    const min_y: i32 = @max(0, @as(i32, @intFromFloat(@floor(@min(s0[1], s1[1]) - pad))));
+    const max_y: i32 = @min(@as(i32, @intCast(height)) - 1, @as(i32, @intFromFloat(@ceil(@max(s0[1], s1[1]) + pad))));
+
+    const inv_len_sq = 1.0 / len_sq;
+    var py = min_y;
+    while (py <= max_y) : (py += 1) {
+        const cy = @as(f64, @floatFromInt(py)) + 0.5;
+        var px = min_x;
+        while (px <= max_x) : (px += 1) {
+            const cx = @as(f64, @floatFromInt(px)) + 0.5;
+            const raw_t = ((cx - s0[0]) * dx + (cy - s0[1]) * dy) * inv_len_sq;
+            const t = std.math.clamp(raw_t, 0.0, 1.0);
+            const proj_x = s0[0] + t * dx;
+            const proj_y = s0[1] + t * dy;
+            const dist = @sqrt((cx - proj_x) * (cx - proj_x) + (cy - proj_y) * (cy - proj_y));
+            const cov = std.math.clamp((half_w + 0.5) - dist, 0.0, 1.0);
+            if (!(cov > 0.01)) continue;
+
+            const z = z0 + @as(f32, @floatCast(t)) * (z1 - z0) - z_bias;
+            const pidx = @as(usize, @intCast(py)) * @as(usize, width) + @as(usize, @intCast(px));
+            if (z <= zbuf[pidx]) {
+                blendPixel(rgb, width, height, px, py, cr, cg, cb, cov);
+            }
+        }
+    }
+}
+
+fn rasterizeShadedMeshClipped(
+    rgb: []u8,
+    zbuf: []f32,
+    width: u32,
+    height: u32,
+    mesh: *const hlr.PartEdgeMesh,
+    view: hlr.ViewBasis,
+    xf: RenderTransform,
+    clip_origin: hlr.Vec3,
+    clip_normal: hlr.Vec3,
+    shaded_fill: bool,
+    highlight_backface: bool,
+) void {
+    const w_i: i32 = @intCast(width);
+    const h_i: i32 = @intCast(height);
+
+    const lx = 0.42;
+    const ly = 0.74;
+    const lz = 0.52;
+
+    for (mesh.tris.items, 0..) |tri, ti| {
+        const v0 = mesh.verts.items[tri.i0];
+        const v1 = mesh.verts.items[tri.i1];
+        const v2 = mesh.verts.items[tri.i2];
+
+        const d0 = v0.sub(clip_origin).dot(clip_normal);
+        const d1 = v1.sub(clip_origin).dot(clip_normal);
+        const d2 = v2.sub(clip_origin).dot(clip_normal);
+        // Fast reject triangles completely in the clipped half-space (d > 0)
+        if (d0 > 1e-6 and d1 > 1e-6 and d2 > 1e-6) continue;
+
+        const s0 = xf.toPx(v0.dot(view.right), v0.dot(view.up));
+        const s1 = xf.toPx(v1.dot(view.right), v1.dot(view.up));
+        const s2 = xf.toPx(v2.dot(view.right), v2.dot(view.up));
+
+        const p0Depth: f32 = @floatCast(-v0.dot(view.dir));
+        const p1Depth: f32 = @floatCast(-v1.dot(view.dir));
+        const p2Depth: f32 = @floatCast(-v2.dot(view.dir));
+
+        const area2 = edgeFn2D(s0[0], s0[1], s1[0], s1[1], s2[0], s2[1]);
+        if (@abs(area2) < 1e-6) continue;
+        const inv_area2 = 1.0 / area2;
+
+        const n = mesh.normals.items[ti];
+        const nr = n.dot(view.right);
+        const nu = n.dot(view.up);
+        const ndir = n.dot(view.dir);
+        const is_backface = ndir < 0.0;
+        if (!shaded_fill and !(highlight_backface and is_backface)) continue;
+
+        const ncam = @abs(ndir);
+        const ndotl = @max(0.0, nr * lx + nu * ly + ncam * lz);
+        var shade_r: u8 = undefined;
+        var shade_g: u8 = undefined;
+        var shade_b: u8 = undefined;
+        if (is_backface) {
+            // Subtle warm interior cavity shading on cutaway backfaces
+            const lum = if (highlight_backface) 235.0 else (186.0 + 36.0 * (0.35 * ncam + 0.65 * ndotl));
+            shade_r = @intFromFloat(std.math.clamp(@round(lum + 10.0), 150.0, 252.0));
+            shade_g = @intFromFloat(std.math.clamp(@round(lum - 6.0), 120.0, 240.0));
+            shade_b = @intFromFloat(std.math.clamp(@round(lum - 18.0), 100.0, 232.0));
+        } else {
+            const lum = 204.0 + 42.0 * (0.35 * ncam + 0.65 * ndotl);
+            shade_r = @intFromFloat(std.math.clamp(@round(lum - 4.0), 170.0, 248.0));
+            shade_g = @intFromFloat(std.math.clamp(@round(lum - 2.0), 174.0, 250.0));
+            shade_b = @intFromFloat(std.math.clamp(@round(lum + 4.0), 182.0, 255.0));
+        }
+
+        const min_x = @max(0, @as(i32, @intFromFloat(@floor(@min(s0[0], @min(s1[0], s2[0]))))));
+        const max_x = @min(w_i - 1, @as(i32, @intFromFloat(@ceil(@max(s0[0], @max(s1[0], s2[0]))))));
+        const min_y = @max(0, @as(i32, @intFromFloat(@floor(@min(s0[1], @min(s1[1], s2[1]))))));
+        const max_y = @min(h_i - 1, @as(i32, @intFromFloat(@ceil(@max(s0[1], @max(s1[1], s2[1]))))));
+
+        var py = min_y;
+        while (py <= max_y) : (py += 1) {
+            const cy = @as(f64, @floatFromInt(py)) + 0.5;
+            var px = min_x;
+            while (px <= max_x) : (px += 1) {
+                const cx = @as(f64, @floatFromInt(px)) + 0.5;
+                const w0 = edgeFn2D(s1[0], s1[1], s2[0], s2[1], cx, cy) * inv_area2;
+                const w1 = edgeFn2D(s2[0], s2[1], s0[0], s0[1], cx, cy) * inv_area2;
+                const w2 = edgeFn2D(s0[0], s0[1], s1[0], s1[1], cx, cy) * inv_area2;
+                if (w0 >= -1e-4 and w1 >= -1e-4 and w2 >= -1e-4) {
+                    // Exact per-pixel half-space clip plane discard
+                    const d_frag = w0 * d0 + w1 * d1 + w2 * d2;
+                    if (d_frag > 1e-6) continue;
+                    const z: f32 = @as(f32, @floatCast(w0)) * p0Depth +
+                        @as(f32, @floatCast(w1)) * p1Depth +
+                        @as(f32, @floatCast(w2)) * p2Depth;
+                    const pidx = @as(usize, @intCast(py)) * @as(usize, width) + @as(usize, @intCast(px));
+                    if (z < zbuf[pidx]) {
+                        zbuf[pidx] = z;
+                        rgb[pidx * 3 + 0] = shade_r;
+                        rgb[pidx * 3 + 1] = shade_g;
+                        rgb[pidx * 3 + 2] = shade_b;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Render a 3D cutaway image with exact half-space clip plane `(clip_origin, clip_normal)`
+/// and Z-buffered hatched cut-cap polygon projected in the 3D camera frame.
+pub fn renderCutawayToImage(
+    allocator: std.mem.Allocator,
+    mesh: *const hlr.PartEdgeMesh,
+    positions: []const f32,
+    indices: []const u32,
+    view: hlr.ViewBasis,
+    clip_origin_in: [3]f64,
+    clip_normal_in: [3]f64,
+    hatch_spacing: f64,
+    hatch_angle_deg: f64,
+    req_width: u32,
+    req_height: u32,
+    format: ImageFormat,
+    edge_mask: u8,
+    flags: u32,
+) ![]u8 {
+    const shaded_fill = (flags & FLAG_SHADED) != 0;
+    const highlight_backface = (flags & FLAG_HIGHLIGHT_BACKFACE) != 0;
+    const width: u32 = std.math.clamp(req_width, 64, 4096);
+    const height: u32 = std.math.clamp(req_height, 64, 4096);
+    const pixel_count: usize = @as(usize, width) * @as(usize, height);
+
+    const rgb = try allocator.alloc(u8, pixel_count * 3);
+    defer allocator.free(rgb);
+    @memset(rgb, 0xFF);
+
+    const zbuf = try allocator.alloc(f32, pixel_count);
+    defer allocator.free(zbuf);
+    @memset(zbuf, std.math.inf(f32));
+
+    const clip_origin = hlr.Vec3{ .x = clip_origin_in[0], .y = clip_origin_in[1], .z = clip_origin_in[2] };
+    const n_raw = hlr.Vec3{ .x = clip_normal_in[0], .y = clip_normal_in[1], .z = clip_normal_in[2] };
+    const n_len = @sqrt(n_raw.x * n_raw.x + n_raw.y * n_raw.y + n_raw.z * n_raw.z);
+    const clip_normal = if (n_len > 1e-12)
+        hlr.Vec3{ .x = n_raw.x / n_len, .y = n_raw.y / n_len, .z = n_raw.z / n_len }
+    else
+        hlr.Vec3{ .x = 0.0, .y = 0.0, .z = 1.0 };
+
+    // Use unclipped mesh bounds so camera framing matches the unclipped 3D view identically
+    var minx: f64 = 1e300;
+    var maxx: f64 = -1e300;
+    var miny: f64 = 1e300;
+    var maxy: f64 = -1e300;
+    for (mesh.verts.items) |v| {
+        const px = v.dot(view.right);
+        const py = v.dot(view.up);
+        minx = @min(minx, px);
+        maxx = @max(maxx, px);
+        miny = @min(miny, py);
+        maxy = @max(maxy, py);
+    }
+    if (!(maxx > minx) and !(maxy > miny)) {
+        minx = -10.0;
+        maxx = 10.0;
+        miny = -10.0;
+        maxy = 10.0;
+    }
+
+    const span_x = @max(1e-6, maxx - minx);
+    const span_y = @max(1e-6, maxy - miny);
+    const avail_w = @as(f64, @floatFromInt(width)) * 0.84;
+    const avail_h = @as(f64, @floatFromInt(height)) * 0.84;
+    const scale = @min(avail_w / span_x, avail_h / span_y);
+
+    const xf = RenderTransform{
+        .cx = @as(f64, @floatFromInt(width)) * 0.5,
+        .cy = @as(f64, @floatFromInt(height)) * 0.5,
+        .mid_x = 0.5 * (minx + maxx),
+        .mid_y = 0.5 * (miny + maxy),
+        .scale = scale,
+    };
+
+    // 1. Rasterize clipped 3D mesh into Z-buffer
+    if (mesh.tris.items.len > 0) {
+        rasterizeShadedMeshClipped(
+            rgb,
+            zbuf,
+            width,
+            height,
+            mesh,
+            view,
+            xf,
+            clip_origin,
+            clip_normal,
+            shaded_fill or true,
+            highlight_backface,
+        );
+    }
+
+    // 2. Compute exact section cut polygon + ANSI31 hatch and project onto the cut plane in 3D
+    var sliced = try section.sliceMeshByPlane(allocator, positions, indices, clip_origin_in, .{ clip_normal.x, clip_normal.y, clip_normal.z });
+    defer sliced.outline.deinit(allocator);
+    var hatch = try section.generateClippedHatch(allocator, sliced.outline.items, hatch_spacing, hatch_angle_deg);
+    defer hatch.deinit(allocator);
+
+    const toWorldOnCutPlane = struct {
+        fn pt(b: hlr.ViewBasis, o: hlr.Vec3, u: f64, v: f64) hlr.Vec3 {
+            return .{
+                .x = o.x + u * b.right.x + v * b.up.x,
+                .y = o.y + u * b.right.y + v * b.up.y,
+                .z = o.z + u * b.right.z + v * b.up.z,
+            };
+        }
+    }.pt;
+
+    // 2a. Fill interior cut-cap pixels using even-odd test against sliced.outline on the cut plane
+    if (sliced.outline.items.len >= 3) {
+        var o_min_u: f64 = 1e300;
+        var o_max_u: f64 = -1e300;
+        var o_min_v: f64 = 1e300;
+        var o_max_v: f64 = -1e300;
+        for (sliced.outline.items) |seg| {
+            o_min_u = @min(o_min_u, @min(seg.u0, seg.u1));
+            o_max_u = @max(o_max_u, @max(seg.u0, seg.u1));
+            o_min_v = @min(o_min_v, @min(seg.v0, seg.v1));
+            o_max_v = @max(o_max_v, @max(seg.v0, seg.v1));
+        }
+
+        // Compute screen bbox of cut-cap corners
+        const corners = [4]hlr.Vec3{
+            toWorldOnCutPlane(sliced.basis, sliced.origin, o_min_u, o_min_v),
+            toWorldOnCutPlane(sliced.basis, sliced.origin, o_max_u, o_min_v),
+            toWorldOnCutPlane(sliced.basis, sliced.origin, o_max_u, o_max_v),
+            toWorldOnCutPlane(sliced.basis, sliced.origin, o_min_u, o_max_v),
+        };
+        var s_min_x: f64 = 1e300;
+        var s_max_x: f64 = -1e300;
+        var s_min_y: f64 = 1e300;
+        var s_max_y: f64 = -1e300;
+        for (corners) |c| {
+            const sp = xf.toPx(c.dot(view.right), c.dot(view.up));
+            s_min_x = @min(s_min_x, sp[0]);
+            s_max_x = @max(s_max_x, sp[0]);
+            s_min_y = @min(s_min_y, sp[1]);
+            s_max_y = @max(s_max_y, sp[1]);
+        }
+
+        // Invert orthographic ray -> cut plane intersection when view isn't edge-on to cut plane
+        const denom = view.dir.dot(clip_normal);
+        if (@abs(denom) > 1e-4) {
+            const pmin_x: i32 = @max(0, @as(i32, @intFromFloat(@floor(s_min_x - 1.0))));
+            const pmax_x: i32 = @min(@as(i32, @intCast(width)) - 1, @as(i32, @intFromFloat(@ceil(s_max_x + 1.0))));
+            const pmin_y: i32 = @max(0, @as(i32, @intFromFloat(@floor(s_min_y - 1.0))));
+            const pmax_y: i32 = @min(@as(i32, @intCast(height)) - 1, @as(i32, @intFromFloat(@ceil(s_max_y + 1.0))));
+
+            var py = pmin_y;
+            while (py <= pmax_y) : (py += 1) {
+                const vy = xf.mid_y - ((@as(f64, @floatFromInt(py)) + 0.5) - xf.cy) / xf.scale;
+                var px = pmin_x;
+                while (px <= pmax_x) : (px += 1) {
+                    const vx = xf.mid_x + ((@as(f64, @floatFromInt(px)) + 0.5) - xf.cx) / xf.scale;
+                    // Ray point p(t) = vx*right + vy*up + t*view.dir intersects (p - origin).clip_normal = 0
+                    const base_pt = hlr.Vec3{
+                        .x = vx * view.right.x + vy * view.up.x,
+                        .y = vx * view.right.y + vy * view.up.y,
+                        .z = vx * view.right.z + vy * view.up.z,
+                    };
+                    const t_hit = clip_origin.sub(base_pt).dot(clip_normal) / denom;
+                    const hit_pt = hlr.Vec3{
+                        .x = base_pt.x + t_hit * view.dir.x,
+                        .y = base_pt.y + t_hit * view.dir.y,
+                        .z = base_pt.z + t_hit * view.dir.z,
+                    };
+                    const rel = hit_pt.sub(sliced.origin);
+                    const u_p = rel.dot(sliced.basis.right);
+                    const v_p = rel.dot(sliced.basis.up);
+                    if (u_p < o_min_u - 1e-6 or u_p > o_max_u + 1e-6 or v_p < o_min_v - 1e-6 or v_p > o_max_v + 1e-6) continue;
+
+                    // Even-odd point-in-polygon test against sliced.outline
+                    var inside = false;
+                    for (sliced.outline.items) |seg| {
+                        if ((seg.v0 <= v_p and v_p < seg.v1) or (seg.v1 <= v_p and v_p < seg.v0)) {
+                            const hit_u = seg.u0 + ((v_p - seg.v0) / (seg.v1 - seg.v0)) * (seg.u1 - seg.u0);
+                            if (hit_u > u_p) inside = !inside;
+                        }
+                    }
+                    if (!inside) continue;
+
+                    const z_cap: f32 = @floatCast(-hit_pt.dot(view.dir));
+                    const pidx = @as(usize, @intCast(py)) * @as(usize, width) + @as(usize, @intCast(px));
+                    if (z_cap <= zbuf[pidx] + 1e-3) {
+                        zbuf[pidx] = z_cap;
+                        // Crisp engineering cobalt-tinted cut-cap surface
+                        rgb[pidx * 3 + 0] = 0xE2;
+                        rgb[pidx * 3 + 1] = 0xEB;
+                        rgb[pidx * 3 + 2] = 0xFA;
+                    }
+                }
+            }
+        }
+    }
+
+    const stroke_base = @max(1.0, @as(f64, @floatFromInt(@min(width, height))) / 640.0);
+    const z_bias: f32 = @floatCast(@max(1e-3, 0.002 * @max(span_x, span_y)));
+
+    // 3. Draw clipped feature edges (clipped to d <= 0 half-space)
+    const mask: u8 = if (edge_mask == 0) hlr.EDGE_ALL_PART else edge_mask;
+    for (mesh.edges.items) |e| {
+        if ((e.flags & mask) == 0) continue;
+        var va = mesh.verts.items[e.v0];
+        var vb = mesh.verts.items[e.v1];
+        const da = va.sub(clip_origin).dot(clip_normal);
+        const db = vb.sub(clip_origin).dot(clip_normal);
+        if (da > 1e-6 and db > 1e-6) continue;
+        if (da > 0.0 and db <= 0.0) {
+            const alpha = da / (da - db);
+            va = .{
+                .x = va.x + alpha * (vb.x - va.x),
+                .y = va.y + alpha * (vb.y - va.y),
+                .z = va.z + alpha * (vb.z - va.z),
+            };
+        } else if (db > 0.0 and da <= 0.0) {
+            const alpha = db / (db - da);
+            vb = .{
+                .x = vb.x + alpha * (va.x - vb.x),
+                .y = vb.y + alpha * (va.y - vb.y),
+                .z = vb.z + alpha * (va.z - vb.z),
+            };
+        }
+        drawDepthTestedSegment3D(rgb, zbuf, width, height, view, xf, va, vb, 1.2 * stroke_base, 0x18, 0x18, 0x1B, z_bias);
+    }
+
+    // 4. Draw 3D-projected ANSI31 hatch lines and bold cut-cap outline
+    for (hatch.items) |h| {
+        const pa = toWorldOnCutPlane(sliced.basis, sliced.origin, h.u0, h.v0);
+        const pb = toWorldOnCutPlane(sliced.basis, sliced.origin, h.u1, h.v1);
+        drawDepthTestedSegment3D(rgb, zbuf, width, height, view, xf, pa, pb, 1.0 * stroke_base, 0x1D, 0x4E, 0xD8, z_bias * 1.5);
+    }
+    for (sliced.outline.items) |o| {
+        const pa = toWorldOnCutPlane(sliced.basis, sliced.origin, o.u0, o.v0);
+        const pb = toWorldOnCutPlane(sliced.basis, sliced.origin, o.u1, o.v1);
+        drawDepthTestedSegment3D(rgb, zbuf, width, height, view, xf, pa, pb, 1.9 * stroke_base, 0x09, 0x09, 0x0B, z_bias * 2.0);
+    }
+
+    return switch (format) {
+        .ppm => try encodePpm(allocator, width, height, rgb),
+        .bmp => try encodeBmp(allocator, width, height, rgb),
+        .png => try encodePng(allocator, width, height, rgb),
+    };
+}
+
 test "a3drlib CPU software rasterizer encodes valid PPM, BMP, and PNG with IHDR/IDAT/IEND" {
     const alloc = std.testing.allocator;
     const pos = [_]f32{
@@ -584,4 +1078,69 @@ test "a3drlib diagnostic overlays highlight open boundaries in #E11D48 and backf
     }
     try std.testing.expect(found_crimson);
     try std.testing.expect(found_backface_tint);
+}
+
+test "a3drlib 2D section raster and 3D cutaway PNG render visible hatch and differ from unclipped 3D view" {
+    const alloc = std.testing.allocator;
+    const pos = [_]f32{
+        -10, -10, -10,  10, -10, -10,  10, 10, -10,  -10, 10, -10,
+        -10, -10,  10,  10, -10,  10,  10, 10,  10,  -10, 10,  10,
+    };
+    const idx = [_]u32{
+        0, 2, 1, 0, 3, 2,
+        4, 5, 6, 4, 6, 7,
+        0, 1, 5, 0, 5, 4,
+        2, 3, 7, 2, 7, 6,
+        1, 2, 6, 1, 6, 5,
+        3, 0, 4, 3, 4, 7,
+    };
+    var mesh = try hlr.PartEdgeMesh.buildFromTessellation(alloc, &pos, &idx, null, 25.0);
+    defer mesh.deinit();
+
+    // 1. 2D section PNG + PPM pixel verification (contour + ANSI31 blue hatch pixels)
+    var sec = try section.computeSectionSlice(alloc, &pos, &idx, .{ 0, 0, 0 }, .{ 0, 0, 1 }, 2.0, 45.0, true);
+    defer sec.deinit(alloc);
+    const sec_png = try renderSection2DToImage(alloc, &sec, 128, 128, .png);
+    defer alloc.free(sec_png);
+    try std.testing.expect(std.mem.startsWith(u8, sec_png, &[_]u8{ 0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A }));
+
+    const sec_ppm = try renderSection2DToImage(alloc, &sec, 128, 128, .ppm);
+    defer alloc.free(sec_ppm);
+    const sec_hdr = "P6\n128 128\n255\n".len;
+    var dark_contour_px: usize = 0;
+    var blue_hatch_px: usize = 0;
+    var i: usize = sec_hdr;
+    while (i + 2 < sec_ppm.len) : (i += 3) {
+        const r = sec_ppm[i];
+        const g = sec_ppm[i + 1];
+        const b = sec_ppm[i + 2];
+        if (r < 40 and g < 40 and b < 40) dark_contour_px += 1;
+        if (b > 180 and @as(u16, b) > @as(u16, r) + 40) blue_hatch_px += 1;
+    }
+    try std.testing.expect(dark_contour_px > 50);
+    try std.testing.expect(blue_hatch_px > 50);
+
+    // 2. 3D cutaway PNG + PPM vs unclipped 3D PPM from identical camera angle
+    const view = hlr.ViewBasis.fromPreset(.iso);
+    var segs = try hlr.computeHlr(alloc, &mesh, view, hlr.EDGE_ALL_PART, false);
+    defer segs.deinit(alloc);
+    const unclipped_ppm = try renderToImage(alloc, &mesh, view, segs.items, 128, 128, .ppm, true);
+    defer alloc.free(unclipped_ppm);
+
+    const cut_png = try renderCutawayToImage(alloc, &mesh, &pos, &idx, view, .{ 0, 0, 0 }, .{ 0, 0, 1 }, 2.0, 45.0, 128, 128, .png, hlr.EDGE_ALL_PART, FLAG_SHADED);
+    defer alloc.free(cut_png);
+    try std.testing.expect(std.mem.startsWith(u8, cut_png, &[_]u8{ 0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A }));
+
+    const cut_ppm = try renderCutawayToImage(alloc, &mesh, &pos, &idx, view, .{ 0, 0, 0 }, .{ 0, 0, 1 }, 2.0, 45.0, 128, 128, .ppm, hlr.EDGE_ALL_PART, FLAG_SHADED);
+    defer alloc.free(cut_ppm);
+
+    var diff_pixels: usize = 0;
+    var j: usize = sec_hdr;
+    while (j + 2 < cut_ppm.len and j + 2 < unclipped_ppm.len) : (j += 3) {
+        if (cut_ppm[j] != unclipped_ppm[j] or cut_ppm[j + 1] != unclipped_ppm[j + 1] or cut_ppm[j + 2] != unclipped_ppm[j + 2]) {
+            diff_pixels += 1;
+        }
+    }
+    // Cutaway must visibly discard half-space & render hatched cut cap
+    try std.testing.expect(diff_pixels > 500);
 }

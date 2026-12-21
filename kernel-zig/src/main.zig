@@ -79,6 +79,7 @@ var region_store: std.AutoHashMap(usize, usize) = undefined;
 var wasm_step_export_buf: std.ArrayList(u8) = .empty;
 var wasm_stl_export_buf: std.ArrayList(u8) = .empty;
 var wasm_effective_config_buf: ?[]u8 = null;
+var wasm_autofix_buf: ?[]u8 = null;
 var is_initialized: bool = false;
 var current_rollback_index: u32 = 0;
 
@@ -222,6 +223,10 @@ pub export fn cad_kernel_deinit() CadStatus {
     if (wasm_effective_config_buf) |old| {
         alloc.free(old);
         wasm_effective_config_buf = null;
+    }
+    if (wasm_autofix_buf) |old| {
+        alloc.free(old);
+        wasm_autofix_buf = null;
     }
     config.resetToCompiledDefaults();
     hlr_free_buffers();
@@ -2943,6 +2948,30 @@ pub export fn cdml_get_materials_json(out_ptr: ?*u32, out_len: ?*u32) u32 {
     return 0;
 }
 
+pub export fn cdml_autofix(src_ptr: ?[*]const u8, src_len: usize) usize {
+    const alloc = memory.getAllocator();
+    if (wasm_autofix_buf) |old| {
+        alloc.free(old);
+        wasm_autofix_buf = null;
+    }
+    if (src_ptr == null or src_len == 0) return 0;
+    const fixed = cdml.autofix.autofixCdml(alloc, src_ptr.?[0..src_len]) catch return 0;
+    wasm_autofix_buf = fixed;
+    return fixed.len;
+}
+
+pub export fn get_autofix_ptr() ?[*]const u8 {
+    if (wasm_autofix_buf) |b| {
+        if (b.len > 0) return b.ptr;
+    }
+    return null;
+}
+
+pub export fn get_autofix_len() usize {
+    if (wasm_autofix_buf) |b| return b.len;
+    return 0;
+}
+
 // ============================================================================
 // a3drlib Analytical HLR, SVG/DXF Vector Export & 3D Part-Edge Exports
 // ============================================================================
@@ -3337,6 +3366,114 @@ pub export fn section_slice_active_dxf(
     return 0;
 }
 
+pub export fn section_render_active_image(
+    ox: f64,
+    oy: f64,
+    oz: f64,
+    nx: f64,
+    ny: f64,
+    nz: f64,
+    hatch_spacing: f64,
+    hatch_angle_deg: f64,
+    include_bg: u32,
+    width: u32,
+    height: u32,
+    format_id: u32,
+) u32 {
+    const alloc = memory.persistent_allocator;
+    if (wasm_render_buf) |old| {
+        alloc.free(old);
+        wasm_render_buf = null;
+    }
+    const pos_ptr = get_positions_ptr() orelse return 1;
+    const pos_len = get_positions_len();
+    const idx_ptr = get_indices_ptr() orelse return 1;
+    const idx_len = get_indices_len();
+    if (pos_len == 0 or idx_len == 0) return 1;
+
+    var sec = HlrSection.computeSectionSlice(
+        alloc,
+        pos_ptr[0..pos_len],
+        idx_ptr[0..idx_len],
+        .{ ox, oy, oz },
+        .{ nx, ny, nz },
+        hatch_spacing,
+        hatch_angle_deg,
+        include_bg != 0,
+    ) catch return 2;
+    defer sec.deinit(alloc);
+
+    const fmt: HlrRaster.ImageFormat = switch (format_id) {
+        0 => .ppm,
+        1 => .bmp,
+        else => .png,
+    };
+    wasm_render_buf = HlrRaster.renderSection2DToImage(alloc, &sec, width, height, fmt) catch return 3;
+    return 0;
+}
+
+pub export fn hlr_render_active_cutaway_image(
+    dx: f64,
+    dy: f64,
+    dz: f64,
+    ux: f64,
+    uy: f64,
+    uz: f64,
+    ox: f64,
+    oy: f64,
+    oz: f64,
+    nx: f64,
+    ny: f64,
+    nz: f64,
+    hatch_spacing: f64,
+    hatch_angle_deg: f64,
+    width: u32,
+    height: u32,
+    format_id: u32,
+    edge_mask: u32,
+    flags: u32,
+) u32 {
+    const alloc = memory.persistent_allocator;
+    if (wasm_render_buf) |old| {
+        alloc.free(old);
+        wasm_render_buf = null;
+    }
+    const pos_ptr = get_positions_ptr() orelse return 1;
+    const pos_len = get_positions_len();
+    const idx_ptr = get_indices_ptr() orelse return 1;
+    const idx_len = get_indices_len();
+    if (pos_len == 0 or idx_len == 0) return 1;
+
+    var part_mesh = (buildActivePartEdgeMesh(alloc) catch return 1) orelse return 1;
+    defer part_mesh.deinit();
+    last_hlr_boundary_edge_count = part_mesh.countBoundaryEdges();
+
+    const view = HlrMod.ViewBasis.fromDirAndUp(.{ .x = dx, .y = dy, .z = dz }, .{ .x = ux, .y = uy, .z = uz });
+    const mask: u8 = if (edge_mask == 0) HlrMod.EDGE_ALL_PART else @truncate(edge_mask);
+    const fmt: HlrRaster.ImageFormat = switch (format_id) {
+        0 => .ppm,
+        1 => .bmp,
+        else => .png,
+    };
+    wasm_render_buf = HlrRaster.renderCutawayToImage(
+        alloc,
+        &part_mesh,
+        pos_ptr[0..pos_len],
+        idx_ptr[0..idx_len],
+        view,
+        .{ ox, oy, oz },
+        .{ nx, ny, nz },
+        hatch_spacing,
+        hatch_angle_deg,
+        width,
+        height,
+        fmt,
+        mask,
+        flags,
+    ) catch return 3;
+    return 0;
+}
+
 pub export fn section_eval_sdf_slice(
     ox: f64,
     oy: f64,
@@ -3490,4 +3627,61 @@ test "Workstream 1: Runtime config clamping, 4-tier precedence, fuel abort & gen
     try std.testing.expectEqual(@as(u32, 0), cdml_eval_document(tier2_doc.ptr, tier2_doc.len));
     try std.testing.expectEqual(config.HardCeilings.max_octree_depth, config.runtime.max_octree_depth);
     try std.testing.expectEqual(@as(u32, 500_000), config.runtime.eval_fuel_limit);
+}
+
+test "Workstream 2: section_render_active_image, hlr_render_active_cutaway_image, diagnostic fix_hint & cdml_autofix" {
+    _ = cad_kernel_init();
+    defer _ = cad_kernel_deinit();
+    kernel_init();
+
+    // 1. Broken CDML repaired via cdml_autofix then evaluated cleanly
+    const broken_src =
+        \\```xml
+        \\<cdml units="mm">
+        \\  <defs>
+        \\    <var id="span_len" value="24">
+        \\    <assert id="chk_len" expr="span_len > 10 && span_len < 100" error="invalid">
+        \\  </defs>
+        \\  <body>
+        \\    <sketch id="sk_fix" chart="XY">
+        \\      <wire id="w_fix" closed="true" role="outer">
+        \\        <polyline pts="-12 -12; 12 -12; 12 12; -12 12">
+        \\      </wire>
+        \\    </sketch>
+        \\    <brep id="b_fix">
+        \\      <sweep id="sw_fix" sketch="sk_fix" cap-ends="true">
+        \\        <trajectory><translate x="0" y="0" z-expr="20 * v - 10"></trajectory>
+        \\      </sweep>
+        \\    </brep>
+        \\  <exports><tessellate target="b_fix"></exports>
+        \\```
+    ;
+    const fix_len = cdml_autofix(broken_src.ptr, broken_src.len);
+    try std.testing.expect(fix_len > 20);
+    const fix_ptr = get_autofix_ptr().?;
+    try std.testing.expectEqual(@as(u32, 0), cdml_eval_document(fix_ptr, fix_len));
+
+    // 2. 2D Section PNG via section_render_active_image
+    try std.testing.expectEqual(@as(u32, 0), section_render_active_image(0, 0, 0, 0, 0, 1, 2.0, 45.0, 1, 160, 120, 2));
+    const sec_png = get_render_ptr().?[0..get_render_len()];
+    try std.testing.expect(sec_png.len > 100);
+    try std.testing.expect(std.mem.startsWith(u8, sec_png, &[_]u8{ 0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A }));
+
+    // 3. 3D Cutaway PNG vs unclipped 3D PNG from identical camera angle
+    try std.testing.expectEqual(@as(u32, 0), hlr_render_active_custom_image(1, -1, 0.8, 0, 0, 1, 160, 120, 2, HlrMod.EDGE_ALL_PART, HlrRaster.FLAG_SHADED));
+    const unclipped_copy = try std.testing.allocator.dupe(u8, get_render_ptr().?[0..get_render_len()]);
+    defer std.testing.allocator.free(unclipped_copy);
+
+    try std.testing.expectEqual(@as(u32, 0), hlr_render_active_cutaway_image(1, -1, 0.8, 0, 0, 1, 0, 0, 0, 0, 0, 1, 2.0, 45.0, 160, 120, 2, HlrMod.EDGE_ALL_PART, HlrRaster.FLAG_SHADED));
+    const cutaway_png = get_render_ptr().?[0..get_render_len()];
+    try std.testing.expect(std.mem.startsWith(u8, cutaway_png, &[_]u8{ 0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A }));
+    try std.testing.expect(!std.mem.eql(u8, unclipped_copy, cutaway_png));
+
+    // 4. Diagnostic JSON includes element_id and fix_hint (while preserving id)
+    const bad_xml = "<cdml version=\"9.9\"><body></body></cdml>";
+    try std.testing.expectEqual(@as(u32, cdml.types.ERR_SCHEMA_VERSION), cdml_eval_document(bad_xml.ptr, bad_xml.len));
+    const diag = get_string_ptr().?[0..get_string_len()];
+    try std.testing.expect(std.mem.indexOf(u8, diag, "\"element_id\":\"cdml\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, diag, "\"id\":\"cdml\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, diag, "\"fix_hint\":\"") != null);
 }
