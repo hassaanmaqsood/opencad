@@ -7,7 +7,8 @@
   "types": "./dist/index.d.ts",
   "bin": {
     "opencad": "./bin/opencad.mjs",
-    "opencad-wasm": "./dist/cli.js"
+    "opencad-wasm": "./dist/cli.js",
+    "opencad-mcp": "./dist/mcp.js"
   },
   "exports": {
     ".": {
@@ -21,6 +22,10 @@
     "./cli": {
       "import": "./dist/cli.js",
       "types": "./dist/cli.d.ts"
+    },
+    "./mcp": {
+      "import": "./dist/mcp.js",
+      "types": "./dist/mcp.d.ts"
     }
   },
   "files": [

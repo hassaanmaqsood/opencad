@@ -3,12 +3,53 @@
 > Integration handbook, language reference, CDML v1.0 cookbook, and troubleshooting guide for the OpenCAD WebAssembly kernel (`cad_kernel.wasm` / `cad_core.wasm`).
 
 - **Public Skill URL:** `https://hassaanmaqsood.github.io/opencad/skill.md`
+- **Small-LLM Cheat Sheet (`<1,200` tokens):** `https://hassaanmaqsood.github.io/opencad/llms-small.txt`
 - **Documentation Portal:** `https://hassaanmaqsood.github.io/opencad/`
 - **Live Web Studio & Iframe Embed Endpoint:** `https://hassaanmaqsood.github.io/opencad/studio/` (root `/opencad/?embed=true` also forwards automatically)
 - **Live OpenCAD ↔ FEAScript Closed-Loop Demo:** `https://hassaanmaqsood.github.io/opencad/feascript-demo.html`
 - **GitHub Repository:** `https://github.com/hassaanmaqsood/opencad`
 - **CDN Distribution Branch (`@dist`):** `https://cdn.jsdelivr.net/gh/hassaanmaqsood/opencad@dist/`
 - **Releases & Offline Studio (`opencad-portable.html`, `opencad-wasm-sdk.zip`):** `https://github.com/hassaanmaqsood/opencad/releases`
+
+## 0. Agentic MCP Server Setup (`opencad-mcp`)
+
+OpenCAD ships a zero-dependency stdio MCP server (`packages/core-sdk/dist/mcp.js`) exposing 4 tools (`cad_template`, `cad_build`, `cad_tweak`, `cad_export`) with `<120`-token JSON responses and automatic kernel-side `cdml_autofix()`.
+
+### Claude Code
+```bash
+claude mcp add opencad -- node /path/to/open-cad/packages/core-sdk/dist/mcp.js
+```
+
+### Cursor (`.cursor/mcp.json`)
+```json
+{
+  "mcpServers": {
+    "opencad": {
+      "command": "node",
+      "args": ["/path/to/open-cad/packages/core-sdk/dist/mcp.js"]
+    }
+  }
+}
+```
+
+### OpenAI Codex (`~/.codex/config.toml`)
+```toml
+[mcp_servers.opencad]
+command = "node"
+args = ["/path/to/open-cad/packages/core-sdk/dist/mcp.js"]
+```
+
+### Claude Desktop (`claude_desktop_config.json`)
+```json
+{
+  "mcpServers": {
+    "opencad": {
+      "command": "node",
+      "args": ["/path/to/open-cad/packages/core-sdk/dist/mcp.js"]
+    }
+  }
+}
+```
 
 ## 1. Architecture & Core Laws
 

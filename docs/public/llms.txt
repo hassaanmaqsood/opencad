@@ -1,0 +1,28 @@
+# OpenCAD
+
+> Pure-Zig parametric B-Rep, implicit SDF/TPMS, and `a3drlib` headless drafting CAD kernel compiled to WebAssembly (`cad_kernel.wasm`, `cad_kernel_single.wasm`) and native CLI (`opencad`). Apache-2.0.
+
+## Docs for AI Agents
+- [Small-LLM Compact Spec (<1,200 tokens)](./llms-small.txt): CDML-C v1.1 grammar + 4-tool MCP loop for 1B–7B models.
+- [Full Integration Skill Handbook](./docs/reference/skill.md): Complete CDML v1.0/v1.1 XML & CDML-C reference, shared memory layout, and troubleshooting.
+- [Mathematical Kernel Spec](./.antigravity/rules.md): Zero-primitive law, SSA autodiff opcodes, 192-bit TopoIds, and manifold invariants.
+
+## Stateful SDKs (Zero Re-Eval)
+- **TypeScript / JavaScript (`@open-cad/core`):** `OpenCad.init(cfg)` -> `cad.build(source)` -> `check()`, `toTessellation()`, `toThreeData()`, `toStl()`, `toStep()`, `materials()`, `toImage()`, `toVector()`, `toSection()`, `setVar()`, `autofix()`. Supports `shared: 'auto'` (automatic non-COOP/COEP `cad_kernel_single.wasm` fallback).
+- **Python (`bindings/python/opencad`):** `with opencad.OpenCad(config=...) as cad:` -> `cad.build(source)` -> same zero-re-eval exports via native `wasmtime`.
+- **Rust (`bindings/rust`):** `CdmlDocument` XML builder + optional `--features wasmtime` `OpenCad::init(...)`.
+- **Edge C99/C++17 (`packages/edge-sdk`):** Freestanding microcontroller SDF/B-Rep SDK synced with `cad_kernel_config_t`.
+- **Native CLI (`opencad`):** `eval`, `check`, `export`, `render`, `section` (`--format svg|dxf|png|sdf`, `--cutaway`), `info` (`--config`, `--json`).
+
+## MCP Server (`opencad-mcp`)
+Zero-dependency stdio MCP server exposing 4 tools (`cad_template`, `cad_build`, `cad_tweak`, `cad_export`) with `<120`-token JSON responses:
+```bash
+npx --yes -p @open-cad/core opencad-mcp
+# or from repo checkout:
+node packages/core-sdk/dist/mcp.js
+```
+
+## Examples
+- [Commercial Configurator (Zero-COOP/COEP Browser App)](./examples/commercial-configurator/)
+- [FEAScript Closed-Loop Multiphysics Demo](./examples/feascript-loop/)
+- [Parametric CDML Corpus](./examples/)
