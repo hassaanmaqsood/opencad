@@ -616,6 +616,7 @@ pub fn cdml_eval_document(xml_ptr: [*]const u8, xml_len: usize) u32 {
     if (checkIdHashCollisions(root, &seen_hashes)) |colliding_id| {
         setDiagnostic(types.ERR_ID_HASH_COLLISION, colliding_id, "H64 SHA-256 TopoId hash collision detected across distinct IDs", root.line);
         root.deinit();
+        if (owned_compact) |b| alloc.free(b);
         return types.ERR_ID_HASH_COLLISION;
     }
 
@@ -1640,7 +1641,8 @@ fn evaluateChartNode(ev: *DocumentEvaluator, node: *const XmlNode) u32 {
         }
 
         if (sys.residuals.items.len > 0 and sys.params.items.len > 0) {
-            _ = sys.solve(1e-8, 50);
+            const chart_max_iter = @min(@as(u32, 50), config.runtime.max_solver_iterations);
+            _ = sys.solve(1e-8, chart_max_iter);
             if (sys.last_state == .Conflicting) {
                 setDiagnostic(types.ERR_SKETCH_CONFLICT, chart_id, "Chart constraint system conflicting", node.line);
                 return types.ERR_SKETCH_CONFLICT;
@@ -1690,7 +1692,11 @@ fn evaluateSketchNode(ev: *DocumentEvaluator, node: *const XmlNode) u32 {
     const alloc = ev.allocator;
     const sk_id = node.getAttr("id") orelse "sketch";
     const chart_id = node.getAttr("chart") orelse "";
-    const max_iter = if (node.getAttr("max-iter")) |m| std.fmt.parseInt(u32, m, 10) catch 100 else 100;
+    const requested_max_iter = if (node.getAttr("max-iter")) |m| std.fmt.parseInt(u32, m, 10) catch 100 else 100;
+    const max_iter = @min(requested_max_iter, config.runtime.max_solver_iterations);
+    if (requested_max_iter > config.runtime.max_solver_iterations) {
+        config.noteBudgetClamped("sketch max-iter clamped to max_solver_iterations");
+    }
 
     var sys = constraint_sys.ConstraintSystem.init(alloc);
     defer sys.deinit();

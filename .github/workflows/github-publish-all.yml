@@ -60,14 +60,14 @@ jobs:
           fi
           wasm-opt --version || echo "wasm-opt not available; using stripped Zig ReleaseFast output"
 
-      - name: Build Core SDK & Kernel SDK
+      - name: Sync Fresh WASM Binaries & Build Core SDK + Kernel SDK
         run: |
-          npm run build:sdk
+          npm run sync:wasm
           npm run build:core
+          npm run build:sdk
 
       - name: Verify Rust Bindings (default + --features wasmtime)
         run: |
-          cp web-app/public/cad_kernel.wasm bindings/rust/cad_core.wasm
           cargo test --manifest-path bindings/rust/Cargo.toml
           cargo test --manifest-path bindings/rust/Cargo.toml --features wasmtime
 

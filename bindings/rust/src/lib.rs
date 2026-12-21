@@ -491,7 +491,12 @@ pub mod runtime {
                     .instance
                     .get_typed_func::<(), u32>(&mut self.store, "get_positions_len")
                     .map_err(|e| e.to_string())?;
-                if get_pos_len.call(&mut self.store, ()).map_err(|e| e.to_string())? == 0 && self.active_solid != 0 {
+                let pos_len = get_pos_len.call(&mut self.store, ()).map_err(|e| e.to_string())?;
+                let hdr = self.mem.read_bytes(&self.store, 0x0F0000, 32)?;
+                let tess_lo = u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as u64;
+                let tess_hi = u32::from_le_bytes([hdr[28], hdr[29], hdr[30], hdr[31]]) as u64;
+                let tess_solid = (tess_hi << 32) | tess_lo;
+                if self.active_solid != 0 && (pos_len == 0 || tess_solid != self.active_solid) {
                     let tess = self
                         .instance
                         .get_typed_func::<(u64, f32, f32), ()>(&mut self.store, "solid_tessellate")
@@ -518,6 +523,23 @@ pub mod runtime {
                     .get_typed_func::<(), u64>(&mut self.store, "cdml_get_active_solid")
                     .map_err(|e| e.to_string())?;
                 self.active_solid = get_solid.call(&mut self.store, ()).map_err(|e| e.to_string())?;
+                let get_pos_len = self
+                    .instance
+                    .get_typed_func::<(), u32>(&mut self.store, "get_positions_len")
+                    .map_err(|e| e.to_string())?;
+                let pos_len = get_pos_len.call(&mut self.store, ()).map_err(|e| e.to_string())?;
+                let hdr = self.mem.read_bytes(&self.store, 0x0F0000, 32)?;
+                let tess_lo = u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as u64;
+                let tess_hi = u32::from_le_bytes([hdr[28], hdr[29], hdr[30], hdr[31]]) as u64;
+                let tess_solid = (tess_hi << 32) | tess_lo;
+                if self.active_solid != 0 && (pos_len == 0 || tess_solid != self.active_solid) {
+                    let tess = self
+                        .instance
+                        .get_typed_func::<(u64, f32, f32), ()>(&mut self.store, "solid_tessellate")
+                        .map_err(|e| e.to_string())?;
+                    tess.call(&mut self.store, (self.active_solid, 0.05, 0.1))
+                        .map_err(|e| e.to_string())?;
+                }
             }
             Ok(st)
         }
@@ -815,5 +837,24 @@ mod tests {
         assert_eq!(cad.eval_count(), 1);
         let vol = cad.probe("vol").expect("probe vol");
         assert!((vol - 6000.0).abs() < 20.0);
+
+        // Stateful set_var + autofix parity without re-instantiating WASM
+        let parametric_cdmlc = r#"```cdmlc
+cdml(units="mm") {
+  defs { var(id="span_x", value="20") }
+  body {
+    sketch(id="sk", chart="XY") { wire(id="wo", closed="true", role="outer") { polyline(pts="0 0; span_x 0; span_x 10; 0 10") } }
+    brep(id="blk") { sweep(id="sw", sketch="sk", cap-ends="true") { trajectory { translate(x="0", y="0", z-expr="10 * v") } } }
+    probe(id="vol", type="volume", target="blk")
+  }
+}
+```"#;
+        let fixed = cad.autofix(parametric_cdmlc).expect("autofix");
+        assert_eq!(cad.build(&fixed).expect("build fixed"), 0);
+        let v1 = cad.probe("vol").expect("probe vol before set_var");
+        assert!((v1 - 2000.0).abs() < 20.0);
+        assert_eq!(cad.set_var("span_x", 40.0).expect("set_var"), 0);
+        let v2 = cad.probe("vol").expect("probe vol after set_var");
+        assert!((v2 - 4000.0).abs() < 20.0);
     }
 }

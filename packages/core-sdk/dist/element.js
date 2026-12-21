@@ -199,9 +199,9 @@ export class OpenCadViewerElement extends BaseElement {
         const idxOffset = ctrl.getUint32(0x14, true);
         if (vertexCount === 0 || triangleCount === 0)
             return;
-        const positions = new Float32Array(memory.buffer, posOffset, vertexCount * 3);
-        const normals = new Float32Array(memory.buffer, nrmOffset, vertexCount * 3);
-        const indices = new Uint32Array(memory.buffer, idxOffset, triangleCount * 3);
+        const positions = new Float32Array(memory.buffer, posOffset, vertexCount * 3).slice();
+        const normals = new Float32Array(memory.buffer, nrmOffset, vertexCount * 3).slice();
+        const indices = new Uint32Array(memory.buffer, idxOffset, triangleCount * 3).slice();
         const globalAny = globalThis;
         const THREE = globalAny.THREE ?? (await Function('return import("three")')().catch(() => null));
         if (!THREE || !this.canvas)
@@ -307,17 +307,18 @@ export class OpenCadViewerElement extends BaseElement {
         }
         // Read live probes from WASM
         const probeValues = {};
-        if (this.wasmApi) {
+        const probeMem = this.wasmMemory ?? this.getPreattachedMemory();
+        if (this.wasmApi && probeMem) {
             const probeMatches = this.currentXml.matchAll(/<probe\s+[^>]*id="([^"]+)"/g);
             for (const m of probeMatches) {
                 const pid = m[1];
                 const bytes = new TextEncoder().encode(pid);
                 const ptr = 0x360000;
-                new Uint8Array(this.wasmApi.memory?.buffer || globalThis.__openCadSharedMemory.buffer).set(bytes, ptr);
+                new Uint8Array(probeMem.buffer).set(bytes, ptr);
                 const outPtr = 0x361000;
                 const res = this.wasmApi.cdml_get_probe_value(ptr, bytes.length, outPtr);
                 if (res === 0) {
-                    const val = new Float64Array((this.wasmApi.memory?.buffer || globalThis.__openCadSharedMemory.buffer), outPtr, 1)[0];
+                    const val = new Float64Array(probeMem.buffer, outPtr, 1)[0];
                     probeValues[pid] = val;
                 }
             }

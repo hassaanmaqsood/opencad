@@ -11,10 +11,10 @@
   ],
   "scripts": {
     "dev": "npm --prefix web-app run dev",
-    "build": "npm run build:kernel && npm run build:sdk && npm run build:core && npm --prefix web-app run build",
+    "build": "npm run build:kernel && npm run build:core && npm run build:sdk && npm --prefix web-app run build",
     "build:kernel": "cd kernel-zig && zig build",
     "build:cli": "cd kernel-zig && zig build cli -Doptimize=ReleaseFast",
-    "sync:wasm": "cp kernel-zig/zig-out/bin/cad_kernel.wasm web-app/public/cad_kernel.wasm && cp kernel-zig/zig-out/bin/cad_core.wasm web-app/public/cad_core.wasm && cp kernel-zig/zig-out/bin/cad_kernel.wasm packages/core-sdk/cad_kernel.wasm && cp kernel-zig/zig-out/bin/cad_core.wasm packages/core-sdk/cad_core.wasm && cp kernel-zig/zig-out/bin/cad_kernel.wasm packages/kernel-sdk/cad_kernel.wasm && cp kernel-zig/zig-out/bin/cad_core.wasm packages/kernel-sdk/cad_core.wasm && cp kernel-zig/zig-out/bin/cad_kernel.wasm bindings/python/opencad/cad_kernel.wasm && cp kernel-zig/zig-out/bin/cad_core.wasm bindings/python/opencad/cad_core.wasm && cp kernel-zig/zig-out/bin/cad_core.wasm bindings/rust/cad_core.wasm",
+    "sync:wasm": "cp kernel-zig/zig-out/bin/cad_kernel.wasm web-app/public/cad_kernel.wasm && cp kernel-zig/zig-out/bin/cad_core.wasm web-app/public/cad_core.wasm && cp kernel-zig/zig-out/bin/cad_kernel_single.wasm web-app/public/cad_kernel_single.wasm && cp kernel-zig/zig-out/bin/cad_kernel.wasm packages/core-sdk/cad_kernel.wasm && cp kernel-zig/zig-out/bin/cad_core.wasm packages/core-sdk/cad_core.wasm && cp kernel-zig/zig-out/bin/cad_kernel_single.wasm packages/core-sdk/cad_kernel_single.wasm && cp kernel-zig/zig-out/bin/cad_kernel.wasm packages/kernel-sdk/cad_kernel.wasm && cp kernel-zig/zig-out/bin/cad_core.wasm packages/kernel-sdk/cad_core.wasm && cp kernel-zig/zig-out/bin/cad_kernel_single.wasm packages/kernel-sdk/cad_kernel_single.wasm && cp kernel-zig/zig-out/bin/cad_kernel.wasm bindings/python/opencad/cad_kernel.wasm && cp kernel-zig/zig-out/bin/cad_core.wasm bindings/python/opencad/cad_core.wasm && cp kernel-zig/zig-out/bin/cad_kernel_single.wasm bindings/python/opencad/cad_kernel_single.wasm && cp kernel-zig/zig-out/bin/cad_core.wasm bindings/rust/cad_core.wasm",
     "build:sdk": "npm --prefix packages/kernel-sdk run build",
     "build:core": "npm --prefix packages/core-sdk run build",
     "build:dist": "node scripts/build_dist_publish.js",

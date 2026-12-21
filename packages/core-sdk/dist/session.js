@@ -433,7 +433,10 @@ export class OpenCad {
         if (status === 0 && activeSolid !== 0n) {
             const posLen = typeof api.get_positions_len === 'function' ? Number(api.get_positions_len()) : 0;
             const packTris = typeof api.get_instance_pack_total_tris === 'function' ? Number(api.get_instance_pack_total_tris()) : 0;
-            if ((posLen === 0 && packTris === 0) || opts.chordTol !== undefined || opts.angleTol !== undefined) {
+            const dv = new DataView(this.memory.buffer, 0x0F0000, 32);
+            const tessSolid = (BigInt(dv.getUint32(0x1C, true)) << 32n) | BigInt(dv.getUint32(0x00, true));
+            const needsTess = (posLen === 0 && packTris === 0) || (packTris === 0 && tessSolid !== activeSolid);
+            if (needsTess || opts.chordTol !== undefined || opts.angleTol !== undefined) {
                 const cfg = this.effectiveConfig();
                 const cTol = opts.chordTol ?? cfg.default_chord_tol_mm;
                 const aTol = opts.angleTol ?? cfg.default_angle_tol_rad;
@@ -498,7 +501,9 @@ export class OpenCadModel {
                 this.activeSolid = BigInt(api.cdml_get_active_solid());
                 const posLen = Number(api.get_positions_len());
                 const packTris = typeof api.get_instance_pack_total_tris === 'function' ? Number(api.get_instance_pack_total_tris()) : 0;
-                if (posLen === 0 && packTris === 0 && this.activeSolid !== 0n) {
+                const dv = new DataView(this.session.memory.buffer, 0x0F0000, 32);
+                const tessSolid = (BigInt(dv.getUint32(0x1C, true)) << 32n) | BigInt(dv.getUint32(0x00, true));
+                if (this.activeSolid !== 0n && packTris === 0 && (posLen === 0 || tessSolid !== this.activeSolid)) {
                     const cfg = this.session.effectiveConfig();
                     api.solid_tessellate(this.activeSolid, cfg.default_chord_tol_mm, cfg.default_angle_tol_rad);
                 }
@@ -704,10 +709,11 @@ export class OpenCadModel {
         const len = Number(api.get_hlr_len());
         const bytes = ptr && len > 0 ? new Uint8Array(this.session.memory.buffer, ptr, len).slice() : new Uint8Array(0);
         if (format === 'dwg') {
-            if (!this.dwgConverter) {
-                throw new Error('toVector({ format: "dwg" }) requires a `dwgConverter` hook in OpenCad.init({ dwgConverter }) (Option A Apache-2.0 clean interop).');
+            const converter = opts.dwgConverter ?? this.dwgConverter;
+            if (!converter) {
+                throw new Error('toVector({ format: "dwg" }) requires a `dwgConverter` hook in OpenCad.init({ dwgConverter }) or toVector({ format: "dwg", dwgConverter }) (Option A Apache-2.0 clean interop).');
             }
-            return await this.dwgConverter(bytes);
+            return await converter(bytes);
         }
         return this.dec.decode(bytes);
     }

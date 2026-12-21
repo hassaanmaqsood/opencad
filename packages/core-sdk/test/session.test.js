@@ -139,10 +139,13 @@ test('OpenCad stateful session proves zero re-evaluation (evalCount === 1) acros
 
     model.dispose();
 
-    // 4. CDML-C direct build
+    // 4. CDML-C direct build (no <exports><tessellate>) + setVar mesh refresh check
     const cModel = cad.build(SAMPLE_CDMLC);
     assert.equal(cModel.status, 0, cModel.diagnostic.raw);
     assert.ok(Math.abs(cModel.probe('vol_c') - 6000) < 10);
+    assert.ok(Math.abs(cModel.check().signedVolume - 6000) < 10);
+    assert.equal(cModel.setVar('span_x', 40.0), 0);
+    assert.ok(Math.abs(cModel.check().signedVolume - 8000) < 10);
     assert.equal(cad.evalCount, 2);
     cModel.dispose();
 

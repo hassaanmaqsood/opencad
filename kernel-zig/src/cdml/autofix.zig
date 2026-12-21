@@ -107,8 +107,13 @@ fn stripMarkdownAndProse(src: []const u8) []const u8 {
     // 1. Extract fenced code block if present
     if (std.mem.indexOf(u8, s, "```")) |fence_start| {
         const after_fence = s[fence_start + 3 ..];
-        const nl = std.mem.indexOfScalar(u8, after_fence, '\n') orelse 0;
-        const body_start = if (nl > 0) after_fence[nl + 1 ..] else after_fence;
+        const nl = std.mem.indexOfScalar(u8, after_fence, '\n');
+        const body_start = if (nl) |nl_idx| blk: {
+            const first_line = std.mem.trim(u8, after_fence[0..nl_idx], " \t\r");
+            const is_lang_tag = first_line.len == 0 or
+                (std.mem.indexOfAny(u8, first_line, "<({;") == null and first_line.len <= 24);
+            break :blk if (is_lang_tag) after_fence[nl_idx + 1 ..] else after_fence;
+        } else after_fence;
         if (std.mem.indexOf(u8, body_start, "```")) |fence_end| {
             s = std.mem.trim(u8, body_start[0..fence_end], " \t\r\n");
         } else {
@@ -215,6 +220,16 @@ fn autofixCompact(alloc: std.mem.Allocator, src: []const u8) ![]u8 {
     while (i < trimmed.len) {
         const c = trimmed[i];
         if (in_q != 0) {
+            if (c == '&' and i + 1 < trimmed.len and trimmed[i + 1] == '&') {
+                try pass1.appendSlice(alloc, " and ");
+                i += 2;
+                continue;
+            }
+            if (c == '|' and i + 1 < trimmed.len and trimmed[i + 1] == '|') {
+                try pass1.appendSlice(alloc, " or ");
+                i += 2;
+                continue;
+            }
             try pass1.append(alloc, c);
             if (c == in_q) in_q = 0;
             i += 1;
@@ -245,18 +260,28 @@ fn autofixCompact(alloc: std.mem.Allocator, src: []const u8) ![]u8 {
 
             if ((std.mem.eql(u8, ident, "vars") or std.mem.eql(u8, ident, "params") or std.mem.eql(u8, ident, "parameters")) and next_ch == '{') {
                 // Only rewrite top-level vars/params blocks if not inside <chart>/<sketch>
-                // Check brace depth so sketch/chart `vars {` is preserved!
+                // Check brace depth (skipping strings and // line comments) so sketch/chart `vars {` is preserved!
                 var depth: usize = 0;
                 var q2: u8 = 0;
-                for (pass1.items) |pc| {
+                var ci: usize = 0;
+                while (ci < pass1.items.len) {
+                    const pc = pass1.items[ci];
                     if (q2 != 0) {
                         if (pc == q2) q2 = 0;
+                        ci += 1;
+                    } else if (pc == '/' and ci + 1 < pass1.items.len and pass1.items[ci + 1] == '/') {
+                        while (ci < pass1.items.len and pass1.items[ci] != '\n') : (ci += 1) {}
                     } else if (pc == '"' or pc == '\'') {
                         q2 = pc;
+                        ci += 1;
                     } else if (pc == '{') {
                         depth += 1;
+                        ci += 1;
                     } else if (pc == '}' and depth > 0) {
                         depth -= 1;
+                        ci += 1;
+                    } else {
+                        ci += 1;
                     }
                 }
                 if (depth == 1) {
@@ -279,7 +304,7 @@ fn autofixCompact(alloc: std.mem.Allocator, src: []const u8) ![]u8 {
     }
 
     // Pass 2: Insert missing ';' after `)` when next non-ws char is not '{', ';', or ','
-    // and balance unclosed '{' braces at EOF.
+    // and balance unclosed '{' braces at EOF (skipping strings and // line comments).
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(alloc);
     try out.ensureTotalCapacity(alloc, pass1.items.len + 32);
@@ -294,6 +319,12 @@ fn autofixCompact(alloc: std.mem.Allocator, src: []const u8) ![]u8 {
             try out.append(alloc, c);
             if (c == q3) q3 = 0;
             k += 1;
+            continue;
+        }
+        if (c == '/' and k + 1 < p1.len and p1[k + 1] == '/') {
+            while (k < p1.len and p1[k] != '\n') : (k += 1) {
+                try out.append(alloc, p1[k]);
+            }
             continue;
         }
         if (c == '"' or c == '\'') {
@@ -458,6 +489,10 @@ fn autofixXml(alloc: std.mem.Allocator, src: []const u8) ![]u8 {
                     try attr_buf.appendSlice(alloc, "&lt;");
                 } else if (ch == '>') {
                     try attr_buf.appendSlice(alloc, "&gt;");
+                } else if (ch == '&' and std.mem.startsWith(u8, trimmed[k..], "&amp;&amp;")) {
+                    try attr_buf.appendSlice(alloc, " and ");
+                    k += "&amp;&amp;".len;
+                    continue;
                 } else if (ch == '&' and k + 1 < trimmed.len and trimmed[k + 1] == '&') {
                     try attr_buf.appendSlice(alloc, " and ");
                     k += 2;
@@ -636,4 +671,25 @@ test "autofixCdml repairs CDML-C missing version, semicolons, vars typo, and unc
     const lowered = try compact.compactToXml(alloc, fixed);
     defer alloc.free(lowered);
     try std.testing.expect(std.mem.indexOf(u8, lowered, "<cdml version=\"1.1\" units=\"mm\">") != null);
+}
+
+test "autofixCdml preserves CDML-C // comments with apostrophes/parens and normalizes && in CDML-C asserts" {
+    const alloc = std.testing.allocator;
+    const tricky =
+        \\```cdml(units="mm") {
+        \\  // Don't break (note) {
+        \\  defs { var(id="w", value="20") assert(id="a1", expr="w > 5 && w < 100", error="bad") }
+        \\  body {
+        \\    sketch(id="sk", chart="XY") { wire(id="wo", closed="true", role="outer") { polyline(pts="0 0; w 0; w 10; 0 10") } }
+        \\  }
+        \\}```
+    ;
+    const fixed = try autofixCdml(alloc, tricky);
+    defer alloc.free(fixed);
+    try std.testing.expect(std.mem.indexOf(u8, fixed, "cdml(version=\"1.1\", units=\"mm\")") != null);
+    try std.testing.expect(std.mem.indexOf(u8, fixed, "w > 5  and  w < 100") != null or
+        std.mem.indexOf(u8, fixed, "w > 5 and w < 100") != null);
+    const lowered = try compact.compactToXml(alloc, fixed);
+    defer alloc.free(lowered);
+    try std.testing.expect(std.mem.indexOf(u8, lowered, "<var id=\"w\" value=\"20\"/>") != null);
 }

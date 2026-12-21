@@ -131,12 +131,21 @@ function compactJson(obj, maxChars = 440) {
     let txt = JSON.stringify(obj);
     if (txt.length <= maxChars)
         return txt;
-    const slim = {};
-    for (const [k, v] of Object.entries(obj)) {
-        slim[k] = typeof v === 'string' ? capText(v, 96) : v;
+    for (const strCap of [96, 48, 24]) {
+        const slim = {};
+        for (const [k, v] of Object.entries(obj)) {
+            slim[k] = typeof v === 'string' ? capText(v, strCap) : v;
+        }
+        txt = JSON.stringify(slim);
+        if (txt.length <= maxChars)
+            return txt;
     }
-    txt = JSON.stringify(slim);
-    return txt.length <= maxChars ? txt : txt.slice(0, maxChars);
+    const minimal = { ok: Boolean(obj.ok) };
+    if (obj.code !== undefined)
+        minimal.code = obj.code;
+    if (obj.msg !== undefined)
+        minimal.msg = capText(String(obj.msg), 96);
+    return JSON.stringify(minimal);
 }
 export class OpenCadMcpSession {
     cad = null;
@@ -403,55 +412,95 @@ export async function startStdioMcpServer() {
             });
         }
     };
-    let buffer = '';
-    proc.stdin.setEncoding('utf8');
+    const dec = new TextDecoder();
+    let byteBuf = new Uint8Array(0);
+    let queue = Promise.resolve();
+    const appendBytes = (a, b) => {
+        if (a.length === 0)
+            return b;
+        const merged = new Uint8Array(a.length + b.length);
+        merged.set(a, 0);
+        merged.set(b, a.length);
+        return merged;
+    };
+    const findSubarray = (haystack, needle) => {
+        outer: for (let i = 0; i <= haystack.length - needle.length; i++) {
+            for (let j = 0; j < needle.length; j++) {
+                if (haystack[i + j] !== needle[j])
+                    continue outer;
+            }
+            return i;
+        }
+        return -1;
+    };
+    const CRLF2 = enc.encode('\r\n\r\n');
+    const CONTENT_LENGTH_PREFIX = enc.encode('Content-Length:');
+    const enqueueParsed = (jsonText) => {
+        try {
+            const parsed = JSON.parse(jsonText);
+            queue = queue.then(() => handleMessage(parsed)).catch(() => { });
+        }
+        catch {
+            // ignore malformed JSON-RPC frame
+        }
+    };
     proc.stdin.on('data', (chunk) => {
-        buffer += chunk;
-        while (buffer.length > 0) {
-            if (buffer.startsWith('Content-Length:')) {
+        const incoming = typeof chunk === 'string' ? enc.encode(chunk) : new Uint8Array(chunk);
+        byteBuf = appendBytes(byteBuf, incoming);
+        while (byteBuf.length > 0) {
+            // Skip leading blank CR/LF between framed messages
+            let start = 0;
+            while (start < byteBuf.length && (byteBuf[start] === 0x0D || byteBuf[start] === 0x0A)) {
+                start++;
+            }
+            if (start > 0)
+                byteBuf = byteBuf.slice(start);
+            if (byteBuf.length === 0)
+                break;
+            const isContentLength = byteBuf.length >= CONTENT_LENGTH_PREFIX.length &&
+                CONTENT_LENGTH_PREFIX.every((b, idx) => byteBuf[idx] === b);
+            if (isContentLength) {
                 useContentLength = true;
-                const sep = buffer.indexOf('\r\n\r\n');
+                const sep = findSubarray(byteBuf, CRLF2);
                 if (sep === -1)
                     break;
-                const header = buffer.slice(0, sep);
+                const header = dec.decode(byteBuf.slice(0, sep));
                 const match = header.match(/Content-Length:\s*(\d+)/i);
                 const len = match ? parseInt(match[1], 10) : 0;
                 const bodyStart = sep + 4;
-                if (buffer.length < bodyStart + len)
+                if (byteBuf.length < bodyStart + len)
                     break;
-                const body = buffer.slice(bodyStart, bodyStart + len);
-                buffer = buffer.slice(bodyStart + len);
-                try {
-                    void handleMessage(JSON.parse(body));
-                }
-                catch {
-                    // ignore malformed frame
-                }
+                const bodyBytes = byteBuf.slice(bodyStart, bodyStart + len);
+                byteBuf = byteBuf.slice(bodyStart + len);
+                enqueueParsed(dec.decode(bodyBytes));
             }
             else {
-                const nl = buffer.indexOf('\n');
+                const nl = byteBuf.indexOf(0x0A);
                 if (nl === -1)
                     break;
-                const line = buffer.slice(0, nl).trim();
-                buffer = buffer.slice(nl + 1);
+                const line = dec.decode(byteBuf.slice(0, nl)).trim();
+                byteBuf = byteBuf.slice(nl + 1);
                 if (!line)
                     continue;
-                try {
-                    void handleMessage(JSON.parse(line));
-                }
-                catch {
-                    // ignore malformed line
-                }
+                enqueueParsed(line);
             }
         }
     });
     proc.stdin.on('end', () => {
-        session.dispose();
+        queue = queue.finally(() => {
+            session.dispose();
+        });
     });
 }
 const mcpProc = getNodeProcess();
 const mcpArgv1 = mcpProc?.argv?.[1] ?? '';
-if (import.meta.url === `file://${mcpArgv1}` || mcpArgv1.endsWith('/mcp.js') || mcpArgv1.endsWith('\\mcp.js')) {
+if (import.meta.url === `file://${mcpArgv1}` ||
+    mcpArgv1.endsWith('/mcp.js') ||
+    mcpArgv1.endsWith('\\mcp.js') ||
+    mcpArgv1.endsWith('/opencad-mcp') ||
+    mcpArgv1.endsWith('\\opencad-mcp') ||
+    mcpArgv1.endsWith('/opencad-mcp.mjs') ||
+    mcpArgv1.endsWith('\\opencad-mcp.mjs')) {
     startStdioMcpServer().catch((err) => {
         console.error(err);
         mcpProc?.exit?.(1);

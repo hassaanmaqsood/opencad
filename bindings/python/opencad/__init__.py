@@ -2294,7 +2294,12 @@ class OpenCad:
         if status == 0 and active_solid != 0:
             pos_len = int(self._exports["get_positions_len"](self._store))
             pack_tris = int(self._exports["get_instance_pack_total_tris"](self._store)) if "get_instance_pack_total_tris" in self._exports else 0
-            if (pos_len == 0 and pack_tris == 0) or chord_tol is not None or angle_tol is not None:
+            hdr = _read_mem_bytes(self._mem, self._store, 0x0F0000, 32)
+            tess_lo = struct.unpack_from("<I", hdr, 0)[0]
+            tess_hi = struct.unpack_from("<I", hdr, 28)[0]
+            tess_solid = (tess_hi << 32) | tess_lo
+            needs_tess = (pos_len == 0 and pack_tris == 0) or (pack_tris == 0 and tess_solid != active_solid)
+            if needs_tess or chord_tol is not None or angle_tol is not None:
                 eff = self.effective_config()
                 ct = float(chord_tol if chord_tol is not None else eff["default_chord_tol_mm"])
                 at = float(angle_tol if angle_tol is not None else eff["default_angle_tol_rad"])
@@ -2348,7 +2353,13 @@ class OpenCadModel:
         self.diagnostic = self.session._read_diagnostic()
         if st == 0:
             self.active_solid = int(self.session._exports["cdml_get_active_solid"](self.session._store))
-            if int(self.session._exports["get_positions_len"](self.session._store)) == 0 and self.active_solid != 0:
+            pos_len = int(self.session._exports["get_positions_len"](self.session._store))
+            pack_tris = int(self.session._exports["get_instance_pack_total_tris"](self.session._store)) if "get_instance_pack_total_tris" in self.session._exports else 0
+            hdr = _read_mem_bytes(self.session._mem, self.session._store, 0x0F0000, 32)
+            tess_lo = struct.unpack_from("<I", hdr, 0)[0]
+            tess_hi = struct.unpack_from("<I", hdr, 28)[0]
+            tess_solid = (tess_hi << 32) | tess_lo
+            if self.active_solid != 0 and pack_tris == 0 and (pos_len == 0 or tess_solid != self.active_solid):
                 eff = self.session.effective_config()
                 self.session._exports["solid_tessellate"](
                     self.session._store, self.active_solid, float(eff["default_chord_tol_mm"]), float(eff["default_angle_tol_rad"])

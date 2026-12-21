@@ -98,10 +98,13 @@ class TestOpenCadStatefulSession(unittest.TestCase):
             self.assertAlmostEqual(model.probe("vol"), 16000.0, delta=10.0)
             self.assertEqual(session.eval_count, 1)
 
-            # CDML-C direct build
+            # CDML-C direct build (no <exports><tessellate>) + set_var mesh refresh check
             c_model = session.build(SAMPLE_CDMLC)
             self.assertEqual(c_model.status, 0, c_model.diagnostic)
             self.assertAlmostEqual(c_model.probe("vol_c"), 4000.0, delta=10.0)
+            self.assertAlmostEqual(c_model.check()["signedVolume"], 4000.0, delta=10.0)
+            self.assertEqual(c_model.set_var("span_x", 40.0), 0)
+            self.assertAlmostEqual(c_model.check()["signedVolume"], 8000.0, delta=10.0)
             self.assertEqual(session.eval_count, 2)
 
 

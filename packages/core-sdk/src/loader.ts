@@ -56,10 +56,23 @@ function isBrowserContext(): boolean {
 
 function canUseSharedMemory(): boolean {
   if (typeof SharedArrayBuffer !== 'function') return false;
+  if (typeof (globalThis as any).crossOriginIsolated === 'boolean') {
+    return (globalThis as any).crossOriginIsolated === true;
+  }
   if (isBrowserContext()) {
     return (globalThis as any).crossOriginIsolated === true;
   }
   return true;
+}
+
+function defaultRelativeWasmUrl(filename: string): WasmBinarySource {
+  try {
+    const base = import.meta.url;
+    const rel = base.includes('/dist/') ? `../${filename}` : `./${filename}`;
+    return new URL(rel, base);
+  } catch {
+    return `/${filename}`;
+  }
 }
 
 function deriveSingleSource(source?: WasmBinarySource): WasmBinarySource | undefined {
@@ -190,11 +203,7 @@ export async function loadKernelWasm(options: LoadKernelWasmOptions = {}): Promi
       if (nodePath) {
         selectedSource = nodePath;
       } else {
-        try {
-          selectedSource = new URL('./cad_kernel.wasm', import.meta.url);
-        } catch {
-          selectedSource = '/cad_kernel.wasm';
-        }
+        selectedSource = defaultRelativeWasmUrl('cad_kernel.wasm');
       }
     }
   } else {
@@ -206,11 +215,7 @@ export async function loadKernelWasm(options: LoadKernelWasmOptions = {}): Promi
       } else if (options.source && (options.source instanceof Uint8Array || options.source instanceof ArrayBuffer || options.source instanceof WebAssembly.Module)) {
         selectedSource = options.source;
       } else {
-        try {
-          selectedSource = new URL('./cad_kernel_single.wasm', import.meta.url);
-        } catch {
-          selectedSource = '/cad_kernel_single.wasm';
-        }
+        selectedSource = defaultRelativeWasmUrl('cad_kernel_single.wasm');
       }
     }
   }

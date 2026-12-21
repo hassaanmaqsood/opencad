@@ -14,10 +14,23 @@ function isBrowserContext() {
 function canUseSharedMemory() {
     if (typeof SharedArrayBuffer !== 'function')
         return false;
+    if (typeof globalThis.crossOriginIsolated === 'boolean') {
+        return globalThis.crossOriginIsolated === true;
+    }
     if (isBrowserContext()) {
         return globalThis.crossOriginIsolated === true;
     }
     return true;
+}
+function defaultRelativeWasmUrl(filename) {
+    try {
+        const base = import.meta.url;
+        const rel = base.includes('/dist/') ? `../${filename}` : `./${filename}`;
+        return new URL(rel, base);
+    }
+    catch {
+        return `/${filename}`;
+    }
 }
 function deriveSingleSource(source) {
     if (!source)
@@ -146,12 +159,7 @@ export async function loadKernelWasm(options = {}) {
                 selectedSource = nodePath;
             }
             else {
-                try {
-                    selectedSource = new URL('./cad_kernel.wasm', import.meta.url);
-                }
-                catch {
-                    selectedSource = '/cad_kernel.wasm';
-                }
+                selectedSource = defaultRelativeWasmUrl('cad_kernel.wasm');
             }
         }
     }
@@ -166,12 +174,7 @@ export async function loadKernelWasm(options = {}) {
                 selectedSource = options.source;
             }
             else {
-                try {
-                    selectedSource = new URL('./cad_kernel_single.wasm', import.meta.url);
-                }
-                catch {
-                    selectedSource = '/cad_kernel_single.wasm';
-                }
+                selectedSource = defaultRelativeWasmUrl('cad_kernel_single.wasm');
             }
         }
     }

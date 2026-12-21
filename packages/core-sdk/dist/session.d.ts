@@ -130,6 +130,8 @@ export interface VectorExportOptions {
     hidden?: boolean;
     centerlines?: boolean;
     edgeMask?: number;
+    /** Optional per-call Option-A Apache-2.0-clean converter hook turning 4-layer DXF bytes into DWG bytes. */
+    dwgConverter?: DwgConverterHook;
 }
 export interface SectionQueryOptions {
     format?: 'svg' | 'dxf' | 'png' | 'ppm' | 'bmp' | 'sdf';

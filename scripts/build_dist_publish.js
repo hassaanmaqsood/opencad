@@ -49,6 +49,14 @@ execSync(
   { cwd: rootDir, stdio: 'inherit' }
 );
 
+// 4b. Bundle opencad-mcp.mjs (Zero-dependency stdio MCP server for npx opencad-mcp)
+console.log('[dist-publish] Bundling opencad-mcp.mjs...');
+execSync(
+  `"${esbuildBin}" packages/core-sdk/src/mcp.ts --bundle --platform=node --format=esm --target=es2022 --outfile=dist-publish/opencad-mcp.mjs --minify`,
+  { cwd: rootDir, stdio: 'inherit' }
+);
+fs.chmodSync(path.resolve(distPublishDir, 'opencad-mcp.mjs'), 0o755);
+
 // 5. Generate consolidated opencad.d.ts
 console.log('[dist-publish] Generating opencad.d.ts...');
 const dtsTypes = fs.readFileSync(path.resolve(rootDir, 'packages/core-sdk/dist/types.d.ts'), 'utf8');
@@ -115,6 +123,9 @@ const pkgJson = {
   main: "./opencad.mjs",
   module: "./opencad.mjs",
   types: "./opencad.d.ts",
+  bin: {
+    "opencad-mcp": "./opencad-mcp.mjs"
+  },
   exports: {
     ".": {
       "import": "./opencad.mjs",
@@ -122,12 +133,16 @@ const pkgJson = {
     },
     "./element": {
       "import": "./opencad-element.mjs"
+    },
+    "./mcp": {
+      "import": "./opencad-mcp.mjs"
     }
   },
   files: [
     "opencad.mjs",
     "opencad.d.ts",
     "opencad-element.mjs",
+    "opencad-mcp.mjs",
     "cad_core.wasm",
     "cad_kernel.wasm",
     "cad_kernel_single.wasm",
@@ -219,8 +234,12 @@ try {
 }
 
 // 11. Generate Single-File Offline Portable HTML (opencad-portable.html)
+// Embeds cad_kernel_single.wasm (shared=false) so file:// and non-COOP/COEP browsers work with zero LinkError.
 console.log('[dist-publish] Generating opencad-portable.html...');
-const wasmBuffer = fs.readFileSync(wasmSrc);
+const portableWasmPath = fs.existsSync(path.resolve(distPublishDir, 'cad_kernel_single.wasm'))
+  ? path.resolve(distPublishDir, 'cad_kernel_single.wasm')
+  : (fs.existsSync(wasmSingleSrc) ? wasmSingleSrc : wasmSrc);
+const wasmBuffer = fs.readFileSync(portableWasmPath);
 const wasmBase64 = wasmBuffer.toString('base64');
 
 const portableHtml = `<!DOCTYPE html>
