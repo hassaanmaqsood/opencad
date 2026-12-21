@@ -10,6 +10,8 @@ pub const cdml_get_probe_value = evaluator.cdml_get_probe_value;
 pub const cdml_get_section_view_count = evaluator.cdml_get_section_view_count;
 pub const cdml_get_section_view_json_ptr = evaluator.cdml_get_section_view_json_ptr;
 pub const cdml_get_section_view_json_len = evaluator.cdml_get_section_view_json_len;
+pub const cdml_get_materials_json_ptr = evaluator.cdml_get_materials_json_ptr;
+pub const cdml_get_materials_json_len = evaluator.cdml_get_materials_json_len;
 
 test {
     _ = xml;

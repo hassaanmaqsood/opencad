@@ -14,9 +14,10 @@ pub const SUBSHAPE_FACE = surface_brep.SUBSHAPE_FACE;
 
 pub const ERR_IMPLICIT_EMPTY_DOMAIN: u32 = 0x0501;
 pub const ERR_IMPLICIT_GRAD_ZERO: u32 = 0x0502;
+pub const ERR_FUEL_EXCEEDED: u32 = 0x0511;
 
-pub var active_octree_depth: u5 = config.default_octree_depth;
-pub var active_qef_reg: f64 = config.default_qef_reg;
+pub var active_octree_depth: u5 = config.RuntimeConfig.defaults().default_octree_depth;
+pub var active_qef_reg: f64 = config.RuntimeConfig.defaults().default_qef_reg;
 pub var last_implicit_status: u32 = 0;
 pub var last_pruned_nodes: usize = 0;
 pub var last_evaluated_leaves: usize = 0;
@@ -33,8 +34,8 @@ pub const ImplicitSolid = struct {
     scalar_expr_h: u64,
     bbox_min: Vec3d,
     bbox_max: Vec3d,
-    octree_depth: u5 = config.default_octree_depth,
-    qef_reg: f64 = config.default_qef_reg,
+    octree_depth: u5 = config.RuntimeConfig.defaults().default_octree_depth,
+    qef_reg: f64 = config.RuntimeConfig.defaults().default_qef_reg,
 };
 
 pub const PeriodicTemplate = struct {
@@ -231,7 +232,7 @@ pub fn solid_implicit_field_WithParams(
     octree_depth: u5,
     qef_reg: f64,
 ) u64 {
-    const default_repair: usize = if (config.fold_repair_enabled) config.fold_repair_iters else 0;
+    const default_repair: usize = if (config.runtime.fold_repair_enabled) config.runtime.fold_repair_iters else 0;
     return solid_implicit_field_WithOptions(scalar_expr_h, bbox_ptr, octree_depth, qef_reg, default_repair);
 }
 
@@ -261,17 +262,17 @@ pub fn solid_implicit_field_Adaptive(
     const b_min = Vec3d.init(bbox_ptr[0], bbox_ptr[1], bbox_ptr[2]);
     const b_max = Vec3d.init(bbox_ptr[3], bbox_ptr[4], bbox_ptr[5]);
 
-    const min_depth: u5 = if (min_depth_in >= config.min_octree_depth and min_depth_in <= config.max_octree_depth)
+    const min_depth: u5 = if (min_depth_in >= config.runtime.min_octree_depth and min_depth_in <= config.runtime.max_octree_depth)
         min_depth_in
     else
-        config.default_octree_depth;
+        config.runtime.default_octree_depth;
     const adapt_tol: f64 = if (adapt_tol_in > 0.0 and std.math.isFinite(adapt_tol_in)) adapt_tol_in else 0.0;
     // Adaptive octree safely permits up to depth 8 (256^3 effective crease resolution) with a hard node cap
     const max_depth: u5 = if (adapt_tol > 0.0)
         @intCast(std.math.clamp(@as(u32, max_depth_in), @as(u32, min_depth), 8))
     else
         min_depth;
-    const reg: f64 = if (qef_reg > 0.0) qef_reg else config.default_qef_reg;
+    const reg: f64 = if (qef_reg > 0.0) qef_reg else config.runtime.default_qef_reg;
     const clamped_repair_iters: usize = @min(fold_repair_iters, 16);
 
     const solid = ImplicitSolid{
@@ -455,8 +456,8 @@ const OctreeContext = struct {
     fn evalRawFiltered(self: *OctreeContext, x: f64, y: f64, z: f64) f64 {
         var raw_val = self.evalScalarExpr(x, y, z);
         if (std.math.isNan(raw_val) or (self.has_div and raw_val <= 0.0)) {
-            const delta = config.singularity_probe_delta_mm;
-            const thresh = config.singularity_neighbor_threshold;
+            const delta = config.runtime.singularity_probe_delta_mm;
+            const thresh = config.runtime.singularity_neighbor_threshold;
             const f_xp = self.evalScalarExpr(x + delta, y, z);
             if (f_xp > thresh) {
                 const f_xm = self.evalScalarExpr(x - delta, y, z);
@@ -730,11 +731,11 @@ const OctreeContext = struct {
         }
 
         var u_sol = [3]f64{ 0.0, 0.0, 0.0 };
-        const qef_rank = solveQefSvd3x3(&A, &rhs, config.qef_svd_tol, self.qef_reg, &u_sol);
+        const qef_rank = solveQefSvd3x3(&A, &rhs, config.runtime.qef_svd_tol, self.qef_reg, &u_sol);
 
         // Expand trust margin on Rank >= 2 sharp creases so ridge apices lying just across a cell
         // face are not chopped underground inside the solid.
-        const m_fac: f64 = if (qef_rank >= 2) config.qef_crease_trust_margin else config.qef_smooth_trust_margin;
+        const m_fac: f64 = if (qef_rank >= 2) config.runtime.qef_crease_trust_margin else config.runtime.qef_smooth_trust_margin;
         const margin = Vec3d.init(m_fac * self.dx, m_fac * self.dy, m_fac * self.dz);
         const box_min = cell_min.sub(margin);
         const box_max = cell_max.add(margin);
@@ -761,8 +762,8 @@ const OctreeContext = struct {
         // On Rank >= 2 sharp creases, run multi-plane active-crease Gauss-Newton re-linearization
         // by probing each crossing branch from dual_v so curved ridges snap onto BOTH intersecting
         // surfaces simultaneously instead of sliding sideways onto a single face.
-        if (!self.smooth_medial_mode and qef_rank >= 2 and config.qef_crease_gauss_newton_iters > 0) {
-            for (0..config.qef_crease_gauss_newton_iters) |_| {
+        if (!self.smooth_medial_mode and qef_rank >= 2 and config.runtime.qef_crease_gauss_newton_iters > 0) {
+            for (0..config.runtime.qef_crease_gauss_newton_iters) |_| {
                 var A2 = [9]f64{ 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 };
                 var r2 = [3]f64{ 0.0, 0.0, 0.0 };
                 var used: usize = 0;
@@ -810,7 +811,7 @@ const OctreeContext = struct {
                 if (used < 2) break;
 
                 var du = [3]f64{ 0.0, 0.0, 0.0 };
-                _ = solveQefSvd3x3(&A2, &r2, config.qef_svd_tol, self.qef_reg, &du);
+                _ = solveQefSvd3x3(&A2, &r2, config.runtime.qef_svd_tol, self.qef_reg, &du);
                 const step_v = Vec3d.init(du[0], du[1], du[2]);
                 if (step_v.length() < 1e-6 * self.cellDiag()) break;
                 dual_v = clipRayToBox(dual_v, step_v, clamp_min, clamp_max);
@@ -826,13 +827,13 @@ const OctreeContext = struct {
         const newton_trigger: f64 = if (self.smooth_medial_mode)
             1e-5 * cd
         else if (qef_rank >= 2)
-            config.qef_crease_surface_fallback_tol * @max(cd, 1e-9)
+            config.runtime.qef_crease_surface_fallback_tol * @max(cd, 1e-9)
         else
             1e-9 * cd;
         const max_newton_iters: usize = if (self.smooth_medial_mode)
-            @min(config.qef_surface_newton_iters, 3)
+            @min(config.runtime.qef_surface_newton_iters, 3)
         else
-            config.qef_surface_newton_iters;
+            config.runtime.qef_surface_newton_iters;
         const newton_stop: f64 = if (self.smooth_medial_mode) 1e-6 * cd else 1e-9 * cd;
 
         if (@abs(cur_f) >= newton_trigger) {
@@ -1145,6 +1146,10 @@ const OctreeContext = struct {
         }
 
         if (emitted_any) {
+            if (self.active_leaves.items.len >= config.runtime.max_active_leaves) {
+                config.noteBudgetClamped("max_active_leaves cap reached during implicit dual contouring");
+                return;
+            }
             self.active_leaves.append(self.alloc, .{ ix, iy, iz }) catch return;
         }
     }
@@ -1170,6 +1175,14 @@ const OctreeContext = struct {
 
     fn subdivideOctree(self: *OctreeContext, depth: u5, ix: usize, iy: usize, iz: usize, tape_off: usize) void {
         if (self.grad_zero_detected) return;
+        if (!config.consumeFuel(1)) {
+            last_implicit_status = ERR_FUEL_EXCEEDED;
+            return;
+        }
+        if (self.active_leaves.items.len >= config.runtime.max_active_leaves) {
+            config.noteBudgetClamped("max_active_leaves cap reached during octree subdivision");
+            return;
+        }
 
         const scale: usize = @as(usize, 1) << (self.max_depth - depth);
         const sx0 = ix * scale;
@@ -1322,14 +1335,14 @@ const OctreeContext = struct {
             const cB2 = p1.add(p2).add(p3).scale(1.0 / 3.0);
             const totA = @max(errA, @max(@abs(self.evalBoundedPoint(cA1.x, cA1.y, cA1.z)), @abs(self.evalBoundedPoint(cA2.x, cA2.y, cA2.z))));
             const totB = @max(errB, @max(@abs(self.evalBoundedPoint(cB1.x, cB1.y, cB1.z)), @abs(self.evalBoundedPoint(cB2.x, cB2.y, cB2.z))));
-            if (@abs(totB - totA) > config.quad_isosurface_tie_tol) break :blk (totB < totA);
+            if (@abs(totB - totA) > config.runtime.quad_isosurface_tie_tol) break :blk (totB < totA);
             break :blk (qB > qA);
         } else if (cosA > 0.995 and cosB > 0.995 and
             r0 < 2 and r1 < 2 and r2 < 2 and r3 < 2)
         blk: {
             const qA = @min(surface_brep.triQuality3D(p0, p1, p2), surface_brep.triQuality3D(p0, p2, p3));
             const qB = @min(surface_brep.triQuality3D(p0, p1, p3), surface_brep.triQuality3D(p1, p2, p3));
-            if (@abs(qB - qA) > config.quad_quality_tie_tol) {
+            if (@abs(qB - qA) > config.runtime.quad_quality_tie_tol) {
                 break :blk (qB > qA);
             }
             const d02_sq = p2.sub(p0).normSq();
@@ -1355,7 +1368,7 @@ const OctreeContext = struct {
                 @max(@abs(self.evalBoundedPoint(cB1.x, cB1.y, cB1.z)), @abs(self.evalBoundedPoint(cB2.x, cB2.y, cB2.z))),
             );
 
-            if (@abs(errB - errA) > config.quad_isosurface_tie_tol) {
+            if (@abs(errB - errA) > config.runtime.quad_isosurface_tie_tol) {
                 break :blk (errB < errA);
             }
 
@@ -1363,7 +1376,7 @@ const OctreeContext = struct {
             // so we never connect 3 collinear ridge vertices into a needle triangle with an erratic normal.
             const qA = @min(surface_brep.triQuality3D(p0, p1, p2), surface_brep.triQuality3D(p0, p2, p3));
             const qB = @min(surface_brep.triQuality3D(p0, p1, p3), surface_brep.triQuality3D(p1, p2, p3));
-            if (@abs(qB - qA) > config.quad_quality_tie_tol) {
+            if (@abs(qB - qA) > config.runtime.quad_quality_tie_tol) {
                 break :blk (qB > qA);
             }
 
@@ -1371,6 +1384,11 @@ const OctreeContext = struct {
             const d13_sq = p3.sub(p1).normSq();
             break :blk (d13_sq < d02_sq);
         };
+
+        if (brep.indices.items.len / 3 + 2 > config.runtime.max_output_triangles) {
+            config.noteBudgetClamped("max_output_triangles cap reached during dual contouring quad emission");
+            return;
+        }
 
         if (choose_b) {
             if (!flip) {
@@ -1406,7 +1424,7 @@ const OctreeContext = struct {
     /// Splitting both incident triangles conformally at the exact 2-plane tangent intersection recovers
     /// the sharp ridge while strictly preserving 2-manifold watertightness (`openE = 0`, `nonManE = 0`).
     fn recoverSubVoxelSharpEdges(self: *OctreeContext, face_id: surface_brep.TopoId) void {
-        if (!config.sharp_edge_recovery_enabled) return;
+        if (!config.runtime.sharp_edge_recovery_enabled) return;
         const brep = self.brep;
         const alloc = self.alloc;
 
@@ -1486,7 +1504,7 @@ const OctreeContext = struct {
 
                 const mid = pu.add(pv).scale(0.5);
                 const mid_err = @abs(self.evalBoundedPoint(mid.x, mid.y, mid.z));
-                if (mid_err <= config.sharp_edge_recovery_sdf_tol * @max(cd, 1e-9)) continue;
+                if (mid_err <= config.runtime.sharp_edge_recovery_sdf_tol * @max(cd, 1e-9)) continue;
 
                 // Evaluate analytical surface normals on the two smooth branches at u and v
                 var gu: [3]f64 = undefined;
@@ -1494,7 +1512,7 @@ const OctreeContext = struct {
                 const nu = self.evalSurfaceNormalAt(pu, &gu) orelse continue;
                 const nv = self.evalSurfaceNormalAt(pv, &gv) orelse continue;
                 const cos_uv = nu.dot(nv);
-                if (cos_uv >= config.sharp_edge_recovery_cos_threshold or cos_uv <= -0.95) continue;
+                if (cos_uv >= config.runtime.sharp_edge_recovery_cos_threshold or cos_uv <= -0.95) continue;
 
                 // Exact closed-form 2-plane intersection closest to `mid`:
                 //   nu . (x - pu) = 0  and  nv . (x - pv) = 0
@@ -1747,8 +1765,8 @@ const OctreeContext = struct {
         const mean_edge = edge_len_sum / @as(f64, @floatFromInt(tri_count * 3));
         if (!(mean_edge > 1e-9)) return;
         const cell_span = @max(self.dx, @max(self.dy, self.dz));
-        const min_edge_tol = config.fold_repair_needle_fraction * mean_edge;
-        const qef_weight = config.fold_repair_qef_weight;
+        const min_edge_tol = config.runtime.fold_repair_needle_fraction * mean_edge;
+        const qef_weight = config.runtime.fold_repair_qef_weight;
 
         for (0..v_count) |i| tri_offsets[i + 1] += tri_offsets[i];
         const total_refs = tri_offsets[v_count];
@@ -1927,7 +1945,7 @@ const OctreeContext = struct {
                 var cand_qef = p_bar;
                 if (valid_planes >= 3 and qef_weight > 0.0) {
                     var u_qef = [3]f64{ 0, 0, 0 };
-                    const rank = solveQefSvd3x3(&A, &rhs, config.qef_svd_tol, self.qef_reg, &u_qef);
+                    const rank = solveQefSvd3x3(&A, &rhs, config.runtime.qef_svd_tol, self.qef_reg, &u_qef);
                     if (rank > 0) {
                         var dv = Vec3d.init(u_qef[0], u_qef[1], u_qef[2]);
                         const dv_len = dv.length();
@@ -3765,8 +3783,8 @@ fn extractPeriodicMedialCell(
                         rhs[2] += d * nk.z;
                     }
                     var u_sol = [3]f64{ 0, 0, 0 };
-                    const qef_rank = solveQefSvd3x3(&A, &rhs, config.qef_svd_tol, qef_reg, &u_sol);
-                    const m_fac: f64 = if (qef_rank >= 2) config.qef_crease_trust_margin else config.qef_smooth_trust_margin;
+                    const qef_rank = solveQefSvd3x3(&A, &rhs, config.runtime.qef_svd_tol, qef_reg, &u_sol);
+                    const m_fac: f64 = if (qef_rank >= 2) config.runtime.qef_crease_trust_margin else config.runtime.qef_smooth_trust_margin;
                     const margin = Vec3d.init(m_fac * dux, m_fac * duy, m_fac * duz);
                     const clamp_min = cell_min.sub(margin);
                     const clamp_max = cell_max.add(margin);
@@ -4192,6 +4210,10 @@ fn tryMeshPeriodicThinShell(
                 al: std.mem.Allocator,
             ) !void {
                 for (uc.tris.items) |tr| {
+                    if (!config.consumeFuel(1)) {
+                        last_implicit_status = ERR_FUEL_EXCEEDED;
+                        return;
+                    }
                     var gvs: [3]u32 = undefined;
                     for (0..3) |k| {
                         const gk = GlobalKey{
@@ -5056,18 +5078,18 @@ fn tryMeshMedialOffsetShell(
     //    padded strictly outside [b_min, b_max] so grid-boundary quads get clipped cleanly by B_eff.
     var d_med: u5 = @min(max_depth, 6);
     const min_span = @min(span_x, @min(span_y, span_z));
-    const allow_tile = (d_med < 6) and (config.max_anisotropic_axis_multiplier > 1);
-    const thresh = config.anisotropic_aspect_threshold;
+    const allow_tile = (d_med < 6) and (config.runtime.max_anisotropic_axis_multiplier > 1);
+    const thresh = config.runtime.anisotropic_aspect_threshold;
     var rx: usize = if (allow_tile)
-        (if (config.max_anisotropic_axis_multiplier >= 4 and (span_x / min_span) >= 2.0 * thresh) 4 else if ((span_x / min_span) >= thresh) 2 else 1)
+        (if (config.runtime.max_anisotropic_axis_multiplier >= 4 and (span_x / min_span) >= 2.0 * thresh) 4 else if ((span_x / min_span) >= thresh) 2 else 1)
     else
         1;
     var ry: usize = if (allow_tile)
-        (if (config.max_anisotropic_axis_multiplier >= 4 and (span_y / min_span) >= 2.0 * thresh) 4 else if ((span_y / min_span) >= thresh) 2 else 1)
+        (if (config.runtime.max_anisotropic_axis_multiplier >= 4 and (span_y / min_span) >= 2.0 * thresh) 4 else if ((span_y / min_span) >= thresh) 2 else 1)
     else
         1;
     var rz: usize = if (allow_tile)
-        (if (config.max_anisotropic_axis_multiplier >= 4 and (span_z / min_span) >= 2.0 * thresh) 4 else if ((span_z / min_span) >= thresh) 2 else 1)
+        (if (config.runtime.max_anisotropic_axis_multiplier >= 4 and (span_z / min_span) >= 2.0 * thresh) 4 else if ((span_z / min_span) >= thresh) 2 else 1)
     else
         1;
 
@@ -5084,7 +5106,7 @@ fn tryMeshMedialOffsetShell(
 
     const base_n: usize = @as(usize, 1) << d_med;
     const base_cells = base_n * base_n * base_n;
-    while (rx * ry * rz * base_cells > config.max_anisotropic_grid_cells) {
+    while (rx * ry * rz * base_cells > config.runtime.max_anisotropic_grid_cells) {
         const cx = if (rx > 1) span_x / @as(f64, @floatFromInt(rx)) else 1e30;
         const cy = if (ry > 1) span_y / @as(f64, @floatFromInt(ry)) else 1e30;
         const cz = if (rz > 1) span_z / @as(f64, @floatFromInt(rz)) else 1e30;
@@ -5140,7 +5162,8 @@ fn tryMeshMedialOffsetShell(
         const c_ny = ny + 1;
         const c_nz = nz + 1;
         const total_corners = (nx + 1) * c_ny * c_nz;
-        const want_flat = total_corners <= 320_000;
+        const est_flat_bytes: u64 = @as(u64, total_corners) * 13;
+    const want_flat = total_corners <= 320_000 and est_flat_bytes <= config.runtime.max_wasm_memory_bytes / 4;
         const corner_vals: []f64 = if (want_flat) alloc.alloc(f64, total_corners) catch &.{} else &.{};
         defer if (corner_vals.len > 0) alloc.free(corner_vals);
         const corner_valid: []bool = if (want_flat) alloc.alloc(bool, total_corners) catch &.{} else &.{};
@@ -5495,23 +5518,23 @@ fn meshImplicitSolidOctree(
     const span_y = @max(1e-9, b_max.y - b_min.y);
     const span_z = @max(1e-9, b_max.z - b_min.z);
     const min_span = @min(span_x, @min(span_y, span_z));
-    const allow_tile = (max_depth < 6) and (config.max_anisotropic_axis_multiplier > 1);
-    const thresh = config.anisotropic_aspect_threshold;
+    const allow_tile = (max_depth < 6) and (config.runtime.max_anisotropic_axis_multiplier > 1);
+    const thresh = config.runtime.anisotropic_aspect_threshold;
     var rx: usize = if (allow_tile)
-        (if (config.max_anisotropic_axis_multiplier >= 4 and (span_x / min_span) >= 2.0 * thresh) 4 else if ((span_x / min_span) >= thresh) 2 else 1)
+        (if (config.runtime.max_anisotropic_axis_multiplier >= 4 and (span_x / min_span) >= 2.0 * thresh) 4 else if ((span_x / min_span) >= thresh) 2 else 1)
     else
         1;
     var ry: usize = if (allow_tile)
-        (if (config.max_anisotropic_axis_multiplier >= 4 and (span_y / min_span) >= 2.0 * thresh) 4 else if ((span_y / min_span) >= thresh) 2 else 1)
+        (if (config.runtime.max_anisotropic_axis_multiplier >= 4 and (span_y / min_span) >= 2.0 * thresh) 4 else if ((span_y / min_span) >= thresh) 2 else 1)
     else
         1;
     var rz: usize = if (allow_tile)
-        (if (config.max_anisotropic_axis_multiplier >= 4 and (span_z / min_span) >= 2.0 * thresh) 4 else if ((span_z / min_span) >= thresh) 2 else 1)
+        (if (config.runtime.max_anisotropic_axis_multiplier >= 4 and (span_z / min_span) >= 2.0 * thresh) 4 else if ((span_z / min_span) >= thresh) 2 else 1)
     else
         1;
 
     const base_cells = base_n * base_n * base_n;
-    while (rx * ry * rz * base_cells > config.max_anisotropic_grid_cells) {
+    while (rx * ry * rz * base_cells > config.runtime.max_anisotropic_grid_cells) {
         const cx = if (rx > 1) span_x / @as(f64, @floatFromInt(rx)) else 1e30;
         const cy = if (ry > 1) span_y / @as(f64, @floatFromInt(ry)) else 1e30;
         const cz = if (rz > 1) span_z / @as(f64, @floatFromInt(rz)) else 1e30;
@@ -5543,7 +5566,8 @@ fn meshImplicitSolidOctree(
     const c_ny = ny + 1;
     const c_nz = nz + 1;
     const total_corners = (nx + 1) * c_ny * c_nz;
-    const want_flat = total_corners <= 320_000;
+    const est_flat_bytes: u64 = @as(u64, total_corners) * 13;
+    const want_flat = total_corners <= 320_000 and est_flat_bytes <= config.runtime.max_wasm_memory_bytes / 4;
     const corner_vals: []f64 = if (want_flat) alloc.alloc(f64, total_corners) catch &.{} else &.{};
     defer if (corner_vals.len > 0) alloc.free(corner_vals);
     const corner_valid: []bool = if (want_flat) alloc.alloc(bool, total_corners) catch &.{} else &.{};
@@ -5625,6 +5649,12 @@ fn meshImplicitSolidOctree(
     last_domain_clipped_corners = ctx.domain_clipped_corners;
     last_singularities_filtered = ctx.singularities_filtered;
 
+    if (config.fuel_exhausted or last_implicit_status == ERR_FUEL_EXCEEDED) {
+        last_implicit_status = ERR_FUEL_EXCEEDED;
+        brep.deinit();
+        return;
+    }
+
     if (ctx.grad_zero_detected) {
         last_implicit_status = ERR_IMPLICIT_GRAD_ZERO;
         brep.deinit();
@@ -5649,6 +5679,15 @@ fn meshImplicitSolidOctree(
     //    so disjoint inside components never merge into 4-manifold bowtie pinch edges.
     const leaf_count = ctx.active_leaves.items.len;
     for (0..leaf_count) |leaf_i| {
+        if (!config.consumeFuel(1)) {
+            last_implicit_status = ERR_FUEL_EXCEEDED;
+            brep.deinit();
+            return;
+        }
+        if (brep.indices.items.len / 3 >= config.runtime.max_output_triangles) {
+            config.noteBudgetClamped("max_output_triangles cap reached in octree dual contouring");
+            break;
+        }
         const leaf = ctx.active_leaves.items[leaf_i];
         const ix = leaf[0];
         const iy = leaf[1];
@@ -5925,6 +5964,14 @@ const AdaptiveOctreeBuilder = struct {
 
     fn buildNode(self: *AdaptiveOctreeBuilder, depth: u5, cmin: Vec3d, cmax: Vec3d, tape_off: usize) u32 {
         if (self.ctx.grad_zero_detected) return 0;
+        if (!config.consumeFuel(1)) {
+            last_implicit_status = ERR_FUEL_EXCEEDED;
+            return 0;
+        }
+        if (self.leaf_count >= config.runtime.max_active_leaves) {
+            config.noteBudgetClamped("max_active_leaves cap reached in adaptive octree");
+            return 0;
+        }
         if (self.nodes.items.len >= ADAPT_MAX_NODES + 8192) return 0;
 
         const box_intervals = [3]Interval{
@@ -6263,6 +6310,12 @@ fn meshImplicitSolidAdaptiveOctree(
     last_pruned_nodes = ctx.pruned_nodes;
     last_evaluated_leaves = builder.leaf_count;
     last_adaptive_leaves = builder.leaf_count;
+
+    if (config.fuel_exhausted or last_implicit_status == ERR_FUEL_EXCEEDED) {
+        last_implicit_status = ERR_FUEL_EXCEEDED;
+        brep.deinit();
+        return;
+    }
 
     if (ctx.grad_zero_detected) {
         last_implicit_status = ERR_IMPLICIT_GRAD_ZERO;

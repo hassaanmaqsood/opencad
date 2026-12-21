@@ -53,6 +53,13 @@ jobs:
           cd kernel-zig
           zig build -Doptimize=ReleaseFast -Dstrip=true
 
+      - name: Optional Binaryen wasm-opt -Oz Check
+        run: |
+          if ! command -v wasm-opt >/dev/null 2>&1; then
+            sudo apt-get update && sudo apt-get install -y binaryen || true
+          fi
+          wasm-opt --version || echo "wasm-opt not available; using stripped Zig ReleaseFast output"
+
       - name: Build Core SDK & Kernel SDK
         run: |
           npm run build:sdk
@@ -159,6 +166,8 @@ jobs:
             dist-publish/opencad-wasm-sdk.zip
             dist-publish/opencad-examples.zip
             dist-publish/cad_core.wasm
+            dist-publish/cad_kernel.wasm
+            dist-publish/cad_kernel_single.wasm
             dist-publish/opencad.mjs
             dist-publish/opencad-element.mjs
           generate_release_notes: true

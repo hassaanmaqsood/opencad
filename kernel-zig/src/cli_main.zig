@@ -32,6 +32,7 @@ const CliOptions = struct {
     cmd: Command = .help,
     input_path: ?[]const u8 = null,
     output_path: ?[]const u8 = null,
+    config_path: ?[]const u8 = null,
     format: ?[]const u8 = null,
     view: []const u8 = "iso",
     up: ?[]const u8 = null,
@@ -134,6 +135,7 @@ fn printUsage(io: std.Io) void {
         \\
         \\COMMON OPTIONS:
         \\  -o, --output <path|->      Output file path, or '-' for stdout
+        \\  --config <path.json>       Runtime kernel config JSON overrides
         \\  --var <id=val>             Override parameter variable (repeatable)
         \\  --import <rel=path>        Register external import/asset path (repeatable)
         \\  --field <slot=file.bin>    Load binary OCFD/f32 voxel field into slot (repeatable)
@@ -181,7 +183,7 @@ fn printBashCompletions(io: std.Io, out_path: ?[]const u8) !void {
         \\  prev="${COMP_WORDS[COMP_CWORD-1]}"
         \\
         \\  local cmds="eval check export render section info completions help version"
-        \\  local flags="-o --output --var --import --field --chord-tol --angle-tol --json --format --view --up --width --height --shaded --no-shaded --hidden --centerlines --edges --highlight-open --highlight-backfaces --plane --offset --origin --normal --hatch-spacing --hatch-angle --no-bg --half-u --half-v --res -h --help -V --version"
+        \\  local flags="-o --output --config --var --import --field --chord-tol --angle-tol --json --format --view --up --width --height --shaded --no-shaded --hidden --centerlines --edges --highlight-open --highlight-backfaces --plane --offset --origin --normal --hatch-spacing --hatch-angle --no-bg --half-u --half-v --res -h --help -V --version"
         \\
         \\  if [[ ${COMP_CWORD} -eq 1 ]]; then
         \\    COMPREPLY=( $(compgen -W "${cmds}" -- "${cur}") )
@@ -259,6 +261,8 @@ fn parseArgs(alloc: std.mem.Allocator, raw_args: std.process.Args) !CliOptions {
             return opts;
         } else if (std.mem.eql(u8, arg, "-o") or std.mem.eql(u8, arg, "--output")) {
             opts.output_path = it.next() orelse return error.MissingFlagValue;
+        } else if (std.mem.eql(u8, arg, "--config")) {
+            opts.config_path = it.next() orelse return error.MissingFlagValue;
         } else if (std.mem.eql(u8, arg, "--var")) {
             const kv_str = it.next() orelse return error.MissingFlagValue;
             const kv = splitKv(kv_str) orelse return error.InvalidFlagValue;
@@ -718,11 +722,16 @@ fn runEvalOrInfo(alloc: std.mem.Allocator, io: std.Io, opts: *const CliOptions, 
             try buf.appendSlice(alloc, "}");
         }
         const sv_json = if (k.cdml_get_section_view_json_ptr()) |p| p[0..k.cdml_get_section_view_json_len()] else "[]";
+        const mat_json = if (k.cdml_get_materials_json_ptr()) |p| p[0..k.cdml_get_materials_json_len()] else "null";
+        _ = k.cad_kernel_get_effective_config(null, null);
+        const cfg_json = if (k.cad_kernel_get_effective_config_ptr()) |p| p[0..k.cad_kernel_get_effective_config_len()] else "{}";
         try buf.print(
             alloc,
-            ",\"section_views\":{s},\"mesh\":{{\"V\":{d},\"E\":{d},\"F\":{d},\"chi\":{d},\"openE\":{d},\"nmE\":{d},\"om\":{d},\"degen\":{d},\"needles\":{d},\"maxAR\":{d:.3},\"signedVolume\":{d:.6},\"bbox\":[{d:.4},{d:.4},{d:.4},{d:.4},{d:.4},{d:.4}]}}}}\n",
+            ",\"section_views\":{s},\"materials\":{s},\"effective_config\":{s},\"mesh\":{{\"V\":{d},\"E\":{d},\"F\":{d},\"chi\":{d},\"openE\":{d},\"nmE\":{d},\"om\":{d},\"degen\":{d},\"needles\":{d},\"maxAR\":{d:.3},\"signedVolume\":{d:.6},\"bbox\":[{d:.4},{d:.4},{d:.4},{d:.4},{d:.4},{d:.4}]}}}}\n",
             .{
                 sv_json,
+                mat_json,
+                cfg_json,
                 stats.v_count,
                 stats.e_count,
                 stats.f_count,
@@ -1080,6 +1089,17 @@ pub fn main(init: std.process.Init) !u8 {
 
     k.kernel_init();
     defer _ = k.cad_kernel_deinit();
+
+    if (opts.config_path) |cfg_path| {
+        const cfg_bytes = std.Io.Dir.cwd().readFileAlloc(io, cfg_path, alloc, .limited(1024 * 1024)) catch |err| {
+            printErrFmt(alloc, io, "Error: could not read --config '{s}': {s}\n", .{ cfg_path, @errorName(err) });
+            return 1;
+        };
+        if (k.cad_kernel_init_json(cfg_bytes.ptr, @intCast(cfg_bytes.len)) != .Ok) {
+            printErrFmt(alloc, io, "Error: invalid JSON in --config '{s}'\n", .{cfg_path});
+            return 1;
+        }
+    }
 
     return switch (opts.cmd) {
         .eval => try runEvalOrInfo(alloc, io, &opts, false),

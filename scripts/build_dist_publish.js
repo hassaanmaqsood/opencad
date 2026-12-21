@@ -66,13 +66,41 @@ ${dtsElement.replace(/import\s+.*?;/g, '').replace(/export\s+\*.*?;/g, '')}
 `;
 fs.writeFileSync(path.resolve(distPublishDir, 'opencad.d.ts'), combinedDts, 'utf8');
 
-// 6. Copy stripped cad_core.wasm
-console.log('[dist-publish] Copying cad_core.wasm...');
-const wasmSrc = path.resolve(rootDir, 'web-app/public/cad_core.wasm');
-if (fs.existsSync(wasmSrc)) {
-  fs.copyFileSync(wasmSrc, path.resolve(distPublishDir, 'cad_core.wasm'));
-} else {
-  throw new Error(`cad_core.wasm not found at ${wasmSrc}`);
+// 6. Copy stripped cad_core.wasm / cad_kernel.wasm / cad_kernel_single.wasm (with optional wasm-opt -Oz)
+console.log('[dist-publish] Copying WASM binaries (checking for optional wasm-opt -Oz)...');
+const wasmSrc = path.resolve(rootDir, 'web-app/public/cad_kernel.wasm');
+const wasmSingleSrc = path.resolve(rootDir, 'web-app/public/cad_kernel_single.wasm');
+if (!fs.existsSync(wasmSrc)) {
+  throw new Error(`cad_kernel.wasm not found at ${wasmSrc}`);
+}
+
+let hasWasmOpt = false;
+try {
+  execSync('wasm-opt --version', { stdio: 'ignore' });
+  hasWasmOpt = true;
+} catch {
+  hasWasmOpt = false;
+}
+
+function stageWasmBinary(srcPath, destPath, isShared) {
+  if (hasWasmOpt) {
+    const flags = isShared
+      ? '-Oz --enable-simd --enable-bulk-memory --enable-threads'
+      : '-Oz --enable-simd --enable-bulk-memory';
+    try {
+      execSync(`wasm-opt ${flags} "${srcPath}" -o "${destPath}"`, { stdio: 'inherit' });
+      return;
+    } catch (err) {
+      console.warn(`[dist-publish] wasm-opt failed on ${path.basename(srcPath)}, falling back to raw binary:`, err.message);
+    }
+  }
+  fs.copyFileSync(srcPath, destPath);
+}
+
+stageWasmBinary(wasmSrc, path.resolve(distPublishDir, 'cad_kernel.wasm'), true);
+fs.copyFileSync(path.resolve(distPublishDir, 'cad_kernel.wasm'), path.resolve(distPublishDir, 'cad_core.wasm'));
+if (fs.existsSync(wasmSingleSrc)) {
+  stageWasmBinary(wasmSingleSrc, path.resolve(distPublishDir, 'cad_kernel_single.wasm'), false);
 }
 
 // 7. Write root package.json for `npm install github:...`
@@ -99,6 +127,8 @@ const pkgJson = {
     "opencad.d.ts",
     "opencad-element.mjs",
     "cad_core.wasm",
+    "cad_kernel.wasm",
+    "cad_kernel_single.wasm",
     "README.md",
     "skill.md",
     "examples",
@@ -352,7 +382,11 @@ fs.mkdirSync(cdnDir, { recursive: true });
 fs.copyFileSync(path.resolve(distPublishDir, 'opencad.mjs'), path.resolve(cdnDir, 'opencad.mjs'));
 fs.copyFileSync(path.resolve(distPublishDir, 'opencad.d.ts'), path.resolve(cdnDir, 'opencad.d.ts'));
 fs.copyFileSync(path.resolve(distPublishDir, 'opencad-element.mjs'), path.resolve(cdnDir, 'opencad-element.mjs'));
-fs.copyFileSync(wasmSrc, path.resolve(cdnDir, 'cad_core.wasm'));
+fs.copyFileSync(path.resolve(distPublishDir, 'cad_core.wasm'), path.resolve(cdnDir, 'cad_core.wasm'));
+fs.copyFileSync(path.resolve(distPublishDir, 'cad_kernel.wasm'), path.resolve(cdnDir, 'cad_kernel.wasm'));
+if (fs.existsSync(path.resolve(distPublishDir, 'cad_kernel_single.wasm'))) {
+  fs.copyFileSync(path.resolve(distPublishDir, 'cad_kernel_single.wasm'), path.resolve(cdnDir, 'cad_kernel_single.wasm'));
+}
 fs.copyFileSync(path.resolve(distPublishDir, 'opencad-portable.html'), path.resolve(rootDir, 'web-app/dist/opencad-portable.html'));
 
 const skillSrc = path.resolve(rootDir, 'docs/reference/skill.md');

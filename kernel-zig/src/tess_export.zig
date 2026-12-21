@@ -60,8 +60,8 @@ pub var export_step_len: usize = 0;
 pub var export_stl_len: usize = 0;
 pub var export_step_is_heap: bool = false;
 pub var export_stl_is_heap: bool = false;
-pub var last_chord_tol: f32 = config.default_chord_tol_mm;
-pub var last_angle_tol: f32 = config.default_angle_tol_rad;
+pub var last_chord_tol: f32 = config.RuntimeConfig.defaults().default_chord_tol_mm;
+pub var last_angle_tol: f32 = config.RuntimeConfig.defaults().default_angle_tol_rad;
 pub const STEP_EXPORT_OFFSET: usize = 0x3F0000;
 pub const STL_EXPORT_OFFSET: usize = 0x4F0000;
 pub const STEP_MAX_SCRATCH_BYTES: usize = STL_EXPORT_OFFSET - STEP_EXPORT_OFFSET;
@@ -106,7 +106,7 @@ pub fn getSolidMesh(solid_h: u64) ?*const BRepSolid {
 /// Strictly preserves V, E, F counts (Euler-Poincaré invariant), 2-manifold edge incidence,
 /// per-triangle 192-bit TopoIds, and enclosed volume.
 pub fn cleanMeshSlivers(solid: *BRepSolid) void {
-    if (!config.sliver_cleanup_enabled or config.sliver_cleanup_passes == 0) return;
+    if (!config.runtime.sliver_cleanup_enabled or config.runtime.sliver_cleanup_passes == 0) return;
     const tri_count = solid.indices.items.len / 3;
     if (tri_count < 2 or tri_count > 120_000 or solid.vertices.items.len < 4) return;
 
@@ -152,7 +152,7 @@ pub fn cleanMeshSlivers(solid: *BRepSolid) void {
     const is_implicit = (solid.feature_hash == ((@as(u64, solid.solid_id) << 32) | 1)) and (tri_count >= 16);
 
     var any_mutated = false;
-    for (0..config.sliver_cleanup_passes) |_| {
+    for (0..config.runtime.sliver_cleanup_passes) |_| {
         edge_adj.clearRetainingCapacity();
         pos_edges.clearRetainingCapacity();
         for (0..tri_count) |t| {
@@ -234,7 +234,7 @@ pub fn cleanMeshSlivers(solid: *BRepSolid) void {
                 surface_brep.triQuality3D(pu, pv, pa),
                 surface_brep.triQuality3D(pv, pu, pb),
             );
-            if (q_old >= config.sliver_flip_quality_threshold) continue;
+            if (q_old >= config.runtime.sliver_flip_quality_threshold) continue;
 
             const n0_raw = pv.sub(pu).cross(pa.sub(pu));
             const n1_raw = pu.sub(pv).cross(pb.sub(pv));
@@ -1229,7 +1229,7 @@ pub fn solid_export_step(solid_h: u64, out_buf: *std.ArrayList(u8)) u32 {
 
             for (pts_2d.items) |q| {
                 const r_i = @sqrt((q[0] - cu) * (q[0] - cu) + (q[1] - cv) * (q[1] - cv));
-                if (@abs(r_i - rad) > config.step_cylinder_fit_tol_mm) break :cyl_blk;
+                if (@abs(r_i - rad) > config.runtime.step_cylinder_fit_tol_mm) break :cyl_blk;
             }
 
             const z_mean = z_sum / @as(f64, @floatFromInt(pts_2d.items.len));
@@ -1304,7 +1304,7 @@ pub fn solid_export_step(solid_h: u64, out_buf: *std.ArrayList(u8)) u32 {
             // Check radial residual across every vertex
             for (uniq_pts.items) |p| {
                 const err_r = @abs(p.sub(center).length() - rad);
-                if (err_r > config.step_cylinder_fit_tol_mm) break :sph_blk;
+                if (err_r > config.runtime.step_cylinder_fit_tol_mm) break :sph_blk;
             }
 
             // Ensure normals span 3D directions and match radial normal with consistent sign
@@ -1409,7 +1409,7 @@ pub fn solid_export_step(solid_h: u64, out_buf: *std.ArrayList(u8)) u32 {
                 const z = rel.dot(dir);
                 const r = rel.sub(dir.scale(z)).length();
                 const r_pred = base_r + slope * (z - z_min);
-                if (@abs(r - r_pred) > config.step_cylinder_fit_tol_mm) break :cone_blk;
+                if (@abs(r - r_pred) > config.runtime.step_cylinder_fit_tol_mm) break :cone_blk;
             }
 
             // Verify every triangle normal aligns consistently with analytic cone outward normal
@@ -1496,7 +1496,7 @@ pub fn solid_export_step(solid_h: u64, out_buf: *std.ArrayList(u8)) u32 {
                 const z = rel.dot(dir);
                 const rho = rel.sub(dir.scale(z)).length();
                 const tube_d = @sqrt((rho - maj_r) * (rho - maj_r) + z * z);
-                if (@abs(tube_d - min_r) > config.step_cylinder_fit_tol_mm) break :tor_blk;
+                if (@abs(tube_d - min_r) > config.runtime.step_cylinder_fit_tol_mm) break :tor_blk;
             }
 
             var pos_cnt: usize = 0;
@@ -1725,8 +1725,8 @@ pub fn solid_export_step(solid_h: u64, out_buf: *std.ArrayList(u8)) u32 {
                     if (nb_t >= n_tris or tris.items[nb_t].consumed or !tris.items[nb_t].is_planar) continue;
 
                     const nb = tris.items[nb_t];
-                    if (nb.nrm.dot(seed_nrm) < config.step_planar_normal_dot_tol) continue;
-                    if (@abs(seed_nrm.dot(welded_verts.items[nb.v[0]].sub(seed_p0))) > config.step_coplanar_dist_tol_mm) continue;
+                    if (nb.nrm.dot(seed_nrm) < config.runtime.step_planar_normal_dot_tol) continue;
+                    if (@abs(seed_nrm.dot(welded_verts.items[nb.v[0]].sub(seed_p0))) > config.runtime.step_coplanar_dist_tol_mm) continue;
 
                     tris.items[nb_t].consumed = true;
                     bfs_queue.append(tmp, nb_t) catch return 0;

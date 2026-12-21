@@ -78,6 +78,7 @@ var mate_connector_store: std.AutoHashMap(usize, usize) = undefined;
 var region_store: std.AutoHashMap(usize, usize) = undefined;
 var wasm_step_export_buf: std.ArrayList(u8) = .empty;
 var wasm_stl_export_buf: std.ArrayList(u8) = .empty;
+var wasm_effective_config_buf: ?[]u8 = null;
 var is_initialized: bool = false;
 var current_rollback_index: u32 = 0;
 
@@ -99,6 +100,88 @@ fn ensureInit() !void {
 
 pub export fn cad_kernel_init() CadStatus {
     ensureInit() catch return .OutOfMemory;
+    return .Ok;
+}
+
+fn syncPluginLimitsFromConfig() void {
+    var lim = plugin_registry.getLimits();
+    lim.max_wasm_memory_bytes = config.runtime.max_wasm_memory_bytes;
+    lim.max_solver_iterations = config.runtime.max_solver_iterations;
+    _ = plugin_registry.setLimits(lim);
+}
+
+pub export fn cad_kernel_init_with_config(cfg: ?*const c_abi.CadKernelConfig) CadStatus {
+    ensureInit() catch return .OutOfMemory;
+    memory_map.initControlBlock();
+    config.resetToCompiledDefaults();
+    if (cfg) |c| {
+        if (c.abi_version != 0 and c.abi_version != c_abi.CAD_KERNEL_CONFIG_ABI_VERSION) {
+            return .InvalidArguments;
+        }
+        if (c.struct_size != 0 and c.struct_size < @sizeOf(u32) * 2) {
+            return .InvalidArguments;
+        }
+        config.base_runtime.applyAbiStruct(c);
+        config.resetRuntimeToBase();
+    }
+    syncPluginLimitsFromConfig();
+    return .Ok;
+}
+
+pub export fn cad_kernel_init_json(json_ptr: ?[*]const u8, json_len: u32) CadStatus {
+    ensureInit() catch return .OutOfMemory;
+    memory_map.initControlBlock();
+    if (json_ptr == null or json_len == 0) {
+        config.resetToCompiledDefaults();
+        syncPluginLimitsFromConfig();
+        return .Ok;
+    }
+    const alloc = memory.getAllocator();
+    const raw = json_ptr.?[0..json_len];
+    config.base_runtime.applyJson(alloc, raw) catch return .InvalidArguments;
+    config.resetRuntimeToBase();
+    syncPluginLimitsFromConfig();
+    return .Ok;
+}
+
+pub export fn cad_kernel_get_effective_config_ptr() ?[*]const u8 {
+    if (wasm_effective_config_buf) |b| {
+        if (b.len > 0) return b.ptr;
+    }
+    return null;
+}
+
+pub export fn cad_kernel_get_effective_config_len() usize {
+    if (wasm_effective_config_buf) |b| return b.len;
+    return 0;
+}
+
+pub export fn cad_kernel_get_effective_config(out_ptr: ?*u32, out_len: ?*u32) CadStatus {
+    const alloc = memory.getAllocator();
+    if (wasm_effective_config_buf) |old| {
+        alloc.free(old);
+        wasm_effective_config_buf = null;
+    }
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(alloc);
+    config.runtime.writeJson(&buf, alloc) catch return .OutOfMemory;
+    const owned = buf.toOwnedSlice(alloc) catch return .OutOfMemory;
+    wasm_effective_config_buf = owned;
+
+    if (out_ptr) |op| {
+        if (@sizeOf(usize) <= 4) {
+            op.* = @intCast(@intFromPtr(owned.ptr));
+        } else {
+            // Copy into WASM-compatible scratch region for 32-bit offset callers
+            const copy_len = @min(owned.len, 4096);
+            const scratch = memory_map.getMemorySlice(memory_map.SCRATCH_OFFSET, copy_len);
+            @memcpy(scratch, owned[0..copy_len]);
+            op.* = @intCast(memory_map.SCRATCH_OFFSET);
+        }
+    }
+    if (out_len) |ol| {
+        ol.* = @intCast(owned.len);
+    }
     return .Ok;
 }
 
@@ -136,6 +219,11 @@ pub export fn cad_kernel_deinit() CadStatus {
     wasm_step_export_buf = .empty;
     wasm_stl_export_buf.deinit(alloc);
     wasm_stl_export_buf = .empty;
+    if (wasm_effective_config_buf) |old| {
+        alloc.free(old);
+        wasm_effective_config_buf = null;
+    }
+    config.resetToCompiledDefaults();
     hlr_free_buffers();
     autodiff.field_mipmap.resetAllMipmaps();
     cached_hlr_segs.deinit(alloc);
@@ -1782,7 +1870,7 @@ pub export fn cad_hlr_section_view(
     }
 
     if (solid != 0 and solid != tess_export.active_tess_solid_h) {
-        tess_export.solid_tessellate(solid, config.default_chord_tol_mm, config.default_angle_tol_rad);
+        tess_export.solid_tessellate(solid, config.runtime.default_chord_tol_mm, config.runtime.default_angle_tol_rad);
     }
 
     const pos_ptr = get_positions_ptr() orelse {
@@ -2825,6 +2913,36 @@ pub export fn cdml_get_section_view_json_len() usize {
     return cdml.cdml_get_section_view_json_len();
 }
 
+pub export fn cdml_get_materials_json_ptr() ?[*]const u8 {
+    return cdml.cdml_get_materials_json_ptr();
+}
+
+pub export fn cdml_get_materials_json_len() usize {
+    return cdml.cdml_get_materials_json_len();
+}
+
+pub export fn cdml_get_materials_json(out_ptr: ?*u32, out_len: ?*u32) u32 {
+    const ptr = cdml.cdml_get_materials_json_ptr();
+    const len = cdml.cdml_get_materials_json_len();
+    if (ptr == null or len == 0) {
+        if (out_ptr) |op| op.* = 0;
+        if (out_len) |ol| ol.* = 0;
+        return 0;
+    }
+    if (out_ptr) |op| {
+        if (@sizeOf(usize) <= 4) {
+            op.* = @intCast(@intFromPtr(ptr.?));
+        } else {
+            const copy_len = @min(len, 16384);
+            const scratch = memory_map.getMemorySlice(memory_map.SCRATCH_OFFSET, copy_len);
+            @memcpy(scratch, ptr.?[0..copy_len]);
+            op.* = @intCast(memory_map.SCRATCH_OFFSET);
+        }
+    }
+    if (out_len) |ol| ol.* = @intCast(len);
+    return 0;
+}
+
 // ============================================================================
 // a3drlib Analytical HLR, SVG/DXF Vector Export & 3D Part-Edge Exports
 // ============================================================================
@@ -3266,4 +3384,110 @@ pub export fn get_sdf_slice_ptr() ?[*]const f32 {
 pub export fn get_sdf_slice_len() usize {
     if (wasm_sdf_slice_buf) |b| return b.len;
     return 0;
+}
+
+test "Workstream 1: Runtime config clamping, 4-tier precedence, fuel abort & generic material mass_g" {
+    _ = cad_kernel_init();
+    defer _ = cad_kernel_deinit();
+    kernel_init();
+
+    // 1. Oversized runtime config clamps cleanly to HardCeilings
+    const oversized_cfg = c_abi.CadKernelConfig{
+        .default_octree_depth = 99,
+        .max_octree_depth = 99,
+        .max_output_triangles = 999_999_999,
+        .max_active_leaves = 999_999_999,
+        .eval_fuel_limit = 50_000_000,
+    };
+    try std.testing.expectEqual(CadStatus.Ok, cad_kernel_init_with_config(&oversized_cfg));
+    var cfg_ptr_u32: u32 = 0;
+    var cfg_len_u32: u32 = 0;
+    try std.testing.expectEqual(CadStatus.Ok, cad_kernel_get_effective_config(&cfg_ptr_u32, &cfg_len_u32));
+    try std.testing.expect(cfg_len_u32 > 10);
+    const eff_slice = cad_kernel_get_effective_config_ptr().?[0..cad_kernel_get_effective_config_len()];
+    try std.testing.expect(std.mem.indexOf(u8, eff_slice, "\"max_octree_depth\":7") != null);
+    try std.testing.expect(std.mem.indexOf(u8, eff_slice, "\"max_output_triangles\":2000000") != null);
+
+    // 2. Generic <material> property bag & mass_g calculation
+    const mat_doc =
+        \\<?xml version="1.0"?>
+        \\<cdml version="1.1" units="mm">
+        \\  <defs>
+        \\    <material id="alloy_alpha" name="Alloy Alpha">
+        \\      <prop name="rho" value="2.70" unit="g/cm3"/>
+        \\      <prop name="cost_per_kg" value="8.5"/>
+        \\    </material>
+        \\    <material id="alloy_beta" name="Alloy Beta">
+        \\      <prop name="rho" value="7.85" unit="g/cm3"/>
+        \\    </material>
+        \\  </defs>
+        \\  <body>
+        \\    <sketch id="sk_blk" chart="XY">
+        \\      <wire id="w_blk" closed="true" role="outer">
+        \\        <polyline pts="0 0; 20 0; 20 10; 0 10"/>
+        \\      </wire>
+        \\    </sketch>
+        \\    <brep id="blk_a" material="alloy_alpha">
+        \\      <sweep id="sw_a" sketch="sk_blk" cap-ends="true">
+        \\        <trajectory><translate x="0" y="0" z-expr="10 * v"/></trajectory>
+        \\      </sweep>
+        \\    </brep>
+        \\  </body>
+        \\  <exports><tessellate target="blk_a"/></exports>
+        \\</cdml>
+    ;
+    try std.testing.expectEqual(@as(u32, 0), cdml_eval_document(mat_doc.ptr, mat_doc.len));
+    const prev_pos_len = get_positions_len();
+    const prev_idx_len = get_indices_len();
+    try std.testing.expect(prev_pos_len > 0 and prev_idx_len > 0);
+
+    const mat_ptr = cdml_get_materials_json_ptr() orelse return error.MissingMaterialsJson;
+    const mat_json = mat_ptr[0..cdml_get_materials_json_len()];
+    // Volume = 20*10*10 = 2000 mm^3 = 2.0 cm^3; alloy_alpha mass = 5.40 g, alloy_beta mass = 15.70 g
+    try std.testing.expect(std.mem.indexOf(u8, mat_json, "\"active_material\":\"alloy_alpha\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, mat_json, "\"mass_g\":5.4") != null);
+    try std.testing.expect(std.mem.indexOf(u8, mat_json, "\"mass_g\":15.7") != null);
+
+    // 3. Tiny eval_fuel_limit = 100 deterministically returns ERR_FUEL_EXCEEDED (0x0511)
+    //    without trapping or corrupting the previous valid mesh in 0x0F0000
+    const tiny_fuel_json = "{\"eval_fuel_limit\": 100}";
+    try std.testing.expectEqual(CadStatus.Ok, cad_kernel_init_json(tiny_fuel_json.ptr, tiny_fuel_json.len));
+    const imp_doc =
+        \\<?xml version="1.0"?>
+        \\<cdml version="1.1" units="mm">
+        \\  <body>
+        \\    <implicit id="sph_fuel">
+        \\      <domain xmin="-10" ymin="-10" zmin="-10" xmax="10" ymax="10" zmax="10" octree-depth="5"/>
+        \\      <field expr="x^2 + y^2 + z^2 - 64.0"/>
+        \\    </implicit>
+        \\  </body>
+        \\  <exports><tessellate target="sph_fuel"/></exports>
+        \\</cdml>
+    ;
+    const fuel_rc = cdml_eval_document(imp_doc.ptr, imp_doc.len);
+    try std.testing.expectEqual(@as(u32, 0x0511), fuel_rc);
+    // Previous valid tessellation must still be intact!
+    try std.testing.expectEqual(prev_pos_len, get_positions_len());
+    try std.testing.expectEqual(prev_idx_len, get_indices_len());
+    const diag_slice = get_string_ptr().?[0..get_string_len()];
+    try std.testing.expect(std.mem.indexOf(u8, diag_slice, "ERR_FUEL_EXCEEDED") != null);
+
+    // 4. Tier 2 CDML <config> overrides Tier 3 runtime config (still clamped to HardCeilings)
+    const tier2_doc =
+        \\<?xml version="1.0"?>
+        \\<cdml version="1.1" units="mm">
+        \\  <config max-octree-depth="99" eval-fuel-limit="500000"/>
+        \\  <body>
+        \\    <sketch id="sk_t2" chart="XY">
+        \\      <wire id="w_t2" closed="true" role="outer"><polyline pts="0 0; 10 0; 10 10; 0 10"/></wire>
+        \\    </sketch>
+        \\    <brep id="blk_t2">
+        \\      <sweep id="sw_t2" sketch="sk_t2" cap-ends="true"><trajectory><translate x="0" y="0" z-expr="5 * v"/></trajectory></sweep>
+        \\    </brep>
+        \\  </body>
+        \\</cdml>
+    ;
+    try std.testing.expectEqual(@as(u32, 0), cdml_eval_document(tier2_doc.ptr, tier2_doc.len));
+    try std.testing.expectEqual(config.HardCeilings.max_octree_depth, config.runtime.max_octree_depth);
+    try std.testing.expectEqual(@as(u32, 500_000), config.runtime.eval_fuel_limit);
 }

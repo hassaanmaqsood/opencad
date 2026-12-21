@@ -8,7 +8,7 @@ function clampNum(val: unknown, fallback: number, min: number, max: number): num
 const creaseNormalsAngleDeg = clampNum(rawConfig?.viewport?.crease_normals_angle_deg, 35.0, 5.0, 85.0);
 const wasmInitialMemoryPages = Math.round(clampNum(rawConfig?.wasm?.initial_memory_pages, 128, 64, 512));
 const wasmMaxMemoryPages = Math.round(
-  clampNum(rawConfig?.wasm?.max_memory_pages, 2048, wasmInitialMemoryPages, 4096)
+  clampNum(rawConfig?.wasm?.max_memory_pages, 4096, wasmInitialMemoryPages, 8192)
 );
 
 export const OPENCAD_CONFIG = {

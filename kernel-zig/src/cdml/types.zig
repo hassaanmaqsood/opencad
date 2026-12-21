@@ -44,6 +44,8 @@ pub const ERR_IMPLICIT_EMPTY_DOMAIN: u32 = 0x0501;
 pub const ERR_IMPLICIT_GRAD_ZERO: u32 = 0x0502;
 pub const ERR_PROBE_INVALID_TARGET: u32 = 0x0503;
 pub const ERR_PROBE_NO_MATCH: u32 = 0x0504;
+pub const ERR_FUEL_EXCEEDED: u32 = 0x0511;
+pub const CDML_WARN_BUDGET_CLAMPED: u32 = 0x0512;
 
 pub fn getErrorName(code: u32) []const u8 {
     return switch (code) {
@@ -77,6 +79,8 @@ pub fn getErrorName(code: u32) []const u8 {
         ERR_IMPLICIT_GRAD_ZERO => "ERR_IMPLICIT_GRAD_ZERO",
         ERR_PROBE_INVALID_TARGET => "ERR_PROBE_INVALID_TARGET",
         ERR_PROBE_NO_MATCH => "ERR_PROBE_NO_MATCH",
+        ERR_FUEL_EXCEEDED => "ERR_FUEL_EXCEEDED",
+        CDML_WARN_BUDGET_CLAMPED => "CDML_WARN_BUDGET_CLAMPED",
         else => "ERR_UNKNOWN",
     };
 }

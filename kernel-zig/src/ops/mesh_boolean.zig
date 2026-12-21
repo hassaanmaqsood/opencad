@@ -1,4 +1,5 @@
 const std = @import("std");
+const config = @import("../config.zig");
 const nurbs = @import("../geom/nurbs.zig");
 const topo_id = @import("../topo/topo_id.zig");
 const predicates = @import("../math/predicates.zig");
@@ -3721,6 +3722,7 @@ pub fn booleanArrange(
             try stack.append(work_alloc, .{ .a = 0, .b = 0 });
 
             while (stack.items.len > 0) {
+                if (!config.consumeFuel(1)) return error.FuelExceeded;
                 const p = stack.pop().?;
                 const na = bvh_a.nodes.items[p.a];
                 const nb = bvh_b.nodes.items[p.b];
@@ -3735,6 +3737,7 @@ pub fn booleanArrange(
                         const amin = Vec3d.init(@min(ap0[0], @min(ap1[0], ap2[0])), @min(ap0[1], @min(ap1[1], ap2[1])), @min(ap0[2], @min(ap1[2], ap2[2])));
                         const amax = Vec3d.init(@max(ap0[0], @max(ap1[0], ap2[0])), @max(ap0[1], @max(ap1[1], ap2[1])), @max(ap0[2], @max(ap1[2], ap2[2])));
                         for (bvh_b.tri_indices[nb.left_or_start .. nb.left_or_start + nb.count]) |ib_idx| {
+                            if (!config.consumeFuel(1)) return error.FuelExceeded;
                             const tb_v = st.tris.items[ib_idx].v;
                             const bp0 = st.coords_f64.items[tb_v[0]];
                             const bp1 = st.coords_f64.items[tb_v[1]];
@@ -3777,11 +3780,16 @@ pub fn booleanArrange(
         var cdt_diag = CdtDiagStats{};
 
         for (0..st.tris.items.len) |ti| {
+            if (!config.consumeFuel(1)) return error.FuelExceeded;
             sub_buf.clearRetainingCapacity();
             try triangulateArrangedTriangle(&st, work_alloc, tri_scratch.allocator(), @intCast(ti), &sub_buf, &cdt_diag);
             _ = tri_scratch.reset(.retain_capacity);
             const orig = st.tris.items[ti];
             for (sub_buf.items) |sv| {
+                if (arr_tris.items.len >= @as(usize, config.runtime.max_output_triangles) * 2) {
+                    config.noteBudgetClamped("max_output_triangles budget exceeded during boolean arrangement");
+                    break;
+                }
                 try arr_tris.append(work_alloc, ArrangedTri.init(sv, @intCast(ti), orig.operand, false, true));
             }
         }
@@ -4093,8 +4101,13 @@ pub fn booleanArrange(
     }
 
     for (kept_tris.items) |tr| {
+        if (!config.consumeFuel(1)) return error.FuelExceeded;
         if (!tr.isAlive()) continue;
         if (tr.v[0] == tr.v[1] or tr.v[1] == tr.v[2] or tr.v[2] == tr.v[0]) continue;
+        if (out.indices.items.len / 3 >= config.runtime.max_output_triangles) {
+            config.noteBudgetClamped("max_output_triangles cap reached in boolean mesh emission");
+            break;
+        }
 
         const orig = st.tris.items[tr.origTri()];
         const src_ref = if (orig.operand == 0) src_a else src_b;

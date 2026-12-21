@@ -92,7 +92,7 @@ fn loadPrecompileConfig(b: *std.Build, config_rel_path: []const u8) PrecompileCo
     cfg.tessellation.sliver_cleanup_passes = std.math.clamp(cfg.tessellation.sliver_cleanup_passes, 0, 16);
     cfg.viewport.crease_normals_angle_deg = std.math.clamp(cfg.viewport.crease_normals_angle_deg, 5.0, 85.0);
     cfg.wasm.initial_memory_pages = std.math.clamp(cfg.wasm.initial_memory_pages, 64, 512);
-    cfg.wasm.max_memory_pages = std.math.clamp(cfg.wasm.max_memory_pages, cfg.wasm.initial_memory_pages, 4096);
+    cfg.wasm.max_memory_pages = std.math.clamp(cfg.wasm.max_memory_pages, cfg.wasm.initial_memory_pages, 8192);
 
     return cfg;
 }
@@ -144,6 +144,8 @@ pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
     const strip = b.option(bool, "strip", "Strip debug symbols") orelse true;
+    const wasm_small = b.option(bool, "wasm-small", "Optimize WebAssembly targets with ReleaseSmall") orelse false;
+    const wasm_optimize: std.builtin.OptimizeMode = if (wasm_small) .ReleaseSmall else .ReleaseFast;
     const config_path = b.option([]const u8, "config", "Path to pre-compile opencad.config.json (relative to kernel-zig)") orelse "../opencad.config.json";
 
     const pre_cfg = loadPrecompileConfig(b, config_path);
@@ -228,56 +230,93 @@ pub fn build(b: *std.Build) void {
     const run_main_test_harden = b.addRunArtifact(main_test_harden);
     harden_step.dependOn(&run_main_test_harden.step);
 
-    // WebAssembly target (wasm32-freestanding)
-    var wasm_target_query: std.Target.Query = .{
+    // WebAssembly targets (wasm32-freestanding):
+    // 1. Canonical shared-memory `cad_kernel.wasm` (compiled once; also aliased as `cad_core.wasm` for backward compat)
+    // 2. Single-threaded non-shared `cad_kernel_single.wasm` (no `atomics` feature) for non-COOP/COEP browser embeds
+    var wasm_shared_query: std.Target.Query = .{
         .cpu_arch = .wasm32,
         .os_tag = .freestanding,
     };
     const wasm_features = std.Target.wasm.Feature;
-    wasm_target_query.cpu_features_add.addFeature(@intFromEnum(wasm_features.atomics));
-    wasm_target_query.cpu_features_add.addFeature(@intFromEnum(wasm_features.bulk_memory));
-    wasm_target_query.cpu_features_add.addFeature(@intFromEnum(wasm_features.simd128));
-    const wasm_target = b.resolveTargetQuery(wasm_target_query);
+    wasm_shared_query.cpu_features_add.addFeature(@intFromEnum(wasm_features.atomics));
+    wasm_shared_query.cpu_features_add.addFeature(@intFromEnum(wasm_features.bulk_memory));
+    wasm_shared_query.cpu_features_add.addFeature(@intFromEnum(wasm_features.simd128));
+    const wasm_shared_target = b.resolveTargetQuery(wasm_shared_query);
 
-    const wasm_targets = [_]struct {
-        name: []const u8,
-        src: []const u8,
-        out_name: []const u8,
-    }{
-        .{ .name = "cad_kernel", .src = "src/main.zig", .out_name = "cad_kernel.wasm" },
-        .{ .name = "cad_core", .src = "src/main.zig", .out_name = "cad_core.wasm" },
+    const wasm_mod = b.createModule(.{
+        .root_source_file = b.path("src/main.zig"),
+        .target = wasm_shared_target,
+        .optimize = wasm_optimize,
+        .strip = strip,
+    });
+    wasm_mod.addOptions("build_config", build_config_opts);
+
+    const wasm = b.addExecutable(.{
+        .name = "cad_kernel",
+        .root_module = wasm_mod,
+    });
+    wasm.entry = .disabled;
+    wasm.rdynamic = true;
+    wasm.import_memory = true;
+    wasm.export_memory = true;
+    wasm.shared_memory = true;
+    wasm.global_base = 0x600000;
+    wasm.stack_size = 0x0E0000;
+    wasm.initial_memory = @as(u64, pre_cfg.wasm.initial_memory_pages) * 65536;
+    wasm.max_memory = @as(u64, pre_cfg.wasm.max_memory_pages) * 65536;
+
+    b.installArtifact(wasm);
+    // Deduplicate cad_core.wasm: alias the single compiled cad_kernel.wasm binary without compiling main.zig twice
+    const install_core_alias = b.addInstallBinFile(wasm.getEmittedBin(), "cad_core.wasm");
+    b.getInstallStep().dependOn(&install_core_alias.step);
+
+    const copy_kernel_pub = b.addSystemCommand(&[_][]const u8{"cp"});
+    copy_kernel_pub.addFileArg(wasm.getEmittedBin());
+    copy_kernel_pub.addArg("../web-app/public/cad_kernel.wasm");
+    b.getInstallStep().dependOn(&copy_kernel_pub.step);
+
+    const copy_core_pub = b.addSystemCommand(&[_][]const u8{"cp"});
+    copy_core_pub.addFileArg(wasm.getEmittedBin());
+    copy_core_pub.addArg("../web-app/public/cad_core.wasm");
+    b.getInstallStep().dependOn(&copy_core_pub.step);
+
+    // Non-shared single-threaded WASM target (no atomics, shared_memory = false)
+    var wasm_single_query: std.Target.Query = .{
+        .cpu_arch = .wasm32,
+        .os_tag = .freestanding,
     };
+    wasm_single_query.cpu_features_add.addFeature(@intFromEnum(wasm_features.bulk_memory));
+    wasm_single_query.cpu_features_add.addFeature(@intFromEnum(wasm_features.simd128));
+    const wasm_single_target = b.resolveTargetQuery(wasm_single_query);
 
-    inline for (wasm_targets) |wt| {
-        const wasm_mod = b.createModule(.{
-            .root_source_file = b.path(wt.src),
-            .target = wasm_target,
-            .optimize = .ReleaseFast,
-            .strip = strip,
-        });
-        wasm_mod.addOptions("build_config", build_config_opts);
+    const wasm_single_mod = b.createModule(.{
+        .root_source_file = b.path("src/main.zig"),
+        .target = wasm_single_target,
+        .optimize = wasm_optimize,
+        .strip = strip,
+    });
+    wasm_single_mod.addOptions("build_config", build_config_opts);
 
-        const wasm = b.addExecutable(.{
-            .name = wt.name,
-            .root_module = wasm_mod,
-        });
-        wasm.entry = .disabled;
-        wasm.rdynamic = true;
-        wasm.import_memory = true;
-        wasm.export_memory = true;
-        wasm.shared_memory = true;
-        wasm.global_base = 0x600000;
-        wasm.stack_size = 0x0E0000;
-        wasm.initial_memory = @as(u64, pre_cfg.wasm.initial_memory_pages) * 65536;
-        wasm.max_memory = @as(u64, pre_cfg.wasm.max_memory_pages) * 65536;
+    const wasm_single = b.addExecutable(.{
+        .name = "cad_kernel_single",
+        .root_module = wasm_single_mod,
+    });
+    wasm_single.entry = .disabled;
+    wasm_single.rdynamic = true;
+    wasm_single.import_memory = true;
+    wasm_single.export_memory = true;
+    wasm_single.shared_memory = false;
+    wasm_single.global_base = 0x600000;
+    wasm_single.stack_size = 0x0E0000;
+    wasm_single.initial_memory = @as(u64, pre_cfg.wasm.initial_memory_pages) * 65536;
+    wasm_single.max_memory = @as(u64, pre_cfg.wasm.max_memory_pages) * 65536;
 
-        b.installArtifact(wasm);
+    b.installArtifact(wasm_single);
 
-        const copy_cmd = b.addSystemCommand(&[_][]const u8{ "cp" });
-        copy_cmd.addFileArg(wasm.getEmittedBin());
-        copy_cmd.addArg(b.fmt("../web-app/public/{s}", .{wt.out_name}));
-        b.getInstallStep().dependOn(&copy_cmd.step);
-    }
+    const copy_single_pub = b.addSystemCommand(&[_][]const u8{"cp"});
+    copy_single_pub.addFileArg(wasm_single.getEmittedBin());
+    copy_single_pub.addArg("../web-app/public/cad_kernel_single.wasm");
+    b.getInstallStep().dependOn(&copy_single_pub.step);
 
     // Native Linux Headless CLI executable (`zig build cli -Doptimize=ReleaseFast`)
     const cli_kernel_mod = b.createModule(.{

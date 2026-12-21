@@ -44,6 +44,6 @@
   },
   "wasm": {
     "initial_memory_pages": 128,
-    "max_memory_pages": 4096
+    "max_memory_pages": 8192
   }
 }

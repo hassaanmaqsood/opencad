@@ -579,6 +579,27 @@ pub const CadLodLevel = enum(c_int) {
     Fine = 2,
 };
 
+pub const CAD_KERNEL_CONFIG_ABI_VERSION: u32 = 1;
+
+pub const CadKernelConfig = extern struct {
+    struct_size: u32 = @sizeOf(CadKernelConfig),
+    abi_version: u32 = CAD_KERNEL_CONFIG_ABI_VERSION,
+    default_octree_depth: u32 = 0,
+    max_octree_depth: u32 = 0,
+    default_qef_reg: f64 = 0.0,
+    sharp_edge_recovery: u32 = 0, // 0 = keep default, 1 = enable, 2 = disable
+    fold_repair_iters: u32 = 0,
+    default_chord_tol_mm: f32 = 0.0,
+    default_angle_tol_rad: f32 = 0.0,
+    sliver_cleanup_passes: u32 = 0,
+    viewport_crease_angle_deg: f32 = 0.0,
+    max_wasm_memory_bytes: u64 = 0,
+    max_active_leaves: u32 = 0,
+    max_output_triangles: u32 = 0,
+    max_solver_iterations: u32 = 0,
+    eval_fuel_limit: u32 = 0,
+};
+
 pub const CadKernelLimits = extern struct {
     max_wasm_memory_bytes: u64,
     max_solver_iterations: u32,

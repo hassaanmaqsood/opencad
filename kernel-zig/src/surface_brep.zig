@@ -5040,7 +5040,12 @@ pub fn materializeCsgNode(
     const solid_id: u32 = @intCast(handle & 0xFFFFFFFF);
     var out = if (left_mesh != null and right_mesh != null and node.right != node.left and
         left_mesh.?.indices.items.len > 0 and right_mesh.?.indices.items.len > 0)
-        try mesh_boolean.booleanArrange(allocator, left_mesh.?, right_mesh.?, node.op, node.left, node.right, solid_id)
+        mesh_boolean.booleanArrange(allocator, left_mesh.?, right_mesh.?, node.op, node.left, node.right, solid_id) catch |err| {
+            if (err == error.FuelExceeded) {
+                last_brep_status = 0x0511;
+            }
+            return err;
+        }
     else if (left_mesh) |lm| blk: {
         if (node.op == 2 and node.right != node.left and (right_mesh == null or right_mesh.?.indices.items.len == 0)) {
             break :blk BRepSolid.init(allocator, solid_id);

@@ -155,13 +155,57 @@ typedef struct cad_brep_stats_s {
 } cad_brep_stats_t;
 
 /* ------------------------------------------------------------------------- */
-/* Kernel Initialization and Feature-Flag Routing                            */
+/* Kernel Initialization, Runtime Configuration & Feature-Flag Routing       */
 /* ------------------------------------------------------------------------- */
+
+#define CAD_KERNEL_CONFIG_ABI_VERSION 1U
+
+/**
+ * @brief Versioned runtime kernel configuration descriptor.
+ * Passing NULL to cad_kernel_init_with_config or setting numeric fields to 0
+ * inherits compiled opencad.config.json defaults. All fields are clamped to
+ * compile-time HardCeilings.
+ * For sharp_edge_recovery: 0 = keep default, 1 = enable, 2 = disable.
+ */
+typedef struct cad_kernel_config_s {
+    uint32_t struct_size;
+    uint32_t abi_version;
+    uint32_t default_octree_depth;
+    uint32_t max_octree_depth;
+    double   default_qef_reg;
+    uint32_t sharp_edge_recovery;
+    uint32_t fold_repair_iters;
+    float    default_chord_tol_mm;
+    float    default_angle_tol_rad;
+    uint32_t sliver_cleanup_passes;
+    float    viewport_crease_angle_deg;
+    uint64_t max_wasm_memory_bytes;
+    uint32_t max_active_leaves;
+    uint32_t max_output_triangles;
+    uint32_t max_solver_iterations;
+    uint32_t eval_fuel_limit;
+} cad_kernel_config_t;
 
 /**
  * @brief Initialize the CAD kernel subsystem and allocator.
  */
 cad_status_t cad_kernel_init(void);
+
+/**
+ * @brief Initialize the CAD kernel with runtime configuration overrides.
+ */
+cad_status_t cad_kernel_init_with_config(const cad_kernel_config_t* cfg);
+
+/**
+ * @brief Initialize/update runtime configuration from a UTF-8 JSON object.
+ */
+cad_status_t cad_kernel_init_json(const char* json_ptr, uint32_t json_len);
+
+/**
+ * @brief Serialize the active clamped runtime configuration to JSON.
+ * Writes buffer address/offset to *out_ptr and byte length to *out_len.
+ */
+cad_status_t cad_kernel_get_effective_config(uint32_t* out_ptr, uint32_t* out_len);
 
 /**
  * @brief Deinitialize the CAD kernel subsystem and reclaim all registry memory.

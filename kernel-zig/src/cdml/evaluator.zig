@@ -119,6 +119,48 @@ pub const Curve3DDef = struct {
     line: u32 = 0,
 };
 
+pub const MaterialProp = struct {
+    name: []u8,
+    num_value: ?f64 = null,
+    str_value: []u8,
+    unit: []u8,
+
+    pub fn deinit(self: *MaterialProp, alloc: std.mem.Allocator) void {
+        alloc.free(self.name);
+        alloc.free(self.str_value);
+        alloc.free(self.unit);
+    }
+};
+
+pub const MaterialDef = struct {
+    id: []u8,
+    name: []u8,
+    color: []u8,
+    props: std.ArrayList(MaterialProp),
+
+    pub fn deinit(self: *MaterialDef, alloc: std.mem.Allocator) void {
+        alloc.free(self.id);
+        alloc.free(self.name);
+        alloc.free(self.color);
+        for (self.props.items) |*p| p.deinit(alloc);
+        self.props.deinit(alloc);
+    }
+
+    pub fn getDensityGCm3(self: *const MaterialDef) ?f64 {
+        for (self.props.items) |p| {
+            if (std.mem.eql(u8, p.name, "rho") or std.mem.eql(u8, p.name, "density")) {
+                if (p.num_value) |v| {
+                    if (std.ascii.eqlIgnoreCase(p.unit, "kg/m3") or std.ascii.eqlIgnoreCase(p.unit, "kg/m^3")) {
+                        return v / 1000.0;
+                    }
+                    return v;
+                }
+            }
+        }
+        return null;
+    }
+};
+
 pub const DocumentEvaluator = struct {
     allocator: std.mem.Allocator,
     root_node: ?*XmlNode = null,
@@ -135,7 +177,12 @@ pub const DocumentEvaluator = struct {
     probes: std.StringHashMap(ProbeDef),
     section_views: std.ArrayList(SectionViewDef),
     section_views_json_buf: ?[]u8 = null,
+    materials: std.ArrayList(MaterialDef),
+    solid_materials: std.StringHashMap([]const u8),
+    active_material_id: ?[]const u8 = null,
+    materials_json_buf: ?[]u8 = null,
     solids: std.StringHashMap(u64),
+    owned_import_var_ids: std.ArrayList([]u8),
 
     // Variable index and constant mappings for autodiff evaluation
     var_indices: std.StringHashMap(u32),
@@ -161,7 +208,12 @@ pub const DocumentEvaluator = struct {
             .probes = std.StringHashMap(ProbeDef).init(allocator),
             .section_views = .empty,
             .section_views_json_buf = null,
+            .materials = .empty,
+            .solid_materials = std.StringHashMap([]const u8).init(allocator),
+            .active_material_id = null,
+            .materials_json_buf = null,
             .solids = std.StringHashMap(u64).init(allocator),
+            .owned_import_var_ids = .empty,
             .var_indices = std.StringHashMap(u32).init(allocator),
             .var_values = .empty,
             .const_values = std.StringHashMap(f64).init(allocator),
@@ -188,6 +240,15 @@ pub const DocumentEvaluator = struct {
             self.allocator.free(jbuf);
             self.section_views_json_buf = null;
         }
+        for (self.materials.items) |*m| m.deinit(self.allocator);
+        self.materials.deinit(self.allocator);
+        self.solid_materials.deinit();
+        if (self.materials_json_buf) |mbuf| {
+            self.allocator.free(mbuf);
+            self.materials_json_buf = null;
+        }
+        for (self.owned_import_var_ids.items) |vid| self.allocator.free(vid);
+        self.owned_import_var_ids.deinit(self.allocator);
         var it_sol = self.solids.valueIterator();
         while (it_sol.next()) |sh| {
             const h = sh.*;
@@ -229,6 +290,7 @@ pub const DocumentEvaluator = struct {
     }
 
     pub fn evaluateExpression(self: *DocumentEvaluator, expr_str: []const u8, context: autodiff.ExprContext) !f64 {
+        if (!config.consumeFuel(1)) return error.FuelExceeded;
         const clean = std.mem.trim(u8, expr_str, " \t\r\n");
         if (clean.len == 0) return 0.0;
 
@@ -367,10 +429,143 @@ pub fn clearRegisteredImports() void {
     }
 }
 
+fn applyDocumentConfigNode(node: *const XmlNode) void {
+    if (node.getAttr("default-octree-depth") orelse node.getAttr("default_octree_depth")) |s| {
+        if (std.fmt.parseInt(u32, s, 10)) |v| {
+            config.runtime.default_octree_depth = @intCast(std.math.clamp(v, @as(u32, config.HardCeilings.min_octree_depth), @as(u32, config.HardCeilings.max_octree_depth)));
+        } else |_| {}
+    }
+    if (node.getAttr("max-octree-depth") orelse node.getAttr("max_octree_depth")) |s| {
+        if (std.fmt.parseInt(u32, s, 10)) |v| {
+            config.runtime.max_octree_depth = @intCast(std.math.clamp(v, @as(u32, config.HardCeilings.min_octree_depth), @as(u32, config.HardCeilings.max_octree_depth)));
+        } else |_| {}
+    }
+    if (node.getAttr("default-qef-reg") orelse node.getAttr("default_qef_reg")) |s| {
+        if (std.fmt.parseFloat(f64, s)) |v| config.runtime.default_qef_reg = v else |_| {}
+    }
+    if (node.getAttr("sharp-edge-recovery") orelse node.getAttr("sharp_edge_recovery")) |s| {
+        if (std.mem.eql(u8, s, "false") or std.mem.eql(u8, s, "0")) {
+            config.runtime.sharp_edge_recovery_enabled = false;
+        } else if (std.mem.eql(u8, s, "true") or std.mem.eql(u8, s, "1")) {
+            config.runtime.sharp_edge_recovery_enabled = true;
+        }
+    }
+    if (node.getAttr("fold-repair-iters") orelse node.getAttr("fold_repair_iters")) |s| {
+        if (std.fmt.parseInt(usize, s, 10)) |v| {
+            config.runtime.fold_repair_iters = v;
+            config.runtime.fold_repair_enabled = v > 0;
+        } else |_| {}
+    }
+    if (node.getAttr("chord-tol") orelse node.getAttr("default_chord_tol_mm")) |s| {
+        if (std.fmt.parseFloat(f32, s)) |v| config.runtime.default_chord_tol_mm = v else |_| {}
+    }
+    if (node.getAttr("angle-tol") orelse node.getAttr("default_angle_tol_rad")) |s| {
+        if (std.fmt.parseFloat(f32, s)) |v| config.runtime.default_angle_tol_rad = v else |_| {}
+    }
+    if (node.getAttr("sliver-cleanup-passes") orelse node.getAttr("sliver_cleanup_passes")) |s| {
+        if (std.fmt.parseInt(usize, s, 10)) |v| {
+            config.runtime.sliver_cleanup_passes = v;
+            config.runtime.sliver_cleanup_enabled = v > 0;
+        } else |_| {}
+    }
+    if (node.getAttr("max-active-leaves") orelse node.getAttr("max_active_leaves")) |s| {
+        if (std.fmt.parseInt(u32, s, 10)) |v| config.runtime.max_active_leaves = v else |_| {}
+    }
+    if (node.getAttr("max-output-triangles") orelse node.getAttr("max_output_triangles")) |s| {
+        if (std.fmt.parseInt(u32, s, 10)) |v| config.runtime.max_output_triangles = v else |_| {}
+    }
+    if (node.getAttr("max-solver-iterations") orelse node.getAttr("max_solver_iterations")) |s| {
+        if (std.fmt.parseInt(u32, s, 10)) |v| config.runtime.max_solver_iterations = v else |_| {}
+    }
+    if (node.getAttr("eval-fuel-limit") orelse node.getAttr("eval_fuel_limit")) |s| {
+        if (std.fmt.parseInt(u32, s, 10)) |v| config.runtime.eval_fuel_limit = v else |_| {}
+    }
+    config.runtime.clampToHardCeilings();
+}
+
+fn ingestMaterialNode(ev: *DocumentEvaluator, node: *const XmlNode, prefix: ?[]const u8) void {
+    const alloc = ev.allocator;
+    const raw_id = node.getAttr("id") orelse return;
+    const id_owned = if (prefix) |p|
+        (std.fmt.allocPrint(alloc, "{s}.{s}", .{ p, raw_id }) catch return)
+    else
+        (alloc.dupe(u8, raw_id) catch return);
+    const name_owned = alloc.dupe(u8, node.getAttr("name") orelse raw_id) catch {
+        alloc.free(id_owned);
+        return;
+    };
+    const color_owned = alloc.dupe(u8, node.getAttr("color") orelse "") catch {
+        alloc.free(id_owned);
+        alloc.free(name_owned);
+        return;
+    };
+
+    var mat = MaterialDef{
+        .id = id_owned,
+        .name = name_owned,
+        .color = color_owned,
+        .props = .empty,
+    };
+
+    const appendProp = struct {
+        fn add(a: std.mem.Allocator, list: *std.ArrayList(MaterialProp), pname: []const u8, pval: []const u8, punit: []const u8) void {
+            const nk = a.dupe(u8, pname) catch return;
+            const vk = a.dupe(u8, pval) catch {
+                a.free(nk);
+                return;
+            };
+            const uk = a.dupe(u8, punit) catch {
+                a.free(nk);
+                a.free(vk);
+                return;
+            };
+            const num = std.fmt.parseFloat(f64, std.mem.trim(u8, pval, " \t\r\n")) catch null;
+            list.append(a, .{
+                .name = nk,
+                .num_value = num,
+                .str_value = vk,
+                .unit = uk,
+            }) catch {
+                a.free(nk);
+                a.free(vk);
+                a.free(uk);
+            };
+        }
+    }.add;
+
+    if (node.getAttr("rho")) |r| {
+        appendProp(alloc, &mat.props, "rho", r, node.getAttr("rho-unit") orelse "g/cm3");
+    } else if (node.getAttr("density")) |d| {
+        appendProp(alloc, &mat.props, "rho", d, node.getAttr("density-unit") orelse "g/cm3");
+    }
+
+    for (node.children.items) |ch| {
+        if (!std.mem.eql(u8, ch.tag, "prop")) continue;
+        const pname = ch.getAttr("name") orelse continue;
+        const pval = ch.getAttr("value") orelse std.mem.trim(u8, ch.text, " \t\r\n");
+        const punit = ch.getAttr("unit") orelse "";
+        appendProp(alloc, &mat.props, pname, pval, punit);
+    }
+
+    // Replace existing material with same id if redefined
+    for (ev.materials.items, 0..) |*existing, idx| {
+        if (std.mem.eql(u8, existing.id, mat.id)) {
+            existing.deinit(alloc);
+            ev.materials.items[idx] = mat;
+            return;
+        }
+    }
+    ev.materials.append(alloc, mat) catch {
+        mat.deinit(alloc);
+    };
+}
+
 pub fn cdml_eval_document(xml_ptr: [*]const u8, xml_len: usize) u32 {
     const alloc = memory.getAllocator();
     const raw_src = xml_ptr[0..xml_len];
 
+    // Tier 3/4 baseline reset before parsing document Tier 2 overrides
+    config.resetRuntimeToBase();
     active_diagnostic = .{ .code = types.CDML_OK };
 
     // Transparently lower CDML-C compact syntax into canonical XML before XmlParser
@@ -432,6 +627,18 @@ pub fn cdml_eval_document(xml_ptr: [*]const u8, xml_len: usize) u32 {
     var ev = &active_evaluator.?;
     ev.root_node = root;
     ev.owned_compact_xml = owned_compact;
+    if (root.getAttr("material")) |m_id| {
+        ev.active_material_id = m_id;
+    }
+
+    // Tier 2: Per-Model CDML <config> / <solver-policy> override (clamped to HardCeilings)
+    if (root.findChild("config")) |cfg_node| applyDocumentConfigNode(cfg_node);
+    if (root.findChild("solver-policy")) |sp_node| applyDocumentConfigNode(sp_node);
+    if (root.findChild("defs")) |defs_cfg_parent| {
+        if (defs_cfg_parent.findChild("config")) |cfg_node| applyDocumentConfigNode(cfg_node);
+        if (defs_cfg_parent.findChild("solver-policy")) |sp_node| applyDocumentConfigNode(sp_node);
+    }
+    config.resetEvalBudget();
 
     // 4. Process <imports> (§2a)
     if (root.findChild("imports")) |imports_node| {
@@ -526,14 +733,23 @@ pub fn cdml_eval_document(xml_ptr: [*]const u8, xml_len: usize) u32 {
                         const val = std.fmt.parseFloat(f64, val_str) catch 0.0;
 
                         if (ev.vars.contains(full_id)) {
-                            setDiagnostic(types.ERR_IMPORT_CONFLICT, full_id, "Imported identifier conflicts with existing definition", imp.line);
+                            alloc.free(full_id);
+                            setDiagnostic(types.ERR_IMPORT_CONFLICT, raw_id, "Imported identifier conflicts with existing definition", imp.line);
                             return types.ERR_IMPORT_CONFLICT;
                         }
 
+                        ev.owned_import_var_ids.append(alloc, full_id) catch {};
                         const slot = @as(u32, @intCast(ev.vars.count() + ev.exprs.count()));
                         ev.vars.put(full_id, .{ .id = full_id, .value = val, .slot = slot }) catch {};
                         ev.var_indices.put(full_id, slot) catch {};
+                    } else if (std.mem.eql(u8, child.tag, "material")) {
+                        ingestMaterialNode(ev, child, prefix);
                     }
+                }
+            }
+            for (imp_root.children.items) |child| {
+                if (std.mem.eql(u8, child.tag, "material")) {
+                    ingestMaterialNode(ev, child, prefix);
                 }
             }
         }
@@ -587,6 +803,8 @@ pub fn cdml_eval_document(xml_ptr: [*]const u8, xml_len: usize) u32 {
                     .default_val = def_val,
                 }) catch {};
                 autodiff.configureFieldSlot(slot_idx, gx, gy, gz, -45.0, -45.0, 0.0, 45.0, 45.0, 16.0);
+            } else if (std.mem.eql(u8, child.tag, "material")) {
+                ingestMaterialNode(ev, child, null);
             }
         }
 
@@ -601,6 +819,10 @@ pub fn cdml_eval_document(xml_ptr: [*]const u8, xml_len: usize) u32 {
                 const expr_str = child.getAttr("expr") orelse continue;
 
                 const eval_res = ev.evaluateExpression(expr_str, .residual) catch |err| {
+                    if (err == error.FuelExceeded) {
+                        setDiagnostic(types.ERR_FUEL_EXCEEDED, id, "Evaluation fuel budget exhausted", child.line);
+                        return types.ERR_FUEL_EXCEEDED;
+                    }
                     if (err == error.ErrExprContext) {
                         setDiagnostic(types.ERR_EXPR_CONTEXT, id, "Predicate-only variable used in expression context", child.line);
                         return types.ERR_EXPR_CONTEXT;
@@ -651,7 +873,6 @@ pub fn cdml_eval_document(xml_ptr: [*]const u8, xml_len: usize) u32 {
     }
 
     ev.syncVarValues() catch {};
-    tess_export.freeDynamicExportBuffers();
     ev.section_views.clearRetainingCapacity();
 
     // 6. Process <body> and <exports> (§4–§12)
@@ -661,6 +882,7 @@ pub fn cdml_eval_document(xml_ptr: [*]const u8, xml_len: usize) u32 {
 pub fn cdml_set_var(id_ptr: [*]const u8, id_len: usize, value_f64: f64) u32 {
     const ev = if (active_evaluator) |*e| e else return types.ERR_UNDEFINED_REF;
     const var_id = id_ptr[0..id_len];
+    config.resetEvalBudget();
 
     const var_ptr = ev.vars.getPtr(var_id) orelse {
         setDiagnostic(types.ERR_UNDEFINED_REF, var_id, "Unknown parameter id in cdml_set_var", 0);
@@ -733,6 +955,20 @@ pub fn cdml_get_section_view_json_ptr() ?[*]const u8 {
 pub fn cdml_get_section_view_json_len() usize {
     const ev = if (active_evaluator) |*e| e else return 0;
     if (ev.section_views_json_buf) |b| return b.len;
+    return 0;
+}
+
+pub fn cdml_get_materials_json_ptr() ?[*]const u8 {
+    const ev = if (active_evaluator) |*e| e else return null;
+    if (ev.materials_json_buf) |b| {
+        if (b.len > 0) return b.ptr;
+    }
+    return null;
+}
+
+pub fn cdml_get_materials_json_len() usize {
+    const ev = if (active_evaluator) |*e| e else return 0;
+    if (ev.materials_json_buf) |b| return b.len;
     return 0;
 }
 
@@ -896,6 +1132,127 @@ fn rebuildSectionViewsJson(ev: *DocumentEvaluator) void {
     ev.section_views_json_buf = out.toOwnedSlice(ev.allocator) catch null;
 }
 
+fn computeActiveVolumeMm3(ev: *const DocumentEvaluator) f64 {
+    const solid_h = if (ev.last_tess_solid_h != 0) ev.last_tess_solid_h else ev.active_solid_h;
+    if (solid_h == 0) return 0.0;
+    var vol6: f64 = 0.0;
+    if (tess_export.getSolidMesh(solid_h)) |mesh| {
+        const verts = mesh.vertices.items;
+        const idxs = mesh.indices.items;
+        var i: usize = 0;
+        while (i + 2 < idxs.len) : (i += 3) {
+            const p0 = verts[idxs[i]];
+            const p1 = verts[idxs[i + 1]];
+            const p2 = verts[idxs[i + 2]];
+            vol6 += p0.x * (p1.y * p2.z - p1.z * p2.y) -
+                p0.y * (p1.x * p2.z - p1.z * p2.x) +
+                p0.z * (p1.x * p2.y - p1.y * p2.x);
+        }
+    }
+    if (implicit_field.periodic_pack_store.getPtr(solid_h)) |pack| {
+        for (pack.templates.items) |tpl| {
+            const inst_cnt = tpl.instances.len / 4;
+            const use_f64 = tpl.positions_f64.len == tpl.positions.len and tpl.instances_f64.len == tpl.instances.len;
+            for (0..inst_cnt) |ii| {
+                const tx: f64 = if (use_f64) tpl.instances_f64[ii * 4 + 0] else tpl.instances[ii * 4 + 0];
+                const ty: f64 = if (use_f64) tpl.instances_f64[ii * 4 + 1] else tpl.instances[ii * 4 + 1];
+                const tz: f64 = if (use_f64) tpl.instances_f64[ii * 4 + 2] else tpl.instances[ii * 4 + 2];
+                const ts_raw: f64 = if (use_f64) tpl.instances_f64[ii * 4 + 3] else tpl.instances[ii * 4 + 3];
+                const ts: f64 = if (ts_raw > 0.0) ts_raw else 1.0;
+                var ti: usize = 0;
+                while (ti + 2 < tpl.indices.len) : (ti += 3) {
+                    const a = tpl.indices[ti];
+                    const b = tpl.indices[ti + 1];
+                    const c = tpl.indices[ti + 2];
+                    const ax = (if (use_f64) tpl.positions_f64[a * 3 + 0] else tpl.positions[a * 3 + 0]) * ts + tx;
+                    const ay = (if (use_f64) tpl.positions_f64[a * 3 + 1] else tpl.positions[a * 3 + 1]) * ts + ty;
+                    const az = (if (use_f64) tpl.positions_f64[a * 3 + 2] else tpl.positions[a * 3 + 2]) * ts + tz;
+                    const bx = (if (use_f64) tpl.positions_f64[b * 3 + 0] else tpl.positions[b * 3 + 0]) * ts + tx;
+                    const by = (if (use_f64) tpl.positions_f64[b * 3 + 1] else tpl.positions[b * 3 + 1]) * ts + ty;
+                    const bz = (if (use_f64) tpl.positions_f64[b * 3 + 2] else tpl.positions[b * 3 + 2]) * ts + tz;
+                    const cx = (if (use_f64) tpl.positions_f64[c * 3 + 0] else tpl.positions[c * 3 + 0]) * ts + tx;
+                    const cy = (if (use_f64) tpl.positions_f64[c * 3 + 1] else tpl.positions[c * 3 + 1]) * ts + ty;
+                    const cz = (if (use_f64) tpl.positions_f64[c * 3 + 2] else tpl.positions[c * 3 + 2]) * ts + tz;
+                    vol6 += ax * (by * cz - bz * cy) - ay * (bx * cz - bz * cx) + az * (bx * cy - by * cx);
+                }
+            }
+        }
+    }
+    return @abs(vol6) / 6.0;
+}
+
+fn rebuildMaterialsJson(ev: *DocumentEvaluator) void {
+    const alloc = ev.allocator;
+    if (ev.materials_json_buf) |old| {
+        alloc.free(old);
+        ev.materials_json_buf = null;
+    }
+    const vol_mm3 = computeActiveVolumeMm3(ev);
+    var active_mass_g: ?f64 = null;
+    if (ev.active_material_id) |amid| {
+        for (ev.materials.items) |*m| {
+            if (std.mem.eql(u8, m.id, amid)) {
+                if (m.getDensityGCm3()) |rho| {
+                    active_mass_g = vol_mm3 * 1e-3 * rho;
+                }
+                break;
+            }
+        }
+    } else if (ev.materials.items.len == 1) {
+        if (ev.materials.items[0].getDensityGCm3()) |rho| {
+            active_mass_g = vol_mm3 * 1e-3 * rho;
+        }
+    }
+
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(alloc);
+    out.appendSlice(alloc, "{\"active_material\":") catch return;
+    if (ev.active_material_id) |amid| {
+        appendJsonEscaped(&out, alloc, amid) catch return;
+    } else if (ev.materials.items.len == 1) {
+        appendJsonEscaped(&out, alloc, ev.materials.items[0].id) catch return;
+    } else {
+        out.appendSlice(alloc, "null") catch return;
+    }
+    out.print(alloc, ",\"volume_mm3\":{d:.6}", .{vol_mm3}) catch return;
+    if (active_mass_g) |mg| {
+        out.print(alloc, ",\"mass_g\":{d:.6}", .{mg}) catch return;
+    } else {
+        out.appendSlice(alloc, ",\"mass_g\":null") catch return;
+    }
+    out.appendSlice(alloc, ",\"materials\":[") catch return;
+    for (ev.materials.items, 0..) |*m, mi| {
+        if (mi > 0) out.append(alloc, ',') catch return;
+        out.appendSlice(alloc, "{\"id\":") catch return;
+        appendJsonEscaped(&out, alloc, m.id) catch return;
+        out.appendSlice(alloc, ",\"name\":") catch return;
+        appendJsonEscaped(&out, alloc, m.name) catch return;
+        if (m.color.len > 0) {
+            out.appendSlice(alloc, ",\"color\":") catch return;
+            appendJsonEscaped(&out, alloc, m.color) catch return;
+        }
+        if (m.getDensityGCm3()) |rho| {
+            out.print(alloc, ",\"mass_g\":{d:.6}", .{vol_mm3 * 1e-3 * rho}) catch return;
+        } else {
+            out.appendSlice(alloc, ",\"mass_g\":null") catch return;
+        }
+        out.appendSlice(alloc, ",\"props\":{") catch return;
+        for (m.props.items, 0..) |p, pi| {
+            if (pi > 0) out.append(alloc, ',') catch return;
+            appendJsonEscaped(&out, alloc, p.name) catch return;
+            out.append(alloc, ':') catch return;
+            if (p.num_value) |nv| {
+                out.print(alloc, "{d:.6}", .{nv}) catch return;
+            } else {
+                appendJsonEscaped(&out, alloc, p.str_value) catch return;
+            }
+        }
+        out.appendSlice(alloc, "}}") catch return;
+    }
+    out.appendSlice(alloc, "]}") catch return;
+    ev.materials_json_buf = out.toOwnedSlice(alloc) catch null;
+}
+
 // ============================================================================
 // Body & Exports Pipeline
 // ============================================================================
@@ -936,7 +1293,12 @@ pub fn executeBodyAndExports(ev: *DocumentEvaluator, skip_heavy_file_exports: bo
     }
 
     if (root.findChild("body")) |body_node| {
+        if (body_node.getAttr("material")) |bm| ev.active_material_id = bm;
         for (body_node.children.items) |child| {
+            if (!config.consumeFuel(1)) {
+                setDiagnostic(types.ERR_FUEL_EXCEEDED, child.getAttr("id") orelse child.tag, "Evaluation fuel budget exhausted", child.line);
+                return types.ERR_FUEL_EXCEEDED;
+            }
             if (std.mem.eql(u8, child.tag, "chart")) {
                 const status = evaluateChartNode(ev, child);
                 if (status != types.CDML_OK) return status;
@@ -1002,6 +1364,10 @@ pub fn executeBodyAndExports(ev: *DocumentEvaluator, skip_heavy_file_exports: bo
                     setDiagnostic(types.WARN_HELICAL_CURVATURE, solid_id, wmsg, child.line);
                 }
                 ev.solids.put(solid_id, h) catch {};
+                if (child.getAttr("material")) |mid| {
+                    ev.solid_materials.put(solid_id, mid) catch {};
+                    ev.active_material_id = mid;
+                }
                 ev.active_solid_h = h;
             } else if (std.mem.eql(u8, child.tag, "implicit")) {
                 const solid_id = child.getAttr("id") orelse "implicit";
@@ -1009,6 +1375,10 @@ pub fn executeBodyAndExports(ev: *DocumentEvaluator, skip_heavy_file_exports: bo
                     implicit_field.freeImplicitSolid(old_h);
                 }
                 const h = constructImplicitSolid(ev, child) catch {
+                    if (config.fuel_exhausted or implicit_field.last_implicit_status == types.ERR_FUEL_EXCEEDED) {
+                        setDiagnostic(types.ERR_FUEL_EXCEEDED, solid_id, "Evaluation fuel budget exhausted during implicit evaluation", child.line);
+                        return types.ERR_FUEL_EXCEEDED;
+                    }
                     setDiagnostic(types.ERR_IMPLICIT_GRAD_ZERO, solid_id, "[CAD Kernel / Expression Error] Implicit field zero-gradient or NaN on zero isosurface", child.line);
                     return types.ERR_IMPLICIT_GRAD_ZERO;
                 };
@@ -1018,10 +1388,18 @@ pub fn executeBodyAndExports(ev: *DocumentEvaluator, skip_heavy_file_exports: bo
                     setDiagnostic(types.CDML_OK, solid_id, "[User CDML Expression Notice] Filtered removable coordinate singularity (e.g. 0/0 on axis) during implicit evaluation.", child.line);
                 }
                 ev.solids.put(solid_id, h) catch {};
+                if (child.getAttr("material")) |mid| {
+                    ev.solid_materials.put(solid_id, mid) catch {};
+                    ev.active_material_id = mid;
+                }
                 ev.active_solid_h = h;
             } else if (std.mem.eql(u8, child.tag, "csg")) {
                 const solid_id = child.getAttr("id") orelse "csg";
                 const h = constructCsgSolid(ev, child) catch {
+                    if (config.fuel_exhausted or surface_brep.last_brep_status == types.ERR_FUEL_EXCEEDED) {
+                        setDiagnostic(types.ERR_FUEL_EXCEEDED, solid_id, "Evaluation fuel budget exhausted during CSG boolean evaluation", child.line);
+                        return types.ERR_FUEL_EXCEEDED;
+                    }
                     const code = if (surface_brep.last_brep_status == types.ERR_BOOLEAN_COPLANAR or surface_brep.last_brep_status == types.ERR_BOOLEAN_TANGENT)
                         surface_brep.last_brep_status
                     else
@@ -1036,6 +1414,10 @@ pub fn executeBodyAndExports(ev: *DocumentEvaluator, skip_heavy_file_exports: bo
                     return code;
                 };
                 ev.solids.put(solid_id, h) catch {};
+                if (child.getAttr("material")) |mid| {
+                    ev.solid_materials.put(solid_id, mid) catch {};
+                    ev.active_material_id = mid;
+                }
                 ev.active_solid_h = h;
             } else if (std.mem.eql(u8, child.tag, "repeat")) {
                 const rep_id = child.getAttr("id") orelse "repeat";
@@ -1093,12 +1475,16 @@ pub fn executeBodyAndExports(ev: *DocumentEvaluator, skip_heavy_file_exports: bo
     // Process <exports>: tessellate to 0x0F0000, step, stl (§14.1)
     if (root.findChild("exports")) |exp_node| {
         for (exp_node.children.items) |exp| {
+            if (!config.consumeFuel(1)) {
+                setDiagnostic(types.ERR_FUEL_EXCEEDED, exp.getAttr("target") orelse exp.tag, "Evaluation fuel budget exhausted during export", exp.line);
+                return types.ERR_FUEL_EXCEEDED;
+            }
             if (std.mem.eql(u8, exp.tag, "tessellate")) {
                 const target_id = exp.getAttr("target") orelse (exp.getAttr("source") orelse "");
                 const solid_h = ev.solids.get(target_id) orelse ev.active_solid_h;
                 if (solid_h != 0) {
-                    const chord_tol = if (exp.getAttr("chord-tol") orelse exp.getAttr("linear_deflection")) |c| std.fmt.parseFloat(f32, c) catch config.default_chord_tol_mm else config.default_chord_tol_mm;
-                    const angle_tol = if (exp.getAttr("angle-tol") orelse exp.getAttr("angular_deflection")) |a| std.fmt.parseFloat(f32, a) catch config.default_angle_tol_rad else config.default_angle_tol_rad;
+                    const chord_tol = if (exp.getAttr("chord-tol") orelse exp.getAttr("linear_deflection")) |c| std.fmt.parseFloat(f32, c) catch config.runtime.default_chord_tol_mm else config.runtime.default_chord_tol_mm;
+                    const angle_tol = if (exp.getAttr("angle-tol") orelse exp.getAttr("angular_deflection")) |a| std.fmt.parseFloat(f32, a) catch config.runtime.default_angle_tol_rad else config.runtime.default_angle_tol_rad;
                     tess_export.solid_tessellate(solid_h, chord_tol, angle_tol);
                     active_mesh_valid = true;
                     ev.last_tess_solid_h = solid_h;
@@ -1139,6 +1525,10 @@ pub fn executeBodyAndExports(ev: *DocumentEvaluator, skip_heavy_file_exports: bo
     }
 
     rebuildSectionViewsJson(ev);
+    rebuildMaterialsJson(ev);
+    if (config.budget_clamped and active_diagnostic.code == types.CDML_OK) {
+        setDiagnostic(types.CDML_WARN_BUDGET_CLAMPED, "config", config.getBudgetClampReason(), 0);
+    }
     return types.CDML_OK;
 }
 
@@ -2523,12 +2913,12 @@ fn buildRegionImplicitExpr(ev: *DocumentEvaluator, node: *const XmlNode, alloc: 
 fn constructImplicitSolid(ev: *DocumentEvaluator, node: *const XmlNode) !u64 {
     const alloc = ev.allocator;
     var domain_bbox = [6]f64{ -45.0, -45.0, 0.0, 45.0, 45.0, 16.0 };
-    var parsed_depth: u5 = config.default_octree_depth;
-    var parsed_max_depth: u5 = config.default_octree_depth;
+    var parsed_depth: u5 = config.runtime.default_octree_depth;
+    var parsed_max_depth: u5 = config.runtime.default_octree_depth;
     var adapt_tol: f64 = 0.0;
     var has_explicit_max_depth = false;
-    var qef_reg: f64 = config.default_qef_reg;
-    var fold_repair_iters: usize = if (config.fold_repair_enabled) config.fold_repair_iters else 0;
+    var qef_reg: f64 = config.runtime.default_qef_reg;
+    var fold_repair_iters: usize = if (config.runtime.fold_repair_enabled) config.runtime.fold_repair_iters else 0;
 
     if (node.findChild("domain")) |d_node| {
         if (d_node.getAttr("xmin")) |s| domain_bbox[0] = ev.evaluateExpression(s, .residual) catch -45.0;
@@ -2539,19 +2929,19 @@ fn constructImplicitSolid(ev: *DocumentEvaluator, node: *const XmlNode) !u64 {
         if (d_node.getAttr("zmax")) |s| domain_bbox[5] = ev.evaluateExpression(s, .residual) catch 16.0;
         if (d_node.getAttr("quality")) |q_str| {
             if (std.mem.eql(u8, q_str, "draft")) {
-                parsed_depth = @intCast(std.math.clamp(@as(u32, 4), @as(u32, config.min_octree_depth), @as(u32, config.max_octree_depth)));
+                parsed_depth = @intCast(std.math.clamp(@as(u32, 4), @as(u32, config.runtime.min_octree_depth), @as(u32, config.runtime.max_octree_depth)));
                 parsed_max_depth = parsed_depth;
                 fold_repair_iters = 4;
             } else if (std.mem.eql(u8, q_str, "standard")) {
-                parsed_depth = config.default_octree_depth;
+                parsed_depth = config.runtime.default_octree_depth;
                 parsed_max_depth = parsed_depth;
-                fold_repair_iters = config.fold_repair_iters;
+                fold_repair_iters = config.runtime.fold_repair_iters;
             } else if (std.mem.eql(u8, q_str, "adaptive")) {
                 parsed_depth = 4;
                 parsed_max_depth = 7;
                 adapt_tol = 0.015;
                 has_explicit_max_depth = true;
-                fold_repair_iters = config.fold_repair_iters;
+                fold_repair_iters = config.runtime.fold_repair_iters;
             } else if (std.mem.eql(u8, q_str, "fine")) {
                 parsed_depth = 4;
                 parsed_max_depth = 8;
@@ -2561,8 +2951,8 @@ fn constructImplicitSolid(ev: *DocumentEvaluator, node: *const XmlNode) !u64 {
             }
         }
         if (d_node.getAttr("octree-depth")) |s| {
-            const d_val = std.fmt.parseInt(u32, s, 10) catch @as(u32, config.default_octree_depth);
-            if (d_val > @as(u32, config.max_octree_depth)) {
+            const d_val = std.fmt.parseInt(u32, s, 10) catch @as(u32, config.runtime.default_octree_depth);
+            if (d_val > @as(u32, config.runtime.max_octree_depth)) {
                 // Auto-route octree-depth 7..8 to adaptive octree (4 -> 6) so high-detail requests
                 // refine sharp creases and thin TPMS walls within WASM memory & latency budgets.
                 parsed_depth = 4;
@@ -2570,7 +2960,7 @@ fn constructImplicitSolid(ev: *DocumentEvaluator, node: *const XmlNode) !u64 {
                 has_explicit_max_depth = true;
                 if (adapt_tol <= 0.0) adapt_tol = 0.02;
             } else {
-                parsed_depth = @intCast(std.math.clamp(d_val, @as(u32, config.min_octree_depth), @as(u32, config.max_octree_depth)));
+                parsed_depth = @intCast(std.math.clamp(d_val, @as(u32, config.runtime.min_octree_depth), @as(u32, config.runtime.max_octree_depth)));
                 if (!has_explicit_max_depth) parsed_max_depth = parsed_depth;
             }
         }
@@ -2589,13 +2979,13 @@ fn constructImplicitSolid(ev: *DocumentEvaluator, node: *const XmlNode) !u64 {
             }
         }
         if (d_node.getAttr("qef-reg")) |s| {
-            qef_reg = std.fmt.parseFloat(f64, s) catch config.default_qef_reg;
+            qef_reg = std.fmt.parseFloat(f64, s) catch config.runtime.default_qef_reg;
         }
         if (d_node.getAttr("fold-repair")) |s| {
             if (std.mem.eql(u8, s, "false") or std.mem.eql(u8, s, "0")) {
                 fold_repair_iters = 0;
             } else if (std.mem.eql(u8, s, "true") or std.mem.eql(u8, s, "1")) {
-                if (fold_repair_iters == 0) fold_repair_iters = config.fold_repair_iters;
+                if (fold_repair_iters == 0) fold_repair_iters = config.runtime.fold_repair_iters;
             }
         }
         if (d_node.getAttr("fold-repair-iters")) |s| {
