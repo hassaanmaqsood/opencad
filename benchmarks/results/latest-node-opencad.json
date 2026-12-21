@@ -1,0 +1,236 @@
+{
+  "environment": "node",
+  "timestamp": "2026-12-21T18:41:58.097Z",
+  "gitSha": "f5a34db",
+  "host": {
+    "platform": "linux 6.8.0-101-generic (x64)",
+    "cpu": "Intel(R) Core(TM) i5-5300U CPU @ 2.30GHz",
+    "cores": 4,
+    "ramGB": 7.6,
+    "nodeVersion": "v22.18.0"
+  },
+  "config": {
+    "targetRuns": 8,
+    "warmupRuns": 2,
+    "maxSceneSeconds": 45
+  },
+  "scenes": [
+    {
+      "id": "S1_PrimBoolean",
+      "name": "S1: 12-Primitive CSG Boolean",
+      "description": "Union and difference of 12 analytical primitives (3 boxes, 7 cylinders, 1 sphere, 1 torus)",
+      "cdml": "S1_PrimBoolean.cdml",
+      "analytical": {
+        "volume_mm3": 78084.274,
+        "surface_area_mm2": 19109.334,
+        "method": "closed-form CSG decomposition (plate 100x60x12 + 2 cyl R=10 h=8 + 2 ribs 30x6x6 + upper hemi R=8 + upper half-torus R=11.5 r=2.5 - 4 holes R=4 h=12 - blind pocket R=5 h=6)"
+      }
+    },
+    {
+      "id": "S2_ParamBracket",
+      "name": "S2: Parametric Bracket + Fillets + QR Sketch",
+      "description": "80x50x40 mm L-bracket (12 mm wall) with Householder QR sketch constraints, 3 mm vertical fillets, and 4 R=4 mm bolt holes",
+      "cdml": "S2_ParamBracket.cdml",
+      "analytical": {
+        "volume_mm3": 53918.23,
+        "surface_area_mm2": 13711.77,
+        "method": "closed-form L-extrusion with 5 convex + 1 concave r=3 mm fillets minus 4x R=4 mm through-holes"
+      }
+    },
+    {
+      "id": "S3_HelicalCoil",
+      "name": "S3: 6-Turn Helical SE(3) Coil",
+      "description": "Circular cross-section (r=1.2 mm) swept along 6-turn helical path (R=12 mm, pitch=8 mm, H=48 mm)",
+      "cdml": "S3_HelicalCoil.cdml",
+      "analytical": {
+        "volume_mm3": 2046.561,
+        "surface_area_mm2": 3439.129,
+        "method": "Pappus centroid formula V = 2*pi^2*N*R*r^2; A = 2*pi*r*N*hypot(2*pi*R, pitch) + 2*pi*r^2"
+      }
+    },
+    {
+      "id": "S4_ImplicitTPMS",
+      "name": "S4: Gyroid TPMS in Cylindrical Shell",
+      "description": "Gyroid triply periodic minimal surface (cell=16 mm, wall=1.6 mm) clipped to cylinder (R=16 mm, H=32 mm)",
+      "cdml": "S4_ImplicitTPMS.cdml",
+      "analytical": {
+        "volume_mm3": 5168.832,
+        "surface_area_mm2": 10083.816,
+        "method": "160^3 3D voxel midpoint & coarea quadrature over [-16,16]^2 x [0,32]"
+      }
+    },
+    {
+      "id": "S5_FieldCoupled",
+      "name": "S5: Field-Coupled Bracket (0x1F0000)",
+      "description": "S2 L-bracket carrier modulated by spatially varying 32x20x16 scalar field f(x)=0.4+0.6*clamp(x/80,0,1) via Field ABI v1",
+      "cdml": "S5_FieldCoupled.cdml",
+      "analytical": {
+        "volume_mm3": 65222.593,
+        "surface_area_mm2": 14121.009,
+        "method": "piecewise continuous integral over f(x) = 0.4 + 0.6*clamp(x/80,0,1) mm skin offset"
+      }
+    }
+  ],
+  "kernels": {
+    "opencad": {
+      "id": "opencad",
+      "name": "OpenCAD (Zig/WASM)",
+      "version": "0.1.0",
+      "footprint": {
+        "wasm": {
+          "rawBytes": 2214308,
+          "rawKB": 2162.41,
+          "brotliBytes": 562795,
+          "brotliKB": 549.6,
+          "gzipBytes": 663183,
+          "gzipKB": 647.64,
+          "files": [
+            {
+              "path": "/media/hassaan/x/coding/open-cad/kernel-zig/zig-out/bin/cad_kernel.wasm",
+              "rawBytes": 2214308,
+              "brotliBytes": 562795,
+              "gzipBytes": 663183
+            }
+          ]
+        },
+        "total": {
+          "rawBytes": 2304350,
+          "rawKB": 2250.34,
+          "brotliBytes": 579036,
+          "brotliKB": 565.46,
+          "gzipBytes": 680235,
+          "gzipKB": 664.29,
+          "files": [
+            {
+              "path": "/media/hassaan/x/coding/open-cad/kernel-zig/zig-out/bin/cad_kernel.wasm",
+              "rawBytes": 2214308,
+              "brotliBytes": 562795,
+              "gzipBytes": 663183
+            },
+            {
+              "path": "/media/hassaan/x/coding/open-cad/packages/core-sdk/dist/index.js",
+              "rawBytes": 350,
+              "brotliBytes": 173,
+              "gzipBytes": 187
+            },
+            {
+              "path": "/media/hassaan/x/coding/open-cad/packages/core-sdk/dist/cdml.js",
+              "rawBytes": 68895,
+              "brotliBytes": 11800,
+              "gzipBytes": 12408
+            },
+            {
+              "path": "/media/hassaan/x/coding/open-cad/packages/core-sdk/dist/loader.js",
+              "rawBytes": 8518,
+              "brotliBytes": 1954,
+              "gzipBytes": 2049
+            },
+            {
+              "path": "/media/hassaan/x/coding/open-cad/packages/core-sdk/dist/kernel.js",
+              "rawBytes": 12279,
+              "brotliBytes": 2314,
+              "gzipBytes": 2408
+            }
+          ]
+        }
+      },
+      "coldStart": {
+        "initMs": {
+          "n": 8,
+          "median": 10.618097500000005,
+          "p95": 13.519783399999998,
+          "min": 9.818651999999986,
+          "max": 14.823126000000002
+        },
+        "initMemoryMB": 8
+      },
+      "scenes": {
+        "S1_PrimBoolean": {
+          "unsupported": false,
+          "latencyMs": {
+            "n": 8,
+            "median": 531.7800409999995,
+            "p95": 565.7122695500001,
+            "min": 523.6666819999991,
+            "max": 569.0485140000001
+          },
+          "peakMemoryMB": 14.81,
+          "vertexCount": 2317,
+          "triangleCount": 3220,
+          "measuredVolumeMm3": 78052.3296,
+          "measuredAreaMm2": 19106.6977,
+          "volumeErrorPct": 0.04091016617087685,
+          "areaErrorPct": 0.013795899588293373
+        },
+        "S2_ParamBracket": {
+          "unsupported": false,
+          "latencyMs": {
+            "n": 8,
+            "median": 147.2702879999997,
+            "p95": 154.12005954999972,
+            "min": 145.28350200000023,
+            "max": 154.62706499999967
+          },
+          "peakMemoryMB": 10.69,
+          "vertexCount": 833,
+          "triangleCount": 782,
+          "measuredVolumeMm3": 53772.1865,
+          "measuredAreaMm2": 13702.9379,
+          "volumeErrorPct": 0.27086111718954436,
+          "areaErrorPct": 0.06441252002942112
+        },
+        "S3_HelicalCoil": {
+          "unsupported": false,
+          "latencyMs": {
+            "n": 8,
+            "median": 18.82015949999959,
+            "p95": 19.34536540000054,
+            "min": 18.332260000000133,
+            "max": 19.428391000000374
+          },
+          "peakMemoryMB": 12.94,
+          "vertexCount": 4640,
+          "triangleCount": 9276,
+          "measuredVolumeMm3": 2011.2038,
+          "measuredAreaMm2": 3399.8577,
+          "volumeErrorPct": 1.7276395341852082,
+          "areaErrorPct": 1.14189613213889
+        },
+        "S4_ImplicitTPMS": {
+          "unsupported": false,
+          "latencyMs": {
+            "n": 8,
+            "median": 198.5562104999999,
+            "p95": 354.5248358999993,
+            "min": 191.84175800000048,
+            "max": 433.64400399999977
+          },
+          "peakMemoryMB": 23.31,
+          "vertexCount": 9040,
+          "triangleCount": 18268,
+          "measuredVolumeMm3": 5051.8029,
+          "measuredAreaMm2": 10757.2961,
+          "volumeErrorPct": 2.2641312236644238,
+          "areaErrorPct": 6.67882146776971
+        },
+        "S5_FieldCoupled": {
+          "unsupported": false,
+          "latencyMs": {
+            "n": 8,
+            "median": 562.8458779999992,
+            "p95": 581.8823340499996,
+            "min": 560.1417810000003,
+            "max": 586.5573039999999
+          },
+          "peakMemoryMB": 34.06,
+          "vertexCount": 16534,
+          "triangleCount": 33064,
+          "measuredVolumeMm3": 64058.271,
+          "measuredAreaMm2": 13522.6336,
+          "volumeErrorPct": 1.785151320281958,
+          "areaErrorPct": 4.237483295561692
+        }
+      }
+    }
+  }
+}
