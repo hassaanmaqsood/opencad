@@ -53,13 +53,15 @@ execSync(
 console.log('[dist-publish] Generating opencad.d.ts...');
 const dtsTypes = fs.readFileSync(path.resolve(rootDir, 'packages/core-sdk/dist/types.d.ts'), 'utf8');
 const dtsLoader = fs.readFileSync(path.resolve(rootDir, 'packages/core-sdk/dist/loader.d.ts'), 'utf8');
+const dtsSession = fs.readFileSync(path.resolve(rootDir, 'packages/core-sdk/dist/session.d.ts'), 'utf8');
 const dtsKernel = fs.readFileSync(path.resolve(rootDir, 'packages/core-sdk/dist/kernel.d.ts'), 'utf8');
 const dtsFluent = fs.readFileSync(path.resolve(rootDir, 'packages/core-sdk/dist/fluent.d.ts'), 'utf8');
 const dtsElement = fs.readFileSync(path.resolve(rootDir, 'packages/core-sdk/dist/element.d.ts'), 'utf8');
 
-const combinedDts = `// OpenCAD TypeScript Definitions Bundle (Wave 15)
+const combinedDts = `// OpenCAD TypeScript Definitions Bundle
 ${dtsTypes.replace(/import\s+.*?;/g, '').replace(/export\s+\*.*?;/g, '')}
 ${dtsLoader.replace(/import\s+.*?;/g, '').replace(/export\s+\*.*?;/g, '')}
+${dtsSession.replace(/import\s+.*?;/g, '').replace(/export\s+\*.*?;/g, '')}
 ${dtsKernel.replace(/import\s+.*?;/g, '').replace(/export\s+\*.*?;/g, '')}
 ${dtsFluent.replace(/import\s+.*?;/g, '').replace(/export\s+\*.*?;/g, '')}
 ${dtsElement.replace(/import\s+.*?;/g, '').replace(/export\s+\*.*?;/g, '')}

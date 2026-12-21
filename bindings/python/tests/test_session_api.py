@@ -1,0 +1,109 @@
+import unittest
+import opencad as cad
+
+SAMPLE_XML = """<?xml version="1.0" encoding="UTF-8"?>
+<cdml version="1.1" units="mm">
+  <defs>
+    <var id="plate_x" value="40.0"/>
+    <var id="plate_y" value="20.0"/>
+    <var id="plate_z" value="10.0"/>
+    <material id="al6061" name="Al 6061">
+      <prop name="rho" value="2.70" unit="g/cm3"/>
+    </material>
+  </defs>
+  <body>
+    <sketch id="sk1" chart="XY">
+      <wire id="w1" closed="true" role="outer">
+        <polyline pts="-plate_x/2 -plate_y/2; plate_x/2 -plate_y/2; plate_x/2 plate_y/2; -plate_x/2 plate_y/2"/>
+      </wire>
+    </sketch>
+    <brep id="b1" material="al6061">
+      <sweep id="sw1" sketch="sk1" cap-ends="true">
+        <trajectory><translate x="0" y="0" z-expr="plate_z * v - plate_z/2"/></trajectory>
+      </sweep>
+    </brep>
+    <probe id="vol" type="volume" target="b1"/>
+  </body>
+  <exports><tessellate target="b1"/></exports>
+</cdml>"""
+
+SAMPLE_CDMLC = """cdml(version="1.1", units="mm") {
+  defs {
+    var(id="span_x", value="20");
+    var(id="span_z", value="10");
+  }
+  body {
+    sketch(id="skc", chart="XY") {
+      wire(id="wc", closed="true", role="outer") {
+        polyline(pts="-span_x/2 -10; span_x/2 -10; span_x/2 10; -span_x/2 10");
+      }
+    }
+    brep(id="bc") {
+      sweep(id="swc", sketch="skc", cap-ends="true") {
+        trajectory { translate(x="0", y="0", z-expr="span_z * v"); }
+      }
+    }
+    probe(id="vol_c", type="volume", target="bc");
+  }
+}"""
+
+
+class TestOpenCadStatefulSession(unittest.TestCase):
+    def test_zero_reeval_multi_export_and_cutaway3d(self):
+        with cad.OpenCad(config={"max_octree_depth": 99, "max_output_triangles": 999999999}) as session:
+            eff = session.effective_config()
+            self.assertEqual(eff["max_octree_depth"], 7)
+            self.assertEqual(eff["max_output_triangles"], 2000000)
+
+            model = session.build(SAMPLE_XML)
+            self.assertEqual(model.status, 0, model.diagnostic)
+            self.assertEqual(session.eval_count, 1)
+
+            chk = model.check()
+            self.assertTrue(chk["pass"])
+            self.assertEqual(chk["openE"], 0)
+            self.assertEqual(chk["nmE"], 0)
+
+            stl = model.to_stl(binary=True)
+            self.assertIsInstance(stl, bytes)
+            self.assertGreater(len(stl), 84)
+
+            step = model.to_step()
+            self.assertIn("MANIFOLD_SOLID_BREP", step)
+
+            mats = model.materials()
+            self.assertEqual(mats["active_material"], "al6061")
+            self.assertAlmostEqual(mats["mass_g"], 21.6, delta=0.2)
+
+            full_png = model.to_image(format="png", dir=(1, -1, 0.8), up=(0, 0, 1), width=160, height=120)
+            self.assertTrue(full_png.startswith(b"\x89PNG"))
+
+            svg = model.to_vector(format="svg", view="iso")
+            self.assertIn("<svg", svg)
+
+            sec2d = model.to_section(format="png", mode="2d", plane="XY", offset=0.0, width=160, height=120)
+            self.assertTrue(sec2d.startswith(b"\x89PNG"))
+
+            cut3d = model.to_section(format="png", mode="cutaway3d", plane="XY", offset=0.0, dir=(1, -1, 0.8), up=(0, 0, 1), width=160, height=120)
+            self.assertTrue(cut3d.startswith(b"\x89PNG"))
+            diff = sum(1 for a, b in zip(full_png, cut3d) if a != b)
+            self.assertGreater(diff, 500)
+
+            # Strictly ONE cdml_eval_document call across all 5+ exports!
+            self.assertEqual(session.eval_count, 1)
+
+            # set_var updates volume without re-instantiating WASM or incrementing eval_count
+            self.assertAlmostEqual(model.probe("vol"), 8000.0, delta=10.0)
+            self.assertEqual(model.set_var("plate_z", 20.0), 0)
+            self.assertAlmostEqual(model.probe("vol"), 16000.0, delta=10.0)
+            self.assertEqual(session.eval_count, 1)
+
+            # CDML-C direct build
+            c_model = session.build(SAMPLE_CDMLC)
+            self.assertEqual(c_model.status, 0, c_model.diagnostic)
+            self.assertAlmostEqual(c_model.probe("vol_c"), 4000.0, delta=10.0)
+            self.assertEqual(session.eval_count, 2)
+
+
+if __name__ == "__main__":
+    unittest.main()

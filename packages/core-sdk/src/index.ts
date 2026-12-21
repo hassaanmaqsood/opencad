@@ -5,6 +5,7 @@
 
 export * from './types.js';
 export * from './loader.js';
+export * from './session.js';
 export * from './kernel.js';
 export * from './fluent.js';
 export { FluentPart as Part } from './fluent.js';

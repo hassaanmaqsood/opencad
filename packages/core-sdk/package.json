@@ -6,7 +6,8 @@
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
   "bin": {
-    "opencad": "./bin/opencad.mjs"
+    "opencad": "./bin/opencad.mjs",
+    "opencad-wasm": "./dist/cli.js"
   },
   "exports": {
     ".": {
@@ -16,6 +17,10 @@
     "./types": {
       "import": "./dist/types.js",
       "types": "./dist/types.d.ts"
+    },
+    "./cli": {
+      "import": "./dist/cli.js",
+      "types": "./dist/cli.d.ts"
     }
   },
   "files": [
@@ -23,6 +28,7 @@
     "bin",
     "cad_core.wasm",
     "cad_kernel.wasm",
+    "cad_kernel_single.wasm",
     "README.md"
   ],
   "scripts": {

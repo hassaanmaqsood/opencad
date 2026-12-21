@@ -1,6 +1,7 @@
 if(ESP_PLATFORM)
   idf_component_register(
     SRCS
+      "src/oc_config.c"
       "src/oc_sdf.c"
       "src/oc_tape.c"
       "src/oc_stream.c"
@@ -19,6 +20,7 @@ set(OC_PROFILE "0" CACHE STRING "Memory profile: 0=auto, 1=TINY, 2=COMPACT, 3=FU
 option(OC_ENABLE_CDML_EXPORT "Enable optional CDML v1.0 XML serialization in oc_scene" OFF)
 
 add_library(opencad_edge STATIC
+  src/oc_config.c
   src/oc_sdf.c
   src/oc_tape.c
   src/oc_stream.c

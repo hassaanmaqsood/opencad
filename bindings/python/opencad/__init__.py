@@ -7,6 +7,8 @@ Executed natively in-process via Python `wasmtime`.
 from __future__ import annotations
 
 import ctypes
+import json
+import math
 import os
 import re
 import struct
@@ -2040,7 +2042,538 @@ def export_section_cdml(
     return _read_mem_bytes(mem, store, ptr, length) if (ptr and length > 0) else b""
 
 
+def _compute_mesh_check_py(positions: Sequence[float], indices: Sequence[int]) -> Dict[str, Any]:
+    n_verts = len(positions) // 3
+    n_tris = len(indices) // 3
+    if n_verts == 0 or n_tris == 0:
+        return {
+            "pass": False,
+            "V": 0, "E": 0, "F": 0, "chi": 0,
+            "openE": 0, "nmE": 0, "om": 0, "degen": 0,
+            "needles": 0, "maxAR": 0.0, "signedVolume": 0.0,
+            "bbox": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        }
+
+    weld_map: Dict[Tuple[int, int, int], int] = {}
+    remap: List[int] = [0] * n_verts
+    wpos: List[Tuple[float, float, float]] = []
+    min_x = min_y = min_z = float("inf")
+    max_x = max_y = max_z = float("-inf")
+    for i in range(n_verts):
+        x, y, z = positions[i * 3], positions[i * 3 + 1], positions[i * 3 + 2]
+        if x < min_x: min_x = x
+        if y < min_y: min_y = y
+        if z < min_z: min_z = z
+        if x > max_x: max_x = x
+        if y > max_y: max_y = y
+        if z > max_z: max_z = z
+        k = (round(x * 1e4), round(y * 1e4), round(z * 1e4))
+        wid = weld_map.get(k)
+        if wid is None:
+            wid = len(wpos)
+            weld_map[k] = wid
+            wpos.append((x, y, z))
+        remap[i] = wid
+
+    edge_cnt: Dict[Tuple[int, int], int] = {}
+    edge_dir: Dict[Tuple[int, int], int] = {}
+    degen = 0
+    needles = 0
+    max_ar = 0.0
+    vol6 = 0.0
+    valid_f = 0
+
+    for t in range(n_tris):
+        a = remap[indices[t * 3]]
+        b = remap[indices[t * 3 + 1]]
+        c = remap[indices[t * 3 + 2]]
+        if a == b or b == c or c == a:
+            degen += 1
+            continue
+        ax, ay, az = wpos[a]
+        bx, by, bz = wpos[b]
+        cx, cy, cz = wpos[c]
+        e0x, e0y, e0z = bx - ax, by - ay, bz - az
+        e1x, e1y, e1z = cx - ax, cy - ay, cz - az
+        e2x, e2y, e2z = cx - bx, cy - by, cz - bz
+        crx = e0y * e1z - e0z * e1y
+        cry = e0z * e1x - e0x * e1z
+        crz = e0x * e1y - e0y * e1x
+        area2 = math.sqrt(crx * crx + cry * cry + crz * crz)
+        if not (area2 > 1e-12):
+            degen += 1
+            continue
+        valid_f += 1
+        vol6 += ax * (by * cz - bz * cy) - ay * (bx * cz - bz * cx) + az * (bx * cy - by * cx)
+        lmax = max(
+            math.sqrt(e0x * e0x + e0y * e0y + e0z * e0z),
+            math.sqrt(e1x * e1x + e1y * e1y + e1z * e1z),
+            math.sqrt(e2x * e2x + e2y * e2y + e2z * e2z),
+        )
+        h_min = area2 / lmax
+        ar = (lmax / h_min) if h_min > 1e-12 else 1e6
+        if ar > max_ar:
+            max_ar = ar
+        if ar > 20.0:
+            needles += 1
+        for u, v in ((a, b), (b, c), (c, a)):
+            ek = (u, v) if u < v else (v, u)
+            edge_cnt[ek] = edge_cnt.get(ek, 0) + 1
+            edge_dir[ek] = edge_dir.get(ek, 0) + (1 if u < v else -1)
+
+    open_e = sum(1 for cnt in edge_cnt.values() if cnt == 1)
+    nm_e = sum(1 for cnt in edge_cnt.values() if cnt > 2)
+    om = sum(1 for ek, cnt in edge_cnt.items() if cnt == 2 and edge_dir.get(ek, 0) != 0)
+    v_cnt = len(wpos)
+    e_cnt = len(edge_cnt)
+    return {
+        "pass": valid_f >= 4 and open_e == 0 and nm_e == 0 and om == 0 and degen == 0,
+        "V": v_cnt,
+        "E": e_cnt,
+        "F": valid_f,
+        "chi": v_cnt - e_cnt + valid_f,
+        "openE": open_e,
+        "nmE": nm_e,
+        "om": om,
+        "degen": degen,
+        "needles": needles,
+        "maxAR": max_ar,
+        "signedVolume": vol6 / 6.0,
+        "bbox": [min_x, min_y, min_z, max_x, max_y, max_z],
+    }
+
+
+class OpenCad:
+    """Stateful zero-re-eval OpenCAD Python session backed by a cached wasmtime instance."""
+
+    def __init__(
+        self,
+        config: Optional[Dict[str, Any]] = None,
+        *,
+        wasm_path: Optional[str] = None,
+        dwg_converter: Optional[Any] = None,
+    ) -> None:
+        self._wasm_path = wasm_path or _resolve_wasm_path()
+        self._dwg_converter = dwg_converter
+        self._eval_count = 0
+        self._scratch_cursor = 0x300000
+        self._closed = False
+
+        wcfg = wasmtime.Config()
+        wcfg.wasm_threads = True
+        wcfg.shared_memory = True
+        self._engine = wasmtime.Engine(wcfg)
+        self._store = wasmtime.Store(self._engine)
+        self._module = wasmtime.Module.from_file(self._engine, self._wasm_path)
+        linker = wasmtime.Linker(self._engine)
+
+        self._mem: Any = None
+        for imp in self._module.imports:
+            if imp.module == "env" and imp.name == "memory":
+                if getattr(imp.type, "shared", True):
+                    self._mem = wasmtime.SharedMemory(self._engine, imp.type)
+                else:
+                    self._mem = wasmtime.Memory(self._store, imp.type)
+                linker.define(self._store, "env", "memory", self._mem)
+            elif imp.module == "opencad":
+                if imp.name == "field_alloc":
+                    linker.define(self._store, "opencad", "field_alloc", wasmtime.Func(self._store, imp.type, lambda *_: 0))
+                elif imp.name == "field_eval_scalar":
+                    linker.define(self._store, "opencad", "field_eval_scalar", wasmtime.Func(self._store, imp.type, lambda _s, _x, _y, _z, d: d))
+                elif imp.name in ("field_eval_vec3", "cmd_write"):
+                    linker.define(self._store, "opencad", imp.name, wasmtime.Func(self._store, imp.type, lambda *_: None))
+
+        if self._mem is None:
+            self._mem = wasmtime.SharedMemory(self._engine, wasmtime.MemoryType(wasmtime.Limits(128, 8192), shared=True))
+            linker.define(self._store, "env", "memory", self._mem)
+
+        self._instance = linker.instantiate(self._store, self._module)
+        self._exports = self._instance.exports(self._store)
+        self._exports["kernel_init"](self._store)
+
+        if config and "cad_kernel_init_json" in self._exports:
+            raw = json.dumps(config).encode("utf-8")
+            ptr, ln = self._write_bytes(raw)
+            rc = int(self._exports["cad_kernel_init_json"](self._store, ptr, ln))
+            if rc != 0:
+                raise RuntimeError(f"cad_kernel_init_json failed (status={rc})")
+
+    @property
+    def eval_count(self) -> int:
+        return self._eval_count
+
+    def __enter__(self) -> OpenCad:
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.dispose()
+
+    def _write_bytes(self, data: bytes) -> Tuple[int, int]:
+        if not data:
+            return 0x300000, 0
+        self._scratch_cursor = (self._scratch_cursor + 15) & ~15
+        if self._scratch_cursor + len(data) + 32 > 0x3E8000:
+            self._scratch_cursor = 0x300000
+        ptr = self._scratch_cursor
+        _write_mem_bytes(self._mem, self._store, ptr, data)
+        self._scratch_cursor += len(data) + 16
+        return ptr, len(data)
+
+    def _read_diagnostic(self) -> Dict[str, Any]:
+        raw = ""
+        dp = int(self._exports["get_string_ptr"](self._store))
+        dl = int(self._exports["get_string_len"](self._store))
+        if dp and dl > 0:
+            raw = _read_mem_bytes(self._mem, self._store, dp, dl).decode("utf-8", errors="replace")
+        if raw.startswith("{"):
+            try:
+                parsed = json.loads(raw)
+                parsed["raw"] = raw
+                return parsed
+            except Exception:
+                pass
+        return {"message": raw, "raw": raw}
+
+    def effective_config(self) -> Dict[str, Any]:
+        out_ptr_addr = 0x3E9000
+        out_len_addr = 0x3E9004
+        rc = int(self._exports["cad_kernel_get_effective_config"](self._store, out_ptr_addr, out_len_addr))
+        if rc != 0:
+            raise RuntimeError(f"cad_kernel_get_effective_config failed ({rc})")
+        hdr = _read_mem_bytes(self._mem, self._store, out_ptr_addr, 8)
+        ptr, ln = struct.unpack("<II", hdr)
+        raw = _read_mem_bytes(self._mem, self._store, ptr, ln).decode("utf-8", errors="replace")
+        return json.loads(raw)
+
+    def autofix(self, source: str) -> str:
+        ptr, ln = self._write_bytes(source.encode("utf-8"))
+        out_len = int(self._exports["cdml_autofix"](self._store, ptr, ln))
+        if out_len <= 0:
+            return source
+        out_ptr = int(self._exports["get_autofix_ptr"](self._store))
+        if not out_ptr:
+            return source
+        return _read_mem_bytes(self._mem, self._store, out_ptr, out_len).decode("utf-8", errors="replace")
+
+    def build(
+        self,
+        source: Union[str, CdmlDocument],
+        *,
+        vars: Optional[Dict[str, float]] = None,
+        imports: Optional[Dict[str, Union[str, bytes]]] = None,
+        chord_tol: Optional[float] = None,
+        angle_tol: Optional[float] = None,
+        autofix: bool = False,
+    ) -> OpenCadModel:
+        if self._closed:
+            raise RuntimeError("OpenCad session has been disposed")
+        src_str = source.to_cdml() if isinstance(source, CdmlDocument) else str(source)
+        if autofix:
+            src_str = self.autofix(src_str)
+
+        if imports:
+            reg_fn = self._exports["cdml_register_import"]
+            for rel, content in imports.items():
+                pp, pl = self._write_bytes(rel.encode("utf-8"))
+                raw_c = content.encode("utf-8") if isinstance(content, str) else content
+                cp, cl = self._write_bytes(raw_c)
+                reg_fn(self._store, pp, pl, cp, cl)
+
+        dp, dl = self._write_bytes(src_str.encode("utf-8"))
+        self._eval_count += 1
+        status = int(self._exports["cdml_eval_document"](self._store, dp, dl))
+
+        if status == 0 and vars:
+            for k_id, v_val in vars.items():
+                kp, kl = self._write_bytes(k_id.encode("utf-8"))
+                status = int(self._exports["cdml_set_var"](self._store, kp, kl, float(v_val)))
+                if status != 0:
+                    break
+
+        active_solid = int(self._exports["cdml_get_active_solid"](self._store)) if status == 0 else 0
+        if status == 0 and active_solid != 0:
+            pos_len = int(self._exports["get_positions_len"](self._store))
+            pack_tris = int(self._exports["get_instance_pack_total_tris"](self._store)) if "get_instance_pack_total_tris" in self._exports else 0
+            if (pos_len == 0 and pack_tris == 0) or chord_tol is not None or angle_tol is not None:
+                eff = self.effective_config()
+                ct = float(chord_tol if chord_tol is not None else eff["default_chord_tol_mm"])
+                at = float(angle_tol if angle_tol is not None else eff["default_angle_tol_rad"])
+                self._exports["solid_tessellate"](self._store, active_solid, ct, at)
+
+        return OpenCadModel(self, status, self._read_diagnostic(), active_solid, self._dwg_converter)
+
+    def dispose(self) -> None:
+        if not self._closed:
+            self._closed = True
+            if "cad_kernel_deinit" in self._exports:
+                try:
+                    self._exports["cad_kernel_deinit"](self._store)
+                except Exception:
+                    pass
+
+
+class OpenCadModel:
+    """Built CAD model handle reusing cached WASM geometry with zero re-evaluation."""
+
+    _VIEW_PRESETS = {"front": 0, "top": 1, "right": 2, "iso": 3}
+    _VIEW_VECS = {
+        "front": ((0.0, -1.0, 0.0), (0.0, 0.0, 1.0)),
+        "top": ((0.0, 0.0, 1.0), (0.0, 1.0, 0.0)),
+        "right": ((1.0, 0.0, 0.0), (0.0, 0.0, 1.0)),
+        "iso": ((1.0, -1.0, 0.8), (0.0, 0.0, 1.0)),
+    }
+
+    def __init__(
+        self,
+        session: OpenCad,
+        status: int,
+        diagnostic: Dict[str, Any],
+        active_solid: int,
+        dwg_converter: Optional[Any] = None,
+    ) -> None:
+        self.session = session
+        self.status = status
+        self.diagnostic = diagnostic
+        self.active_solid = active_solid
+        self._dwg_converter = dwg_converter
+
+    def _assert_ok(self, op: str) -> None:
+        if self.status != 0:
+            raise RuntimeError(f"OpenCadModel.{op}: build failed (0x{self.status:x}): {self.diagnostic.get('raw', '')}")
+
+    def set_var(self, var_id: str, value: float) -> int:
+        kp, kl = self.session._write_bytes(var_id.encode("utf-8"))
+        st = int(self.session._exports["cdml_set_var"](self.session._store, kp, kl, float(value)))
+        self.status = st
+        self.diagnostic = self.session._read_diagnostic()
+        if st == 0:
+            self.active_solid = int(self.session._exports["cdml_get_active_solid"](self.session._store))
+            if int(self.session._exports["get_positions_len"](self.session._store)) == 0 and self.active_solid != 0:
+                eff = self.session.effective_config()
+                self.session._exports["solid_tessellate"](
+                    self.session._store, self.active_solid, float(eff["default_chord_tol_mm"]), float(eff["default_angle_tol_rad"])
+                )
+        return st
+
+    def probe(self, probe_id: str) -> float:
+        self._assert_ok("probe")
+        kp, kl = self.session._write_bytes(probe_id.encode("utf-8"))
+        out_addr = 0x3EA000
+        rc = int(self.session._exports["cdml_get_probe_value"](self.session._store, kp, kl, out_addr))
+        if rc != 0:
+            raise KeyError(f"Probe '{probe_id}' not found (0x{rc:x})")
+        raw = _read_mem_bytes(self.session._mem, self.session._store, out_addr, 8)
+        return struct.unpack("<d", raw)[0]
+
+    def materials(self) -> Dict[str, Any]:
+        self._assert_ok("materials")
+        exp = self.session._exports
+        if "cdml_get_materials_json_ptr" not in exp:
+            return {"active_material": None, "volume_mm3": 0.0, "mass_g": None, "materials": []}
+        ptr = int(exp["cdml_get_materials_json_ptr"](self.session._store))
+        ln = int(exp["cdml_get_materials_json_len"](self.session._store))
+        if not ptr or ln == 0:
+            return {"active_material": None, "volume_mm3": 0.0, "mass_g": None, "materials": []}
+        return json.loads(_read_mem_bytes(self.session._mem, self.session._store, ptr, ln).decode("utf-8"))
+
+    def to_tessellation(self) -> Dict[str, Any]:
+        self._assert_ok("to_tessellation")
+        exp = self.session._exports
+        st = self.session._store
+        pos_ptr = int(exp["get_positions_ptr"](st))
+        pos_len = int(exp["get_positions_len"](st))
+        nrm_ptr = int(exp["get_normals_ptr"](st))
+        nrm_len = int(exp["get_normals_len"](st))
+        idx_ptr = int(exp["get_indices_ptr"](st))
+        idx_len = int(exp["get_indices_len"](st))
+
+        positions = list(struct.unpack(f"<{pos_len}f", _read_mem_bytes(self.session._mem, st, pos_ptr, pos_len * 4))) if (pos_ptr and pos_len) else []
+        normals = list(struct.unpack(f"<{nrm_len}f", _read_mem_bytes(self.session._mem, st, nrm_ptr, nrm_len * 4))) if (nrm_ptr and nrm_len) else []
+        indices = list(struct.unpack(f"<{idx_len}I", _read_mem_bytes(self.session._mem, st, idx_ptr, idx_len * 4))) if (idx_ptr and idx_len) else []
+        return {
+            "positions": positions,
+            "normals": normals,
+            "indices": indices,
+            "vertex_count": pos_len // 3,
+            "triangle_count": idx_len // 3,
+        }
+
+    def check(self) -> Dict[str, Any]:
+        self._assert_ok("check")
+        tess = self.to_tessellation()
+        return _compute_mesh_check_py(tess["positions"], tess["indices"])
+
+    def to_stl(self, *, binary: bool = True) -> Union[bytes, str]:
+        self._assert_ok("to_stl")
+        exp = self.session._exports
+        st = self.session._store
+        ln = int(exp["solid_export_stl"](st, self.active_solid, 1 if binary else 0))
+        ptr = int(exp["get_stl_ptr"](st))
+        raw = _read_mem_bytes(self.session._mem, st, ptr, ln) if (ptr and ln > 0) else b""
+        return raw if binary else raw.decode("utf-8", errors="replace")
+
+    def to_step(self) -> str:
+        self._assert_ok("to_step")
+        exp = self.session._exports
+        st = self.session._store
+        ln = int(exp["solid_export_step"](st, self.active_solid))
+        ptr = int(exp["get_step_ptr"](st))
+        return _read_mem_bytes(self.session._mem, st, ptr, ln).decode("utf-8", errors="replace") if (ptr and ln > 0) else ""
+
+    def to_image(
+        self,
+        *,
+        format: str = "png",
+        view: str = "iso",
+        dir: Optional[Sequence[float]] = None,
+        up: Optional[Sequence[float]] = None,
+        width: int = 1024,
+        height: int = 768,
+        shaded: bool = True,
+        hidden: bool = False,
+        centerlines: bool = True,
+        edge_mask: Optional[int] = None,
+        highlight_open: bool = False,
+        highlight_backfaces: bool = False,
+    ) -> bytes:
+        self._assert_ok("to_image")
+        exp = self.session._exports
+        st = self.session._store
+        fmt_id = {"ppm": 0, "bmp": 1, "png": 2}.get(format.lower(), 2)
+        mask = edge_mask if edge_mask is not None else (0x1F if centerlines else 0x0F)
+        flags = (
+            (0x01 if hidden else 0)
+            | (0x02 if shaded else 0)
+            | (0x04 if centerlines else 0)
+            | (0x08 if highlight_open else 0)
+            | (0x10 if highlight_backfaces else 0)
+        )
+        if dir is not None:
+            uv = up or (0.0, 0.0, 1.0)
+            rc = int(exp["hlr_render_active_custom_image"](
+                st, float(dir[0]), float(dir[1]), float(dir[2]),
+                float(uv[0]), float(uv[1]), float(uv[2]),
+                int(width), int(height), fmt_id, mask, flags
+            ))
+        else:
+            preset = self._VIEW_PRESETS.get(view.lower(), 3)
+            rc = int(exp["hlr_render_active_image"](st, preset, int(width), int(height), fmt_id, mask, flags))
+        if rc != 0:
+            raise RuntimeError(f"to_image failed (code={rc})")
+        ptr = int(exp["get_render_ptr"](st))
+        ln = int(exp["get_render_len"](st))
+        return _read_mem_bytes(self.session._mem, st, ptr, ln) if (ptr and ln > 0) else b""
+
+    def to_vector(
+        self,
+        *,
+        format: str = "svg",
+        view: str = "iso",
+        dir: Optional[Sequence[float]] = None,
+        up: Optional[Sequence[float]] = None,
+        hidden: bool = False,
+        centerlines: bool = True,
+        edge_mask: Optional[int] = None,
+    ) -> Union[str, bytes]:
+        self._assert_ok("to_vector")
+        exp = self.session._exports
+        st = self.session._store
+        fmt = format.lower()
+        as_dxf = fmt in ("dxf", "dwg")
+        mask = edge_mask if edge_mask is not None else (0x1F if centerlines else 0x0F)
+        inc_h = 1 if hidden else 0
+        if dir is not None:
+            uv = up or (0.0, 0.0, 1.0)
+            fn = "hlr_project_active_custom_dxf" if as_dxf else "hlr_project_active_custom_svg"
+            rc = int(exp[fn](st, float(dir[0]), float(dir[1]), float(dir[2]), float(uv[0]), float(uv[1]), float(uv[2]), mask, inc_h))
+        else:
+            preset = self._VIEW_PRESETS.get(view.lower(), 3)
+            fn = "hlr_project_active_dxf" if as_dxf else "hlr_project_active_svg"
+            rc = int(exp[fn](st, preset, mask, inc_h))
+        if rc != 0:
+            raise RuntimeError(f"to_vector({format}) failed (code={rc})")
+        ptr = int(exp["get_hlr_ptr"](st))
+        ln = int(exp["get_hlr_len"](st))
+        raw = _read_mem_bytes(self.session._mem, st, ptr, ln) if (ptr and ln > 0) else b""
+        if fmt == "dwg":
+            if self._dwg_converter is None:
+                raise RuntimeError("to_vector(format='dwg') requires dwg_converter hook on OpenCad(dwg_converter=...)")
+            return self._dwg_converter(raw)
+        return raw.decode("utf-8", errors="replace")
+
+    def to_section(
+        self,
+        *,
+        format: str = "svg",
+        mode: str = "2d",
+        plane: str = "XY",
+        offset: float = 0.0,
+        origin: Optional[Sequence[float]] = None,
+        normal: Optional[Sequence[float]] = None,
+        hatch_spacing: float = 2.0,
+        hatch_angle: float = 45.0,
+        background: bool = True,
+        width: int = 1024,
+        height: int = 768,
+        view: str = "iso",
+        dir: Optional[Sequence[float]] = None,
+        up: Optional[Sequence[float]] = None,
+        shaded: bool = True,
+        edge_mask: int = 0x0F,
+    ) -> Union[str, bytes]:
+        self._assert_ok("to_section")
+        exp = self.session._exports
+        st = self.session._store
+        n_map = {"XY": (0.0, 0.0, 1.0), "XZ": (0.0, 1.0, 0.0), "YZ": (1.0, 0.0, 0.0)}
+        nx, ny, nz = tuple(normal) if normal is not None else n_map.get(plane.upper(), (0.0, 0.0, 1.0))
+        nlen = math.sqrt(nx * nx + ny * ny + nz * nz) or 1.0
+        nx, ny, nz = nx / nlen, ny / nlen, nz / nlen
+        ox, oy, oz = tuple(origin) if origin is not None else (nx * offset, ny * offset, nz * offset)
+
+        fmt = format.lower()
+        if fmt in ("png", "ppm", "bmp"):
+            fmt_id = {"ppm": 0, "bmp": 1, "png": 2}[fmt]
+            if mode == "cutaway3d":
+                cam_dir, cam_up = (tuple(dir), tuple(up or (0.0, 0.0, 1.0))) if dir is not None else self._VIEW_VECS.get(view.lower(), self._VIEW_VECS["iso"])
+                flags = 0x02 if shaded else 0
+                rc = int(exp["hlr_render_active_cutaway_image"](
+                    st,
+                    float(cam_dir[0]), float(cam_dir[1]), float(cam_dir[2]),
+                    float(cam_up[0]), float(cam_up[1]), float(cam_up[2]),
+                    float(ox), float(oy), float(oz),
+                    float(nx), float(ny), float(nz),
+                    float(hatch_spacing), float(hatch_angle),
+                    int(width), int(height), fmt_id, int(edge_mask), flags
+                ))
+            else:
+                rc = int(exp["section_render_active_image"](
+                    st,
+                    float(ox), float(oy), float(oz),
+                    float(nx), float(ny), float(nz),
+                    float(hatch_spacing), float(hatch_angle),
+                    1 if background else 0,
+                    int(width), int(height), fmt_id
+                ))
+            if rc != 0:
+                raise RuntimeError(f"to_section({format}, {mode}) failed (code={rc})")
+            ptr = int(exp["get_render_ptr"](st))
+            ln = int(exp["get_render_len"](st))
+            return _read_mem_bytes(self.session._mem, st, ptr, ln) if (ptr and ln > 0) else b""
+
+        if fmt == "dxf":
+            rc = int(exp["section_slice_active_dxf"](st, ox, oy, oz, nx, ny, nz, hatch_spacing, hatch_angle, 1 if background else 0))
+        else:
+            rc = int(exp["section_slice_active_svg"](st, ox, oy, oz, nx, ny, nz, hatch_spacing, hatch_angle, 1 if background else 0, 200.0, 200.0))
+        if rc != 0:
+            raise RuntimeError(f"to_section({format}) failed (code={rc})")
+        ptr = int(exp["get_hlr_ptr"](st))
+        ln = int(exp["get_hlr_len"](st))
+        return _read_mem_bytes(self.session._mem, st, ptr, ln).decode("utf-8", errors="replace") if (ptr and ln > 0) else ""
+
+
 __all__ = [
+    "OpenCad",
+    "OpenCadModel",
     "CdmlEvaluationResult",
     "CdmlRenderResult",
     "MaterialBuilder",

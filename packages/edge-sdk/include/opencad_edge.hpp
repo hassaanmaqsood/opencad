@@ -5,6 +5,14 @@
 
 namespace oc {
 
+inline bool initWithConfig(const cad_kernel_config_t *cfg = nullptr) {
+  return cad_kernel_init_with_config(cfg) == 0;
+}
+
+inline cad_kernel_config_t effectiveConfig() {
+  return cad_kernel_get_effective_config_struct();
+}
+
 inline oc_vec2_t v2(float x, float y) {
   return oc_v2(x, y);
 }

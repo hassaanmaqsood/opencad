@@ -48,7 +48,7 @@ fs.mkdirSync(studioOut, { recursive: true });
 fs.cpSync(studioDist, studioOut, { recursive: true });
 
 // Also copy WASM binaries and coi-serviceworker.js to root of dist-pages/ for demos & drop-in modules
-for (const file of ['cad_kernel.wasm', 'cad_core.wasm', 'coi-serviceworker.js']) {
+for (const file of ['cad_kernel.wasm', 'cad_core.wasm', 'cad_kernel_single.wasm', 'coi-serviceworker.js']) {
   const src = path.resolve(rootDir, 'web-app/public', file);
   if (fs.existsSync(src)) {
     fs.copyFileSync(src, path.resolve(pagesDir, file));
@@ -62,7 +62,7 @@ if (fs.existsSync(feaSrc)) {
   const feaCanonical = path.resolve(pagesDir, 'demos/feascript');
   fs.mkdirSync(feaCanonical, { recursive: true });
   fs.cpSync(feaSrc, feaCanonical, { recursive: true });
-  for (const file of ['cad_kernel.wasm', 'cad_core.wasm', 'coi-serviceworker.js']) {
+  for (const file of ['cad_kernel.wasm', 'cad_core.wasm', 'cad_kernel_single.wasm', 'coi-serviceworker.js']) {
     const src = path.resolve(rootDir, 'web-app/public', file);
     if (fs.existsSync(src)) {
       fs.copyFileSync(src, path.resolve(feaCanonical, file));
@@ -105,7 +105,7 @@ const distPub = path.resolve(rootDir, 'dist-publish');
 if (fs.existsSync(distPub)) {
   const cdnOut = path.resolve(pagesDir, 'cdn');
   fs.mkdirSync(cdnOut, { recursive: true });
-  for (const f of ['opencad.mjs', 'opencad.d.ts', 'opencad-element.mjs', 'cad_core.wasm']) {
+  for (const f of ['opencad.mjs', 'opencad.d.ts', 'opencad-element.mjs', 'cad_core.wasm', 'cad_kernel.wasm', 'cad_kernel_single.wasm']) {
     if (fs.existsSync(path.resolve(distPub, f))) {
       fs.copyFileSync(path.resolve(distPub, f), path.resolve(cdnOut, f));
     }

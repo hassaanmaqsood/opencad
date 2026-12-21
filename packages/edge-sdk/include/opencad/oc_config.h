@@ -110,4 +110,45 @@
 
 typedef uint32_t oc_topo_id_t;
 
+/* ------------------------------------------------------------------------- */
+/* Synced Runtime Kernel Configuration ABI (matches abi/cad_kernel.h v1)     */
+/* ------------------------------------------------------------------------- */
+#define CAD_KERNEL_CONFIG_ABI_VERSION 1u
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct cad_kernel_config_s {
+  uint32_t struct_size;
+  uint32_t abi_version;
+  uint32_t default_octree_depth;
+  uint32_t max_octree_depth;
+  double   default_qef_reg;
+  uint32_t sharp_edge_recovery;
+  uint32_t fold_repair_iters;
+  float    default_chord_tol_mm;
+  float    default_angle_tol_rad;
+  uint32_t sliver_cleanup_passes;
+  float    viewport_crease_angle_deg;
+  uint64_t max_wasm_memory_bytes;
+  uint32_t max_active_leaves;
+  uint32_t max_output_triangles;
+  uint32_t max_solver_iterations;
+  uint32_t eval_fuel_limit;
+} cad_kernel_config_t;
+
+/**
+ * Initialize/update Edge runtime config with HardCeilings clamping.
+ * Returns 0 (OK) on success, 1 (INVALID_ARGUMENT) on bad abi_version.
+ */
+int cad_kernel_init_with_config(const cad_kernel_config_t *cfg);
+
+/** Read back the active clamped Edge runtime configuration. */
+cad_kernel_config_t cad_kernel_get_effective_config_struct(void);
+
+#ifdef __cplusplus
+}
+#endif
+
 #endif /* OPENCAD_OC_CONFIG_H */

@@ -254,7 +254,35 @@ static void test_tape_and_lipschitz(void) {
   }
 }
 
+static void test_runtime_config_abi(void) {
+  cad_kernel_config_t cfg;
+  cad_kernel_config_t eff;
+  memset(&cfg, 0, sizeof(cfg));
+  cfg.struct_size = (uint32_t)sizeof(cad_kernel_config_t);
+  cfg.abi_version = CAD_KERNEL_CONFIG_ABI_VERSION;
+  cfg.default_octree_depth = 99u;
+  cfg.max_octree_depth = 99u;
+  cfg.max_output_triangles = 999999999u;
+  cfg.eval_fuel_limit = 500000u;
+
+  assert(cad_kernel_init_with_config(&cfg) == 0);
+  eff = cad_kernel_get_effective_config_struct();
+  assert(eff.abi_version == CAD_KERNEL_CONFIG_ABI_VERSION);
+  assert(eff.max_octree_depth == 7u);
+  assert(eff.default_octree_depth == 7u);
+  assert(eff.max_output_triangles == 2000000u);
+  assert(eff.eval_fuel_limit == 500000u);
+
+  /* Bad ABI version rejected cleanly */
+  cfg.abi_version = 999u;
+  assert(cad_kernel_init_with_config(&cfg) != 0);
+
+  /* Reset to defaults with NULL */
+  assert(cad_kernel_init_with_config(NULL) == 0);
+}
+
 int main(void) {
+  test_runtime_config_abi();
   test_tiny_core();
 #if OC_ENABLE_MESH
   test_mesh_brep();

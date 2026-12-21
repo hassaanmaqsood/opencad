@@ -1,7 +1,8 @@
 {
   "name": "@open-cad/kernel-wasm",
   "version": "0.2.0",
-  "description": "Zero-dependency TypeScript/JavaScript SDK and WebAssembly wrapper for OpenCAD B-Rep & Multi-Workbench Kernel",
+  "deprecated": "Consolidated into @open-cad/core (use `OpenCad` from `@open-cad/core` and CLI from `@open-cad/core/cli`).",
+  "description": "[Deprecated shim — use @open-cad/core] Zero-dependency TypeScript/JavaScript SDK compatibility wrapper for OpenCAD WASM",
   "type": "module",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",

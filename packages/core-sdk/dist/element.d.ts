@@ -18,6 +18,7 @@ export declare class OpenCadViewerElement extends BaseElement {
     private canvas;
     private animId;
     private currentXml;
+    private wasmMemory;
     private wasmApi;
     private lilController;
     static get observedAttributes(): string[];
@@ -25,6 +26,7 @@ export declare class OpenCadViewerElement extends BaseElement {
     disconnectedCallback(): void;
     attributeChangedCallback(name: string, oldValue: string | null, newValue: string | null): void;
     mountViewer(): Promise<void>;
+    private getPreattachedMemory;
     private getSharedMemory;
     private ensureWasmApi;
     private resolveCdmlContent;

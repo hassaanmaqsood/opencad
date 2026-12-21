@@ -37,6 +37,50 @@ pub struct CadVec3 {
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CadKernelConfig {
+    pub struct_size: u32,
+    pub abi_version: u32,
+    pub default_octree_depth: u32,
+    pub max_octree_depth: u32,
+    pub default_qef_reg: f64,
+    pub sharp_edge_recovery: u32,
+    pub fold_repair_iters: u32,
+    pub default_chord_tol_mm: f32,
+    pub default_angle_tol_rad: f32,
+    pub sliver_cleanup_passes: u32,
+    pub viewport_crease_angle_deg: f32,
+    pub max_wasm_memory_bytes: u64,
+    pub max_active_leaves: u32,
+    pub max_output_triangles: u32,
+    pub max_solver_iterations: u32,
+    pub eval_fuel_limit: u32,
+}
+
+impl Default for CadKernelConfig {
+    fn default() -> Self {
+        Self {
+            struct_size: core::mem::size_of::<Self>() as u32,
+            abi_version: 1,
+            default_octree_depth: 0,
+            max_octree_depth: 0,
+            default_qef_reg: 0.0,
+            sharp_edge_recovery: 0,
+            fold_repair_iters: 0,
+            default_chord_tol_mm: 0.0,
+            default_angle_tol_rad: 0.0,
+            sliver_cleanup_passes: 0,
+            viewport_crease_angle_deg: 0.0,
+            max_wasm_memory_bytes: 0,
+            max_active_leaves: 0,
+            max_output_triangles: 0,
+            max_solver_iterations: 0,
+            eval_fuel_limit: 0,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CadKernelLimits {
     pub max_wasm_memory_bytes: u64,
     pub max_solver_iterations: u32,
@@ -218,6 +262,481 @@ impl CdmlDocument {
     }
 }
 
+/// Optional in-process stateful WebAssembly runtime backed by `wasmtime` (`--features wasmtime`).
+#[cfg(feature = "wasmtime")]
+pub mod runtime {
+    use super::CAD_CORE_WASM;
+    use wasmtime::{
+        Config, Engine, ExternType, Instance, Linker, Memory, Module, SharedMemory, Store, Val,
+    };
+
+    enum WasmMem {
+        Shared(SharedMemory),
+        Local(Memory),
+    }
+
+    impl WasmMem {
+        fn write_bytes(&self, store: &mut Store<()>, offset: usize, bytes: &[u8]) -> Result<(), String> {
+            match self {
+                WasmMem::Shared(sm) => {
+                    let data = sm.data();
+                    if offset + bytes.len() > data.len() {
+                        return Err(format!(
+                            "shared memory write out of bounds: offset={} len={} cap={}",
+                            offset,
+                            bytes.len(),
+                            data.len()
+                        ));
+                    }
+                    // Safety: single-threaded host access between WASM invocations on our owned SharedMemory.
+                    unsafe {
+                        for (i, &b) in bytes.iter().enumerate() {
+                            *data[offset + i].get() = b;
+                        }
+                    }
+                    Ok(())
+                }
+                WasmMem::Local(m) => m.write(store, offset, bytes).map_err(|e| e.to_string()),
+            }
+        }
+
+        fn read_bytes(&self, store: &Store<()>, offset: usize, len: usize) -> Result<Vec<u8>, String> {
+            match self {
+                WasmMem::Shared(sm) => {
+                    let data = sm.data();
+                    if offset + len > data.len() {
+                        return Err(format!(
+                            "shared memory read out of bounds: offset={} len={} cap={}",
+                            offset,
+                            len,
+                            data.len()
+                        ));
+                    }
+                    let mut out = vec![0u8; len];
+                    // Safety: single-threaded host access between WASM invocations on our owned SharedMemory.
+                    unsafe {
+                        for i in 0..len {
+                            out[i] = *data[offset + i].get();
+                        }
+                    }
+                    Ok(out)
+                }
+                WasmMem::Local(m) => {
+                    let mut out = vec![0u8; len];
+                    m.read(store, offset, &mut out).map_err(|e| e.to_string())?;
+                    Ok(out)
+                }
+            }
+        }
+    }
+
+    /// Stateful OpenCAD runtime session wrapping a single cached `wasmtime` instance.
+    pub struct OpenCad {
+        store: Store<()>,
+        instance: Instance,
+        mem: WasmMem,
+        scratch_cursor: usize,
+        eval_count: usize,
+        active_solid: u64,
+    }
+
+    impl OpenCad {
+        /// Initialize a stateful OpenCAD session with optional JSON runtime configuration overrides.
+        pub fn init(config_json: Option<&str>) -> Result<Self, String> {
+            Self::init_from_wasm(CAD_CORE_WASM, config_json)
+        }
+
+        /// Initialize from a custom `cad_kernel.wasm` / `cad_kernel_single.wasm` byte slice.
+        pub fn init_from_wasm(wasm_bytes: &[u8], config_json: Option<&str>) -> Result<Self, String> {
+            let mut cfg = Config::new();
+            cfg.wasm_threads(true);
+            cfg.shared_memory(true);
+            let engine = Engine::new(&cfg).map_err(|e| e.to_string())?;
+            let mut store = Store::new(&engine, ());
+            let module = Module::new(&engine, wasm_bytes).map_err(|e| e.to_string())?;
+            let mut linker = Linker::new(&engine);
+
+            let mut mem_opt: Option<WasmMem> = None;
+            for imp in module.imports() {
+                if imp.module() == "env" && imp.name() == "memory" {
+                    if let ExternType::Memory(mem_ty) = imp.ty() {
+                        if mem_ty.is_shared() {
+                            let sm = SharedMemory::new(&engine, mem_ty).map_err(|e| e.to_string())?;
+                            linker
+                                .define(&store, "env", "memory", sm.clone())
+                                .map_err(|e| e.to_string())?;
+                            mem_opt = Some(WasmMem::Shared(sm));
+                        } else {
+                            let m = Memory::new(&mut store, mem_ty).map_err(|e| e.to_string())?;
+                            linker
+                                .define(&store, "env", "memory", m)
+                                .map_err(|e| e.to_string())?;
+                            mem_opt = Some(WasmMem::Local(m));
+                        }
+                    }
+                }
+            }
+
+            let mem = mem_opt.ok_or_else(|| "WASM module missing env.memory import".to_string())?;
+            let instance = linker
+                .instantiate(&mut store, &module)
+                .map_err(|e| e.to_string())?;
+
+            let kernel_init = instance
+                .get_typed_func::<(), ()>(&mut store, "kernel_init")
+                .map_err(|e| e.to_string())?;
+            kernel_init.call(&mut store, ()).map_err(|e| e.to_string())?;
+
+            let mut cad = Self {
+                store,
+                instance,
+                mem,
+                scratch_cursor: 0x300000,
+                eval_count: 0,
+                active_solid: 0,
+            };
+
+            if let Some(json) = config_json {
+                let (ptr, len) = cad.write_scratch(json.as_bytes())?;
+                let init_json = cad
+                    .instance
+                    .get_typed_func::<(u32, u32), i32>(&mut cad.store, "cad_kernel_init_json")
+                    .map_err(|e| e.to_string())?;
+                let rc = init_json
+                    .call(&mut cad.store, (ptr, len))
+                    .map_err(|e| e.to_string())?;
+                if rc != 0 {
+                    return Err(format!("cad_kernel_init_json failed (status={})", rc));
+                }
+            }
+
+            Ok(cad)
+        }
+
+        pub fn eval_count(&self) -> usize {
+            self.eval_count
+        }
+
+        fn write_scratch(&mut self, bytes: &[u8]) -> Result<(u32, u32), String> {
+            if bytes.is_empty() {
+                return Ok((0x300000, 0));
+            }
+            self.scratch_cursor = (self.scratch_cursor + 15) & !15;
+            if self.scratch_cursor + bytes.len() + 32 > 0x3E8000 {
+                self.scratch_cursor = 0x300000;
+            }
+            let ptr = self.scratch_cursor;
+            self.mem.write_bytes(&mut self.store, ptr, bytes)?;
+            self.scratch_cursor += bytes.len() + 16;
+            Ok((ptr as u32, bytes.len() as u32))
+        }
+
+        pub fn effective_config_json(&mut self) -> Result<String, String> {
+            let get_cfg = self
+                .instance
+                .get_typed_func::<(u32, u32), i32>(&mut self.store, "cad_kernel_get_effective_config")
+                .map_err(|e| e.to_string())?;
+            let rc = get_cfg
+                .call(&mut self.store, (0x3E9000, 0x3E9004))
+                .map_err(|e| e.to_string())?;
+            if rc != 0 {
+                return Err(format!("cad_kernel_get_effective_config failed ({})", rc));
+            }
+            let hdr = self.mem.read_bytes(&self.store, 0x3E9000, 8)?;
+            let ptr = u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as usize;
+            let len = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]) as usize;
+            let raw = self.mem.read_bytes(&self.store, ptr, len)?;
+            Ok(String::from_utf8_lossy(&raw).into_owned())
+        }
+
+        pub fn autofix(&mut self, source: &str) -> Result<String, String> {
+            let (ptr, len) = self.write_scratch(source.as_bytes())?;
+            let fix_fn = self
+                .instance
+                .get_typed_func::<(u32, u32), u32>(&mut self.store, "cdml_autofix")
+                .map_err(|e| e.to_string())?;
+            let out_len = fix_fn
+                .call(&mut self.store, (ptr, len))
+                .map_err(|e| e.to_string())? as usize;
+            if out_len == 0 {
+                return Ok(source.to_string());
+            }
+            let get_ptr = self
+                .instance
+                .get_typed_func::<(), u32>(&mut self.store, "get_autofix_ptr")
+                .map_err(|e| e.to_string())?;
+            let out_ptr = get_ptr.call(&mut self.store, ()).map_err(|e| e.to_string())? as usize;
+            let raw = self.mem.read_bytes(&self.store, out_ptr, out_len)?;
+            Ok(String::from_utf8_lossy(&raw).into_owned())
+        }
+
+        /// Evaluate a CDML XML or CDML-C document once; subsequent `export_*` methods do zero re-eval.
+        pub fn build(&mut self, source: &str) -> Result<u32, String> {
+            let (ptr, len) = self.write_scratch(source.as_bytes())?;
+            self.eval_count += 1;
+            let eval_fn = self
+                .instance
+                .get_typed_func::<(u32, u32), u32>(&mut self.store, "cdml_eval_document")
+                .map_err(|e| e.to_string())?;
+            let status = eval_fn
+                .call(&mut self.store, (ptr, len))
+                .map_err(|e| e.to_string())?;
+            if status == 0 {
+                let get_solid = self
+                    .instance
+                    .get_typed_func::<(), u64>(&mut self.store, "cdml_get_active_solid")
+                    .map_err(|e| e.to_string())?;
+                self.active_solid = get_solid.call(&mut self.store, ()).map_err(|e| e.to_string())?;
+                let get_pos_len = self
+                    .instance
+                    .get_typed_func::<(), u32>(&mut self.store, "get_positions_len")
+                    .map_err(|e| e.to_string())?;
+                if get_pos_len.call(&mut self.store, ()).map_err(|e| e.to_string())? == 0 && self.active_solid != 0 {
+                    let tess = self
+                        .instance
+                        .get_typed_func::<(u64, f32, f32), ()>(&mut self.store, "solid_tessellate")
+                        .map_err(|e| e.to_string())?;
+                    tess.call(&mut self.store, (self.active_solid, 0.05, 0.1))
+                        .map_err(|e| e.to_string())?;
+                }
+            }
+            Ok(status)
+        }
+
+        pub fn set_var(&mut self, id: &str, value: f64) -> Result<u32, String> {
+            let (ptr, len) = self.write_scratch(id.as_bytes())?;
+            let set_fn = self
+                .instance
+                .get_typed_func::<(u32, u32, f64), u32>(&mut self.store, "cdml_set_var")
+                .map_err(|e| e.to_string())?;
+            let st = set_fn
+                .call(&mut self.store, (ptr, len, value))
+                .map_err(|e| e.to_string())?;
+            if st == 0 {
+                let get_solid = self
+                    .instance
+                    .get_typed_func::<(), u64>(&mut self.store, "cdml_get_active_solid")
+                    .map_err(|e| e.to_string())?;
+                self.active_solid = get_solid.call(&mut self.store, ()).map_err(|e| e.to_string())?;
+            }
+            Ok(st)
+        }
+
+        pub fn probe(&mut self, id: &str) -> Result<f64, String> {
+            let (ptr, len) = self.write_scratch(id.as_bytes())?;
+            let probe_fn = self
+                .instance
+                .get_typed_func::<(u32, u32, u32), u32>(&mut self.store, "cdml_get_probe_value")
+                .map_err(|e| e.to_string())?;
+            let rc = probe_fn
+                .call(&mut self.store, (ptr, len, 0x3EA000))
+                .map_err(|e| e.to_string())?;
+            if rc != 0 {
+                return Err(format!("probe '{}' not found (0x{:x})", id, rc));
+            }
+            let raw = self.mem.read_bytes(&self.store, 0x3EA000, 8)?;
+            Ok(f64::from_le_bytes([
+                raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7],
+            ]))
+        }
+
+        pub fn export_stl(&mut self, binary: bool) -> Result<Vec<u8>, String> {
+            let exp_fn = self
+                .instance
+                .get_typed_func::<(u64, u32), u32>(&mut self.store, "solid_export_stl")
+                .map_err(|e| e.to_string())?;
+            let len = exp_fn
+                .call(&mut self.store, (self.active_solid, if binary { 1 } else { 0 }))
+                .map_err(|e| e.to_string())? as usize;
+            let get_ptr = self
+                .instance
+                .get_typed_func::<(), u32>(&mut self.store, "get_stl_ptr")
+                .map_err(|e| e.to_string())?;
+            let ptr = get_ptr.call(&mut self.store, ()).map_err(|e| e.to_string())? as usize;
+            if ptr == 0 || len == 0 {
+                return Ok(Vec::new());
+            }
+            self.mem.read_bytes(&self.store, ptr, len)
+        }
+
+        pub fn export_step(&mut self) -> Result<String, String> {
+            let exp_fn = self
+                .instance
+                .get_typed_func::<u64, u32>(&mut self.store, "solid_export_step")
+                .map_err(|e| e.to_string())?;
+            let len = exp_fn
+                .call(&mut self.store, self.active_solid)
+                .map_err(|e| e.to_string())? as usize;
+            let get_ptr = self
+                .instance
+                .get_typed_func::<(), u32>(&mut self.store, "get_step_ptr")
+                .map_err(|e| e.to_string())?;
+            let ptr = get_ptr.call(&mut self.store, ()).map_err(|e| e.to_string())? as usize;
+            if ptr == 0 || len == 0 {
+                return Ok(String::new());
+            }
+            let raw = self.mem.read_bytes(&self.store, ptr, len)?;
+            Ok(String::from_utf8_lossy(&raw).into_owned())
+        }
+
+        pub fn export_image_png(&mut self, view_preset: u32, width: u32, height: u32) -> Result<Vec<u8>, String> {
+            let render_fn = self
+                .instance
+                .get_typed_func::<(u32, u32, u32, u32, u32, u32), u32>(&mut self.store, "hlr_render_active_image")
+                .map_err(|e| e.to_string())?;
+            let rc = render_fn
+                .call(&mut self.store, (view_preset, width, height, 2, 0x1F, 0x06))
+                .map_err(|e| e.to_string())?;
+            if rc != 0 {
+                return Err(format!("hlr_render_active_image failed ({})", rc));
+            }
+            let get_ptr = self
+                .instance
+                .get_typed_func::<(), u32>(&mut self.store, "get_render_ptr")
+                .map_err(|e| e.to_string())?;
+            let get_len = self
+                .instance
+                .get_typed_func::<(), u32>(&mut self.store, "get_render_len")
+                .map_err(|e| e.to_string())?;
+            let ptr = get_ptr.call(&mut self.store, ()).map_err(|e| e.to_string())? as usize;
+            let len = get_len.call(&mut self.store, ()).map_err(|e| e.to_string())? as usize;
+            if ptr == 0 || len == 0 {
+                return Ok(Vec::new());
+            }
+            self.mem.read_bytes(&self.store, ptr, len)
+        }
+
+        pub fn export_vector_svg(&mut self, view_preset: u32) -> Result<String, String> {
+            let proj_fn = self
+                .instance
+                .get_typed_func::<(u32, u32, u32), u32>(&mut self.store, "hlr_project_active_svg")
+                .map_err(|e| e.to_string())?;
+            let rc = proj_fn
+                .call(&mut self.store, (view_preset, 0x1F, 0))
+                .map_err(|e| e.to_string())?;
+            if rc != 0 {
+                return Err(format!("hlr_project_active_svg failed ({})", rc));
+            }
+            let get_ptr = self
+                .instance
+                .get_typed_func::<(), u32>(&mut self.store, "get_hlr_ptr")
+                .map_err(|e| e.to_string())?;
+            let get_len = self
+                .instance
+                .get_typed_func::<(), u32>(&mut self.store, "get_hlr_len")
+                .map_err(|e| e.to_string())?;
+            let ptr = get_ptr.call(&mut self.store, ()).map_err(|e| e.to_string())? as usize;
+            let len = get_len.call(&mut self.store, ()).map_err(|e| e.to_string())? as usize;
+            let raw = self.mem.read_bytes(&self.store, ptr, len)?;
+            Ok(String::from_utf8_lossy(&raw).into_owned())
+        }
+
+        pub fn export_section_2d_png(
+            &mut self,
+            origin: [f64; 3],
+            normal: [f64; 3],
+            hatch_spacing: f64,
+            hatch_angle_deg: f64,
+            width: u32,
+            height: u32,
+        ) -> Result<Vec<u8>, String> {
+            let sec_fn = self
+                .instance
+                .get_typed_func::<(f64, f64, f64, f64, f64, f64, f64, f64, u32, u32, u32, u32), u32>(
+                    &mut self.store,
+                    "section_render_active_image",
+                )
+                .map_err(|e| e.to_string())?;
+            let rc = sec_fn
+                .call(
+                    &mut self.store,
+                    (
+                        origin[0], origin[1], origin[2],
+                        normal[0], normal[1], normal[2],
+                        hatch_spacing, hatch_angle_deg,
+                        1, width, height, 2,
+                    ),
+                )
+                .map_err(|e| e.to_string())?;
+            if rc != 0 {
+                return Err(format!("section_render_active_image failed ({})", rc));
+            }
+            let get_ptr = self
+                .instance
+                .get_typed_func::<(), u32>(&mut self.store, "get_render_ptr")
+                .map_err(|e| e.to_string())?;
+            let get_len = self
+                .instance
+                .get_typed_func::<(), u32>(&mut self.store, "get_render_len")
+                .map_err(|e| e.to_string())?;
+            let ptr = get_ptr.call(&mut self.store, ()).map_err(|e| e.to_string())? as usize;
+            let len = get_len.call(&mut self.store, ()).map_err(|e| e.to_string())? as usize;
+            self.mem.read_bytes(&self.store, ptr, len)
+        }
+
+        pub fn export_cutaway_3d_png(
+            &mut self,
+            dir: [f64; 3],
+            up: [f64; 3],
+            origin: [f64; 3],
+            normal: [f64; 3],
+            hatch_spacing: f64,
+            hatch_angle_deg: f64,
+            width: u32,
+            height: u32,
+        ) -> Result<Vec<u8>, String> {
+            // 19-parameter export called via untyped Func::call to avoid WasmParams tuple arity limits.
+            let cut_fn = self
+                .instance
+                .get_func(&mut self.store, "hlr_render_active_cutaway_image")
+                .ok_or_else(|| "missing hlr_render_active_cutaway_image export".to_string())?;
+            let args = [
+                Val::F64(dir[0].to_bits()),
+                Val::F64(dir[1].to_bits()),
+                Val::F64(dir[2].to_bits()),
+                Val::F64(up[0].to_bits()),
+                Val::F64(up[1].to_bits()),
+                Val::F64(up[2].to_bits()),
+                Val::F64(origin[0].to_bits()),
+                Val::F64(origin[1].to_bits()),
+                Val::F64(origin[2].to_bits()),
+                Val::F64(normal[0].to_bits()),
+                Val::F64(normal[1].to_bits()),
+                Val::F64(normal[2].to_bits()),
+                Val::F64(hatch_spacing.to_bits()),
+                Val::F64(hatch_angle_deg.to_bits()),
+                Val::I32(width as i32),
+                Val::I32(height as i32),
+                Val::I32(2),
+                Val::I32(0x0F),
+                Val::I32(0x02),
+            ];
+            let mut results = [Val::I32(0)];
+            cut_fn
+                .call(&mut self.store, &args, &mut results)
+                .map_err(|e| e.to_string())?;
+            let rc = results[0].i32().unwrap_or(1);
+            if rc != 0 {
+                return Err(format!("hlr_render_active_cutaway_image failed ({})", rc));
+            }
+            let get_ptr = self
+                .instance
+                .get_typed_func::<(), u32>(&mut self.store, "get_render_ptr")
+                .map_err(|e| e.to_string())?;
+            let get_len = self
+                .instance
+                .get_typed_func::<(), u32>(&mut self.store, "get_render_len")
+                .map_err(|e| e.to_string())?;
+            let ptr = get_ptr.call(&mut self.store, ()).map_err(|e| e.to_string())? as usize;
+            let len = get_len.call(&mut self.store, ()).map_err(|e| e.to_string())? as usize;
+            self.mem.read_bytes(&self.store, ptr, len)
+        }
+    }
+}
+
+#[cfg(feature = "wasmtime")]
+pub use runtime::OpenCad;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -246,5 +765,55 @@ mod tests {
     fn embedded_wasm_magic_is_valid() {
         assert!(CAD_CORE_WASM.len() > 1024);
         assert_eq!(&CAD_CORE_WASM[0..4], b"\0asm");
+    }
+
+    #[cfg(feature = "wasmtime")]
+    #[test]
+    fn wasmtime_stateful_session_zero_reeval_and_cutaway() {
+        let mut cad = OpenCad::init(Some(r#"{"max_octree_depth":99,"eval_fuel_limit":50000000}"#))
+            .expect("OpenCad::init should succeed");
+        let eff = cad.effective_config_json().expect("effective_config_json");
+        assert!(eff.contains("\"max_octree_depth\":7"));
+
+        let xml = CdmlDocument::new("mm")
+            .var("plate_x", 30.0)
+            .add_box("blk", 30.0, 20.0, 10.0)
+            .probe_volume("vol", "blk")
+            .to_cdml();
+
+        assert_eq!(cad.build(&xml).expect("build"), 0);
+        assert_eq!(cad.eval_count(), 1);
+
+        let stl = cad.export_stl(true).expect("export_stl");
+        assert!(stl.len() > 84);
+        let step = cad.export_step().expect("export_step");
+        assert!(step.contains("MANIFOLD_SOLID_BREP"));
+        let png = cad.export_image_png(3, 128, 96).expect("export_image_png");
+        assert_eq!(&png[0..4], b"\x89PNG");
+        let svg = cad.export_vector_svg(3).expect("export_vector_svg");
+        assert!(svg.contains("<svg"));
+        let sec = cad
+            .export_section_2d_png([0.0, 0.0, 0.0], [0.0, 0.0, 1.0], 2.0, 45.0, 128, 96)
+            .expect("export_section_2d_png");
+        assert_eq!(&sec[0..4], b"\x89PNG");
+        let cut = cad
+            .export_cutaway_3d_png(
+                [1.0, -1.0, 0.8],
+                [0.0, 0.0, 1.0],
+                [0.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0],
+                2.0,
+                45.0,
+                128,
+                96,
+            )
+            .expect("export_cutaway_3d_png");
+        assert_eq!(&cut[0..4], b"\x89PNG");
+        assert_ne!(png, cut);
+
+        // Zero re-eval proof across 6 exports!
+        assert_eq!(cad.eval_count(), 1);
+        let vol = cad.probe("vol").expect("probe vol");
+        assert!((vol - 6000.0).abs() < 20.0);
     }
 }

@@ -20,6 +20,17 @@ static void capture_cdml(const char *chunk, void *user) {
 #endif
 
 int main(void) {
+  cad_kernel_config_t cfg{};
+  cfg.struct_size = static_cast<uint32_t>(sizeof(cad_kernel_config_t));
+  cfg.abi_version = CAD_KERNEL_CONFIG_ABI_VERSION;
+  cfg.max_octree_depth = 99u;
+  cfg.max_output_triangles = 999999999u;
+  assert(oc::initWithConfig(&cfg));
+  const cad_kernel_config_t eff = oc::effectiveConfig();
+  assert(eff.max_octree_depth == 7u);
+  assert(eff.max_output_triangles == 2000000u);
+  assert(oc::initWithConfig(nullptr));
+
   static oc::Scene scene;
   static oc::Solid solid;
   oc_vec2_t tri_pts[3] = { {-6.0f, -4.0f}, {6.0f, -4.0f}, {0.0f, 6.0f} };

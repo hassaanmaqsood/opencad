@@ -4,6 +4,8 @@
  * CDML v1.0 URL Sourcing, Declarative HTML data-* Attributes & lil-gui Controller.
  */
 
+import { loadKernelWasm } from './loader.js';
+
 const BaseElement =
   typeof HTMLElement !== 'undefined' ? HTMLElement : (class {} as unknown as typeof HTMLElement);
 
@@ -19,6 +21,7 @@ export class OpenCadViewerElement extends BaseElement {
   private canvas: HTMLCanvasElement | null = null;
   private animId: number | null = null;
   private currentXml: string = '';
+  private wasmMemory: WebAssembly.Memory | null = null;
   private wasmApi: any = null;
   private lilController: any = null;
 
@@ -79,42 +82,34 @@ export class OpenCadViewerElement extends BaseElement {
     await this.loadAndRender();
   }
 
-  private async getSharedMemory(): Promise<WebAssembly.Memory> {
+  private getPreattachedMemory(): WebAssembly.Memory | null {
+    if (this.wasmMemory) return this.wasmMemory;
     const globalAny = globalThis as any;
     if (globalAny.__opencadSharedMemory) return globalAny.__opencadSharedMemory;
     if (globalAny.__openCadSharedMemory) return globalAny.__openCadSharedMemory;
     if (globalAny.sharedWasmMemory) return globalAny.sharedWasmMemory;
+    return null;
+  }
 
-    // Fallback: wait up to 1 second for worker to export memory
-    for (let i = 0; i < 20; i++) {
-      if (globalAny.__opencadSharedMemory) return globalAny.__opencadSharedMemory;
-      if (globalAny.__openCadSharedMemory) return globalAny.__openCadSharedMemory;
-      if (globalAny.sharedWasmMemory) return globalAny.sharedWasmMemory;
-      await new Promise((r) => setTimeout(r, 50));
-    }
-
-    throw new Error('OpenCAD Shared Memory instance not found');
+  private async getSharedMemory(): Promise<WebAssembly.Memory> {
+    const mem = this.getPreattachedMemory();
+    if (mem) return mem;
+    await this.ensureWasmApi();
+    if (!this.wasmMemory) throw new Error('OpenCAD WebAssembly memory not initialized');
+    return this.wasmMemory;
   }
 
   private async ensureWasmApi(): Promise<any> {
     if (this.wasmApi) return this.wasmApi;
-    const memory = await this.getSharedMemory();
-
-    const opencadImports = {
-      field_alloc: () => 0,
-      field_eval_scalar: () => 0.0,
-      field_eval_vec3: () => {},
-      cmd_write: () => {},
-    };
-
-    const resp = await fetch('/cad_core.wasm');
-    const bytes = await resp.arrayBuffer();
-    const { instance } = await WebAssembly.instantiate(bytes, {
-      env: { memory },
-      opencad: opencadImports,
+    const preattached = this.getPreattachedMemory();
+    const bundle = await loadKernelWasm({
+      source: '/cad_kernel.wasm',
+      singleSource: '/cad_kernel_single.wasm',
+      shared: preattached ? undefined : 'auto',
+      memory: preattached ?? undefined,
     });
-
-    this.wasmApi = instance.exports;
+    this.wasmMemory = bundle.memory ?? (bundle.exports as any).memory ?? preattached;
+    this.wasmApi = bundle.exports;
     if (typeof this.wasmApi.kernel_init === 'function') {
       this.wasmApi.kernel_init();
     }

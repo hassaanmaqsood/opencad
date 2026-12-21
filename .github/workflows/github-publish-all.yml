@@ -65,6 +65,12 @@ jobs:
           npm run build:sdk
           npm run build:core
 
+      - name: Verify Rust Bindings (default + --features wasmtime)
+        run: |
+          cp web-app/public/cad_kernel.wasm bindings/rust/cad_core.wasm
+          cargo test --manifest-path bindings/rust/Cargo.toml
+          cargo test --manifest-path bindings/rust/Cargo.toml --features wasmtime
+
       - name: Build Web Application & Extension Host
         run: |
           npm --prefix web-app run build
