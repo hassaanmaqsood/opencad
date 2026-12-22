@@ -5,7 +5,6 @@ import { CadWorkerBridge } from '../worker/worker_bridge';
 import { FpsCounter } from './fps_counter';
 import { MeshManager } from './mesh_manager';
 import { CadPicker } from './picker';
-import { DatumPlane, SketchManager } from './sketch_manager';
 
 export interface ViewerOptions {
   canvas: HTMLCanvasElement;
@@ -25,7 +24,6 @@ export class CadViewer {
   public meshManager: MeshManager;
   public picker: CadPicker;
   public fpsCounter: FpsCounter;
-  public sketchManager: SketchManager;
 
   private isRunning: boolean = false;
   private animFrameId: number | null = null;
@@ -102,19 +100,10 @@ export class CadViewer {
     this.picker = new CadPicker(this.camera, this.canvas, this.meshManager);
     this.fpsCounter = new FpsCounter(60);
 
-    // 8. Initialize 2D Sketch Manager
-    this.sketchManager = new SketchManager(
-      this.scene,
-      this.camera,
-      this.canvas,
-      this.controls,
-      this.bridge
-    );
-
-    // 9. Event Listeners
+    // 8. Event Listeners
     this.setupEventListeners();
 
-    // 10. Start Rendering Loop
+    // 9. Start Rendering Loop
     this.start();
   }
 
@@ -122,13 +111,11 @@ export class CadViewer {
     window.addEventListener('resize', this.handleResize.bind(this));
 
     this.canvas.addEventListener('pointerdown', (e) => {
-      if (this.sketchManager.inSketchMode) return;
       this.isPointerDown = true;
       this.pointerDownPos = { x: e.clientX, y: e.clientY };
     });
 
     this.canvas.addEventListener('pointermove', (e) => {
-      if (this.sketchManager.inSketchMode) return;
       // If user is dragging orbit controls, do not pick
       if (this.isPointerDown) {
         const dx = Math.abs(e.clientX - this.pointerDownPos.x);
@@ -136,7 +123,7 @@ export class CadViewer {
         if (dx > 4 || dy > 4) return;
       }
 
-      // Hover picking
+      // Hover picking (visual highlight only — differential kernel probe runs strictly on click)
       const pick = this.picker.pickClient(e.clientX, e.clientY);
       this.hoveredSelection = pick;
 
@@ -156,7 +143,6 @@ export class CadViewer {
     });
 
     this.canvas.addEventListener('pointerup', (e) => {
-      if (this.sketchManager.inSketchMode) return;
       if (this.isPointerDown) {
         const dx = Math.abs(e.clientX - this.pointerDownPos.x);
         const dy = Math.abs(e.clientY - this.pointerDownPos.y);
@@ -231,6 +217,19 @@ export class CadViewer {
 
   public setInspectionMode(mode: 'standard' | 'zebra' | 'curvature' | 'draft'): void {
     this.meshManager.setInspectionMode(mode);
+  }
+
+  public setFieldScalarOverlay(
+    enabled: boolean,
+    field?:
+      | Float32Array
+      | {
+          grid: [number, number, number];
+          bbox: [number, number, number, number, number, number];
+          values: Float32Array;
+        }
+  ): void {
+    this.meshManager.setFieldScalarOverlay(enabled, field);
   }
 
   public clippingPlane: THREE.Plane = new THREE.Plane(new THREE.Vector3(0, 0, -1), 0);
@@ -449,15 +448,6 @@ export class CadViewer {
       this.renderer.render(this.scene, this.camera);
     }
     return dataUrl;
-  }
-
-  public enterSketchMode(plane: DatumPlane = 'XY'): void {
-    this.setSelection({ type: 'none' });
-    this.sketchManager.enterSketchMode(plane);
-  }
-
-  public exitSketchMode(): void {
-    this.sketchManager.exitSketchMode();
   }
 
   public handleResize(): void {

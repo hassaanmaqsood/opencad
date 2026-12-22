@@ -19,6 +19,9 @@ export class SectionInspector {
   private bridge: CadWorkerBridge;
   private onTriggerDownload: (filename: string, content: string | Uint8Array, mime: string) => void;
   private onToggleStateChange?: (open: boolean) => void;
+  private onCanaryToggle?: (enabled: boolean) => void;
+  private onUploadFieldGrid?: (desc: { slot: number; data: Float32Array; grid: [number, number, number]; bbox?: [number, number, number, number, number, number] }) => void;
+  private onClearField?: () => void;
 
   private rootEl: HTMLDivElement;
   private chipGroupEl: HTMLDivElement;
@@ -26,8 +29,15 @@ export class SectionInspector {
   private offsetSlider: HTMLInputElement;
   private offsetLabel: HTMLSpanElement;
   private canvas: HTMLCanvasElement;
+  private ansiImgEl: HTMLImageElement;
   private readoutEl: HTMLDivElement;
+  private canaryBtn: HTMLButtonElement;
+  private canaryHintEl: HTMLDivElement;
+  private probesListEl: HTMLDivElement;
 
+  private previewMode: 'sdf' | 'ansi31' = 'sdf';
+  private memoryMode: 'SAB' | 'Single' = 'Single';
+  private canaryEnabled = false;
   private isOpen = false;
   private normalSign = 1;
   private activePresetId = '__XY';
@@ -52,12 +62,18 @@ export class SectionInspector {
     bridge: CadWorkerBridge;
     onDownload: (filename: string, content: string | Uint8Array, mime: string) => void;
     onToggleStateChange?: (open: boolean) => void;
+    onCanaryToggle?: (enabled: boolean) => void;
+    onUploadFieldGrid?: (desc: { slot: number; data: Float32Array; grid: [number, number, number]; bbox?: [number, number, number, number, number, number] }) => void;
+    onClearField?: () => void;
   }) {
     this.container = options.container;
     this.viewer = options.viewer;
     this.bridge = options.bridge;
     this.onTriggerDownload = options.onDownload;
     this.onToggleStateChange = options.onToggleStateChange;
+    this.onCanaryToggle = options.onCanaryToggle;
+    this.onUploadFieldGrid = options.onUploadFieldGrid;
+    this.onClearField = options.onClearField;
 
     this.rootEl = document.createElement('div');
     this.rootEl.id = 'section-inspector-panel';
@@ -66,7 +82,7 @@ export class SectionInspector {
 
     this.rootEl.innerHTML = `
       <div class="section-panel-header">
-        <span class="section-panel-title">Section &amp; 2D SDF</span>
+        <span class="section-panel-title">Section &amp; Field</span>
         <button id="sec-close-btn" class="panel-close-btn" type="button" aria-label="Close Section Inspector">&#x2715;</button>
       </div>
       <div id="sec-chip-group" class="section-chip-group" role="radiogroup" aria-label="Section Plane"></div>
@@ -79,15 +95,34 @@ export class SectionInspector {
         <span>Offset: <strong id="sec-offset-val">0.0 mm</strong></span>
       </div>
       <input id="sec-offset-slider" class="lil-slider" type="range" min="-50" max="50" step="0.1" value="0" />
+      <div class="section-chip-group" role="group" aria-label="2D Preview Mode">
+        <button id="sec-mode-sdf" class="studio-chip active" type="button">2D SDF</button>
+        <button id="sec-mode-ansi" class="studio-chip" type="button">2D ANSI31</button>
+      </div>
       <div class="section-canvas-frame">
         <canvas id="sec-sdf-canvas" class="section-sdf-canvas" width="244" height="224"></canvas>
+        <img id="sec-ansi-img" class="section-ansi-img" alt="2D ANSI31 section preview" style="display:none;" />
       </div>
       <div id="sec-sdf-readout" class="section-sdf-readout">
         F(x,y,z): hover slice for signed field
       </div>
       <div class="section-download-row">
-        <button id="sec-dl-svg" class="lil-action-btn" type="button">Section SVG</button>
-        <button id="sec-dl-dxf" class="lil-action-btn" type="button">Section DXF</button>
+        <button id="sec-dl-svg" class="lil-action-btn" type="button">SVG</button>
+        <button id="sec-dl-dxf" class="lil-action-btn" type="button">DXF</button>
+        <button id="sec-dl-cutaway" class="lil-action-btn" type="button">Cutaway PNG</button>
+      </div>
+      <div class="section-field-box">
+        <div class="section-panel-title" style="margin-bottom:4px;">Field Overlay (plasma)</div>
+        <button id="btn-canary-field" class="lil-action-btn" type="button" data-testid="btn-canary-field">Run Canary Field (0x1F0000)</button>
+        <div id="canary-field-hint" class="section-chip-hint" data-testid="canary-field-hint"></div>
+        <div class="section-download-row" style="margin-top:4px;">
+          <label class="lil-action-btn" style="cursor:pointer;">
+            Load Field Grid
+            <input id="input-field-grid" type="file" accept=".json,.bin" data-testid="input-field-grid" style="display:none;" />
+          </label>
+          <button id="btn-clear-field" class="lil-action-btn" type="button" data-testid="btn-clear-field">Clear Field</button>
+        </div>
+        <div id="sec-probes-list" class="section-probes-list"></div>
       </div>
     `;
 
@@ -98,7 +133,11 @@ export class SectionInspector {
     this.offsetSlider = this.rootEl.querySelector('#sec-offset-slider') as HTMLInputElement;
     this.offsetLabel = this.rootEl.querySelector('#sec-offset-val') as HTMLSpanElement;
     this.canvas = this.rootEl.querySelector('#sec-sdf-canvas') as HTMLCanvasElement;
+    this.ansiImgEl = this.rootEl.querySelector('#sec-ansi-img') as HTMLImageElement;
     this.readoutEl = this.rootEl.querySelector('#sec-sdf-readout') as HTMLDivElement;
+    this.canaryBtn = this.rootEl.querySelector('#btn-canary-field') as HTMLButtonElement;
+    this.canaryHintEl = this.rootEl.querySelector('#canary-field-hint') as HTMLDivElement;
+    this.probesListEl = this.rootEl.querySelector('#sec-probes-list') as HTMLDivElement;
 
     this.rootEl.querySelector('#sec-close-btn')?.addEventListener('click', () => this.setOpen(false));
     this.clipCheckbox.addEventListener('change', () => this.applyClipAndScheduleSlice(96));
@@ -113,15 +152,142 @@ export class SectionInspector {
       this.applyClipAndScheduleSlice(96);
     });
 
+    this.rootEl.querySelector('#sec-mode-sdf')?.addEventListener('click', () => this.setPreviewMode('sdf'));
+    this.rootEl.querySelector('#sec-mode-ansi')?.addEventListener('click', () => this.setPreviewMode('ansi31'));
     this.rootEl.querySelector('#sec-dl-svg')?.addEventListener('click', () => this.downloadSection('svg'));
     this.rootEl.querySelector('#sec-dl-dxf')?.addEventListener('click', () => this.downloadSection('dxf'));
+    this.rootEl.querySelector('#sec-dl-cutaway')?.addEventListener('click', () => this.downloadCutawayPng());
+
+    this.canaryBtn.addEventListener('click', () => {
+      if (this.memoryMode !== 'SAB') return;
+      this.canaryEnabled = !this.canaryEnabled;
+      this.canaryBtn.textContent = this.canaryEnabled ? 'Disable Canary Field' : 'Run Canary Field (0x1F0000)';
+      this.onCanaryToggle?.(this.canaryEnabled);
+    });
+
+    this.rootEl.querySelector('#btn-clear-field')?.addEventListener('click', () => {
+      this.canaryEnabled = false;
+      this.canaryBtn.textContent = 'Run Canary Field (0x1F0000)';
+      this.onClearField?.();
+    });
+
+    this.rootEl.querySelector('#input-field-grid')?.addEventListener('change', async (e) => {
+      const file = (e.target as HTMLInputElement).files?.[0];
+      if (!file) return;
+      try {
+        if (file.name.toLowerCase().endsWith('.json')) {
+          const parsed = JSON.parse(await file.text());
+          if (Array.isArray(parsed.values) && Array.isArray(parsed.grid) && parsed.grid.length === 3) {
+            this.onUploadFieldGrid?.({
+              slot: Number(parsed.slot ?? 0),
+              grid: [Number(parsed.grid[0]), Number(parsed.grid[1]), Number(parsed.grid[2])],
+              bbox: Array.isArray(parsed.bbox) && parsed.bbox.length === 6 ? parsed.bbox as [number, number, number, number, number, number] : undefined,
+              data: new Float32Array(parsed.values),
+            });
+          }
+        } else {
+          const raw = new Float32Array(await file.arrayBuffer());
+          const side = Math.max(1, Math.round(Math.cbrt(raw.length)));
+          if (side * side * side === raw.length) {
+            this.onUploadFieldGrid?.({ slot: 0, grid: [side, side, side], data: raw });
+          } else {
+            this.readoutEl.textContent = 'Binary grid must be cubic N^3 float32.';
+          }
+        }
+      } catch (err: any) {
+        this.readoutEl.textContent = `Field load failed: ${err?.message || err}`;
+      }
+      (e.target as HTMLInputElement).value = '';
+    });
 
     this.canvas.addEventListener('mousemove', (e) => this.handleCanvasHover(e));
     this.canvas.addEventListener('mouseleave', () => {
       this.readoutEl.textContent = 'F(x,y,z): hover slice for signed field';
     });
 
+    this.setMemoryMode('Single');
     this.setSectionPresets([]);
+  }
+
+  public setMemoryMode(mode: 'SAB' | 'Single'): void {
+    this.memoryMode = mode;
+    if (mode === 'Single') {
+      this.canaryBtn.disabled = true;
+      this.canaryBtn.textContent = 'Needs SharedArrayBuffer';
+      this.canaryHintEl.textContent = 'Local field grids still work via Load Field Grid.';
+    } else {
+      this.canaryBtn.disabled = false;
+      this.canaryBtn.textContent = this.canaryEnabled ? 'Disable Canary Field' : 'Run Canary Field (0x1F0000)';
+      this.canaryHintEl.textContent = 'SharedArrayBuffer active (0x1F0000).';
+    }
+  }
+
+  public setProbes(probes: Record<string, number>): void {
+    const entries = Object.entries(probes);
+    if (entries.length === 0) {
+      this.probesListEl.textContent = '';
+      return;
+    }
+    this.probesListEl.innerHTML = entries
+      .map(([k, v]) => `<div class="sec-probe-row"><span>${k}</span><strong>${Number.isFinite(v) ? v.toFixed(2) : String(v)}</strong></div>`)
+      .join('');
+  }
+
+  private setPreviewMode(mode: 'sdf' | 'ansi31'): void {
+    this.previewMode = mode;
+    this.rootEl.querySelector('#sec-mode-sdf')?.classList.toggle('active', mode === 'sdf');
+    this.rootEl.querySelector('#sec-mode-ansi')?.classList.toggle('active', mode === 'ansi31');
+    this.canvas.style.display = mode === 'sdf' ? 'block' : 'none';
+    this.ansiImgEl.style.display = mode === 'ansi31' ? 'block' : 'none';
+    if (mode === 'ansi31') {
+      void this.refreshAnsi31Preview();
+    }
+  }
+
+  private async refreshAnsi31Preview(): Promise<void> {
+    const png = await this.bridge.renderCDMLSectionImage({
+      mode: '2d',
+      origin: [this.activeOrigin.x, this.activeOrigin.y, this.activeOrigin.z],
+      normal: [this.activeNormal.x, this.activeNormal.y, this.activeNormal.z],
+      hatchSpacing: this.hatchSpacing,
+      hatchAngle: this.hatchAngle,
+      background: this.includeBg,
+      width: 488,
+      height: 448,
+    });
+    if (png && png.length > 8) {
+      const prev = this.ansiImgEl.dataset.blobUrl;
+      const url = URL.createObjectURL(new Blob([png.slice()], { type: 'image/png' }));
+      this.ansiImgEl.src = url;
+      this.ansiImgEl.dataset.blobUrl = url;
+      if (prev) URL.revokeObjectURL(prev);
+      this.readoutEl.textContent = `2D ANSI31 PNG (${png.length} B)`;
+    }
+  }
+
+  public getActivePlane(): { origin: [number, number, number]; normal: [number, number, number]; hatchSpacing: number; hatchAngle: number; background: boolean } {
+    return {
+      origin: [this.activeOrigin.x, this.activeOrigin.y, this.activeOrigin.z],
+      normal: [this.activeNormal.x, this.activeNormal.y, this.activeNormal.z],
+      hatchSpacing: this.hatchSpacing,
+      hatchAngle: this.hatchAngle,
+      background: this.includeBg,
+    };
+  }
+
+  private async downloadCutawayPng(): Promise<void> {
+    const png = await this.bridge.renderCDMLSectionImage({
+      mode: 'cutaway3d',
+      origin: [this.activeOrigin.x, this.activeOrigin.y, this.activeOrigin.z],
+      normal: [this.activeNormal.x, this.activeNormal.y, this.activeNormal.z],
+      hatchSpacing: this.hatchSpacing,
+      hatchAngle: this.hatchAngle,
+      background: this.includeBg,
+      width: 1024,
+      height: 768,
+    });
+    if (!png || png.length === 0) return;
+    this.onTriggerDownload('opencad-cutaway.png', png, 'image/png');
   }
 
   public isOpened(): boolean {
@@ -130,6 +296,9 @@ export class SectionInspector {
 
   public setOpen(open: boolean): void {
     this.isOpen = open;
+    if (this.previewMode === 'ansi31') {
+      void this.refreshAnsi31Preview();
+    }
     this.rootEl.classList.toggle('open', open);
     if (open) {
       this.recomputeBoundsForActivePlane();

@@ -618,4 +618,132 @@ test.describe('OpenCAD Responsive Flex Studio & Minimal Embed Viewer E2E', () =>
     expect(consoleErrors).toEqual([]);
   });
 
+  test('URL-Loaded SDK Security: blocks external origins behind confirm dialog and rejects unsafe protocols', async ({ page }) => {
+    await page.setViewportSize({ width: 1280, height: 800 });
+
+    // 1. External origin pauses before import()
+    await page.goto('/?sdk=https://example.invalid/opencad.mjs');
+    const confirmOverlay = page.locator('[data-testid="external-sdk-confirm"]');
+    await expect(confirmOverlay).toBeVisible({ timeout: 10000 });
+    await expect(confirmOverlay).toContainText('https://example.invalid');
+    await page.locator('[data-testid="btn-cancel-external-sdk"]').click();
+    await expect(confirmOverlay).toBeHidden();
+    await page.waitForFunction(() => (window as any).__cadViewer?.meshManager?.getTriangleCount() > 0, { timeout: 20000 });
+
+    // 2. Unsafe javascript: protocol rejected immediately
+    await page.goto('/?sdk=javascript:alert(1)');
+    const jsErr = page.locator('[data-testid="sdk-protocol-error"]');
+    await expect(jsErr).toBeVisible({ timeout: 10000 });
+    await expect(jsErr).toContainText(/javascript:/i);
+
+    // 3. Unsafe data: protocol rejected immediately
+    await page.goto('/?sdk=data:text/javascript,export%20default%201');
+    const dataErr = page.locator('[data-testid="sdk-protocol-error"]');
+    await expect(dataErr).toBeVisible({ timeout: 10000 });
+    await expect(dataErr).toContainText(/data:/i);
+  });
+
+  test('Differential Surface Probe, Copy from_id(...), and Zero-Re-Eval Export Bar (evalCount === 1)', async ({ page }) => {
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await page.goto('/');
+    await page.waitForFunction(() => (window as any).__cadViewer?.meshManager?.getTriangleCount() > 0, { timeout: 25000 });
+
+    // Default closed drawers
+    await expect(page.locator('[data-testid="surface-probe"]')).toBeHidden();
+    await expect(page.locator('#section-inspector-panel')).toBeHidden();
+
+    // Project a real solid triangle centroid on the default mesh to screen coordinates and click it
+    const clickPt = await page.evaluate(() => {
+      const viewer = (window as any).__cadViewer;
+      const mesh = viewer.meshManager.solidMesh;
+      const pos = mesh.geometry.getAttribute('position');
+      const idx = mesh.geometry.getIndex();
+      const canvas = viewer.canvas;
+      const rect = canvas.getBoundingClientRect();
+      const cam = viewer.camera;
+      const triCount = idx ? idx.count / 3 : pos.count / 3;
+      const step = Math.max(1, Math.floor(triCount / 200));
+      mesh.updateWorldMatrix(true, false);
+      const m = mesh.matrixWorld.elements;
+      for (let t = 0; t < triCount; t += step) {
+        const i0 = idx ? idx.getX(t * 3) : t * 3;
+        const i1 = idx ? idx.getX(t * 3 + 1) : t * 3 + 1;
+        const i2 = idx ? idx.getX(t * 3 + 2) : t * 3 + 2;
+        const cx = (pos.getX(i0) + pos.getX(i1) + pos.getX(i2)) / 3;
+        const cy = (pos.getY(i0) + pos.getY(i1) + pos.getY(i2)) / 3;
+        const cz = (pos.getZ(i0) + pos.getZ(i1) + pos.getZ(i2)) / 3;
+        const wx = m[0] * cx + m[4] * cy + m[8] * cz + m[12];
+        const wy = m[1] * cx + m[5] * cy + m[9] * cz + m[13];
+        const wz = m[2] * cx + m[6] * cy + m[10] * cz + m[14];
+        const v = viewer.camera.position.clone().set(wx, wy, wz).project(cam);
+        if (v.x > -0.7 && v.x < 0.7 && v.y > -0.7 && v.y < 0.7 && v.z > -1 && v.z < 1) {
+          const sx = rect.left + (v.x * 0.5 + 0.5) * rect.width;
+          const sy = rect.top + (-v.y * 0.5 + 0.5) * rect.height;
+          const pick = viewer.picker.pickClient(sx, sy);
+          if (pick.type === 'face') return { x: sx, y: sy };
+        }
+      }
+      return null;
+    });
+    expect(clickPt).not.toBeNull();
+    await page.mouse.click(clickPt!.x, clickPt!.y);
+
+    const probePanel = page.locator('[data-testid="surface-probe"]');
+    await expect(probePanel).toBeVisible({ timeout: 10000 });
+    await expect(page.locator('[data-testid="probe-topoid"]')).toContainText(/0x[0-9a-f]{16}/i);
+
+    await page.locator('[data-testid="btn-copy-from-id"]').click();
+    const editorVal = await page.locator('#cdml-editor').inputValue();
+    expect(editorVal).toContain('from_id("0x');
+
+    // Verify evalCount stays 1 across ALL zero-re-eval exports!
+    const evalBefore = await page.evaluate(async () => (await (window as any).__cadBridge.getEvalCount()).evalCount);
+    expect(evalBefore).toBe(1);
+
+    await page.evaluate(async () => {
+      const b = (window as any).__cadBridge;
+      await b.exportCDMLStep();
+      await b.exportCDMLStl();
+      await b.renderCDMLImage({ format: 'png', viewPreset: 'iso', width: 256, height: 192 });
+      await b.exportCDMLSvg('iso', 0, true);
+      await b.exportCDMLDxf('iso', 0, true);
+      await b.renderCDMLSectionImage({ mode: '2d', origin: [0, 0, 8], normal: [0, 0, 1], width: 256, height: 192 });
+      await b.renderCDMLSectionImage({ mode: 'cutaway3d', origin: [0, 0, 8], normal: [0, 0, 1], width: 256, height: 192 });
+    });
+
+    const evalAfter = await page.evaluate(async () => (await (window as any).__cadBridge.getEvalCount()).evalCount);
+    expect(evalAfter).toBe(1);
+    await expect(page.locator('[data-testid="pipeline-eval-count"]')).toContainText('evals: 1');
+  });
+
+  test('Responsive Zero-Overflow (1280x800, 390x844) and Embed Cleanliness', async ({ page }) => {
+    // Desktop
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await page.goto('/');
+    await page.waitForFunction(() => (window as any).__cadViewer?.meshManager?.getTriangleCount() > 0, { timeout: 20000 });
+    let overflow = await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth);
+    expect(overflow).toBe(false);
+    await expect(page.locator('[data-testid="pipeline-rail"]')).toBeVisible();
+    await expect(page.locator('[data-testid="export-bar"]')).toBeVisible();
+    await expect(page.locator('[data-testid="surface-probe"]')).toBeHidden();
+    await expect(page.locator('#section-inspector-panel')).toBeHidden();
+
+    // Mobile expanded & collapsed
+    await page.setViewportSize({ width: 390, height: 844 });
+    overflow = await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth);
+    expect(overflow).toBe(false);
+    await page.locator('[data-testid="expand-toggle"]').click();
+    overflow = await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth);
+    expect(overflow).toBe(false);
+
+    // Embed cleanliness
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await page.goto('/?embed=true');
+    await page.waitForFunction(() => (window as any).__cadViewer?.meshManager?.getTriangleCount() > 0, { timeout: 20000 });
+    await expect(page.locator('[data-testid="pipeline-rail"]')).toBeHidden();
+    await expect(page.locator('[data-testid="export-bar"]')).toBeHidden();
+    await expect(page.locator('[data-testid="surface-probe"]')).toBeHidden();
+    await expect(page.locator('#code-pane')).toBeHidden();
+  });
+
 });

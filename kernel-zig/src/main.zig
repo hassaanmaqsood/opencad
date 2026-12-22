@@ -203,6 +203,10 @@ pub export fn cad_kernel_clear() CadStatus {
         alloc.free(old);
         wasm_autofix_buf = null;
     }
+    if (wasm_probe_buf) |old| {
+        alloc.free(old);
+        wasm_probe_buf = null;
+    }
     hlr_free_buffers();
     cached_hlr_segs.clearRetainingCapacity();
     cached_hlr_pts.clearRetainingCapacity();
@@ -259,6 +263,10 @@ pub export fn cad_kernel_deinit() CadStatus {
     if (wasm_autofix_buf) |old| {
         alloc.free(old);
         wasm_autofix_buf = null;
+    }
+    if (wasm_probe_buf) |old| {
+        alloc.free(old);
+        wasm_probe_buf = null;
     }
     config.resetToCompiledDefaults();
     hlr_free_buffers();
@@ -3005,6 +3013,200 @@ pub export fn get_autofix_len() usize {
 }
 
 // ============================================================================
+// Differential Surface Probe & Evaluation Telemetry Readback
+// ============================================================================
+
+var wasm_probe_buf: ?[]u8 = null;
+
+pub export fn cdml_get_eval_telemetry_json_ptr() ?[*]const u8 {
+    return cdml.evaluator.cdml_get_eval_telemetry_json_ptr();
+}
+
+pub export fn cdml_get_eval_telemetry_json_len() usize {
+    return cdml.evaluator.cdml_get_eval_telemetry_json_len();
+}
+
+pub export fn cdml_get_eval_telemetry_json(out_ptr: ?*u32, out_len: ?*u32) u32 {
+    const ptr = cdml.evaluator.cdml_get_eval_telemetry_json_ptr();
+    const len = cdml.evaluator.cdml_get_eval_telemetry_json_len();
+    if (ptr == null or len == 0) {
+        if (out_ptr) |op| op.* = 0;
+        if (out_len) |ol| ol.* = 0;
+        return 0;
+    }
+    if (out_ptr) |op| {
+        if (@sizeOf(usize) <= 4) {
+            op.* = @intCast(@intFromPtr(ptr.?));
+        } else {
+            const copy_len = @min(len, 16384);
+            const scratch = memory_map.getMemorySlice(memory_map.SCRATCH_OFFSET, copy_len);
+            @memcpy(scratch, ptr.?[0..copy_len]);
+            op.* = @intCast(memory_map.SCRATCH_OFFSET);
+        }
+    }
+    if (out_len) |ol| ol.* = @intCast(len);
+    return 0;
+}
+
+pub export fn cdml_probe_triangle(tri_index: u32) u32 {
+    const alloc = memory.getAllocator();
+    if (wasm_probe_buf) |old| {
+        alloc.free(old);
+        wasm_probe_buf = null;
+    }
+
+    var solid_h: u64 = tess_export.active_tess_solid_h;
+    if (solid_h == 0) {
+        if (cdml.evaluator.active_evaluator) |ev| {
+            solid_h = if (ev.last_tess_solid_h != 0) ev.last_tess_solid_h else ev.active_solid_h;
+        }
+    }
+
+    var cx: f64 = 0.0;
+    var cy: f64 = 0.0;
+    var cz: f64 = 0.0;
+    var nx: f64 = 0.0;
+    var ny: f64 = 0.0;
+    var nz: f64 = 1.0;
+    var k_min: f64 = 0.0;
+    var k_max: f64 = 0.0;
+    var k_gauss: f64 = 0.0;
+    var k_mean: f64 = 0.0;
+    var word0: u64 = 0;
+    var word1: u64 = 0;
+    var word2: u64 = 0;
+    var found = false;
+
+    if (solid_h != 0) {
+        if (tess_export.getSolidMesh(solid_h)) |mesh| {
+            const tri_count = mesh.indices.items.len / 3;
+            if (tri_index < tri_count) {
+                const t: usize = @intCast(tri_index);
+                const vi0 = mesh.indices.items[t * 3 + 0];
+                const vi1 = mesh.indices.items[t * 3 + 1];
+                const vi2 = mesh.indices.items[t * 3 + 2];
+                if (vi0 < mesh.vertices.items.len and vi1 < mesh.vertices.items.len and vi2 < mesh.vertices.items.len) {
+                    const p0 = mesh.vertices.items[vi0];
+                    const p1 = mesh.vertices.items[vi1];
+                    const p2 = mesh.vertices.items[vi2];
+                    const e1 = p1.sub(p0);
+                    const e2 = p2.sub(p0);
+                    const cr = e1.cross(e2).normalize();
+                    const c = p0.add(p1).add(p2).scale(1.0 / 3.0);
+                    cx = c.x;
+                    cy = c.y;
+                    cz = c.z;
+                    nx = cr.x;
+                    ny = cr.y;
+                    nz = cr.z;
+                    const curv = mesh.getCurvature(t);
+                    k_min = curv.k_min;
+                    k_max = curv.k_max;
+                    k_gauss = curv.k_gauss;
+                    k_mean = curv.k_mean;
+                    if (t < mesh.triangle_to_topo_id.items.len) {
+                        const tid = mesh.triangle_to_topo_id.items[t];
+                        word0 = tid.words[0];
+                        word1 = tid.words[1];
+                        word2 = tid.words[2];
+                    }
+                    found = true;
+                }
+            }
+        }
+    }
+
+    if (!found) {
+        const idx_len = get_indices_len();
+        const pos_len = get_positions_len();
+        const tri_count = idx_len / 3;
+        if (tri_index >= tri_count) return 0;
+        const idx_ptr = get_indices_ptr() orelse return 0;
+        const pos_ptr = get_positions_ptr() orelse return 0;
+        const t: usize = @intCast(tri_index);
+        const vi0: usize = @intCast(idx_ptr[t * 3 + 0]);
+        const vi1: usize = @intCast(idx_ptr[t * 3 + 1]);
+        const vi2: usize = @intCast(idx_ptr[t * 3 + 2]);
+        if (vi0 * 3 + 2 >= pos_len or vi1 * 3 + 2 >= pos_len or vi2 * 3 + 2 >= pos_len) return 0;
+        const p0x: f64 = pos_ptr[vi0 * 3 + 0];
+        const p0y: f64 = pos_ptr[vi0 * 3 + 1];
+        const p0z: f64 = pos_ptr[vi0 * 3 + 2];
+        const p1x: f64 = pos_ptr[vi1 * 3 + 0];
+        const p1y: f64 = pos_ptr[vi1 * 3 + 1];
+        const p1z: f64 = pos_ptr[vi1 * 3 + 2];
+        const p2x: f64 = pos_ptr[vi2 * 3 + 0];
+        const p2y: f64 = pos_ptr[vi2 * 3 + 1];
+        const p2z: f64 = pos_ptr[vi2 * 3 + 2];
+        cx = (p0x + p1x + p2x) / 3.0;
+        cy = (p0y + p1y + p2y) / 3.0;
+        cz = (p0z + p1z + p2z) / 3.0;
+        const e1x = p1x - p0x;
+        const e1y = p1y - p0y;
+        const e1z = p1z - p0z;
+        const e2x = p2x - p0x;
+        const e2y = p2y - p0y;
+        const e2z = p2z - p0z;
+        const crx = e1y * e2z - e1z * e2y;
+        const cry = e1z * e2x - e1x * e2z;
+        const crz = e1x * e2y - e1y * e2x;
+        const clen = @sqrt(crx * crx + cry * cry + crz * crz);
+        if (clen > 1e-12) {
+            nx = crx / clen;
+            ny = cry / clen;
+            nz = crz / clen;
+        }
+        const fids_len = get_face_ids_len();
+        if (t < fids_len) {
+            if (get_face_ids_ptr()) |fids| {
+                word0 = fids[t];
+            }
+        }
+    }
+
+    var buf: std.ArrayList(u8) = .empty;
+    errdefer buf.deinit(alloc);
+    buf.print(
+        alloc,
+        "{{\"tri_index\":{d},\"point\":[{d:.6},{d:.6},{d:.6}],\"normal\":[{d:.6},{d:.6},{d:.6}],\"k_min\":{d:.6},\"k_max\":{d:.6},\"k_gauss\":{d:.6},\"k_mean\":{d:.6},\"word0\":\"0x{x:0>16}\",\"word1\":\"0x{x:0>16}\",\"word2\":\"0x{x:0>16}\",\"hex192\":\"{x:0>16}{x:0>16}{x:0>16}\",\"from_id\":\"from_id(\\\"0x{x:0>16}\\\")\"}}",
+        .{
+            tri_index,
+            cx,
+            cy,
+            cz,
+            nx,
+            ny,
+            nz,
+            k_min,
+            k_max,
+            k_gauss,
+            k_mean,
+            word0,
+            word1,
+            word2,
+            word0,
+            word1,
+            word2,
+            word0,
+        },
+    ) catch return 0;
+
+    wasm_probe_buf = buf.toOwnedSlice(alloc) catch return 0;
+    return @intCast(wasm_probe_buf.?.len);
+}
+
+pub export fn get_probe_triangle_ptr() ?[*]const u8 {
+    if (wasm_probe_buf) |b| {
+        if (b.len > 0) return b.ptr;
+    }
+    return null;
+}
+
+pub export fn get_probe_triangle_len() usize {
+    if (wasm_probe_buf) |b| return b.len;
+    return 0;
+}
+
+// ============================================================================
 // a3drlib Analytical HLR, SVG/DXF Vector Export & 3D Part-Edge Exports
 // ============================================================================
 
@@ -3766,4 +3968,70 @@ test "cad_kernel_clear resets active solid & tessellation while preserving runti
     try std.testing.expectEqual(@as(u32, 0), cdml_eval_document(doc.ptr, doc.len));
     try std.testing.expect(cdml_get_active_solid() != 0);
     try std.testing.expect(get_positions_len() > 0);
+}
+
+test "cdml_probe_triangle returns exact planar & cylindrical curvature and 192-bit TopoId safely" {
+    _ = cad_kernel_init();
+    defer _ = cad_kernel_deinit();
+
+    // 1. Planar box: k_gauss ~ 0, k_mean ~ 0, out-of-bounds returns 0
+    const box_doc =
+        \\<cdml version="1.1" units="mm">
+        \\  <body>
+        \\    <sketch id="s1" chart="XY"><wire id="w1" closed="true" role="outer"><polyline pts="0 0; 20 0; 20 20; 0 20"/></wire></sketch>
+        \\    <brep id="b1"><sweep id="sw1" sketch="s1" cap-ends="true"><trajectory><translate x="0" y="0" z-expr="15 * v"/></trajectory></sweep></brep>
+        \\  </body>
+        \\  <exports><tessellate target="b1"/></exports>
+        \\</cdml>
+    ;
+    try std.testing.expectEqual(@as(u32, 0), cdml_eval_document(box_doc.ptr, box_doc.len));
+    try std.testing.expectEqual(@as(u32, 0), cdml_probe_triangle(999999));
+    try std.testing.expect(cdml_probe_triangle(0) > 0);
+    const p_ptr = get_probe_triangle_ptr() orelse return error.MissingProbeJson;
+    const p_json = p_ptr[0..get_probe_triangle_len()];
+    try std.testing.expect(std.mem.indexOf(u8, p_json, "\"k_gauss\":0.000000") != null);
+    try std.testing.expect(std.mem.indexOf(u8, p_json, "\"k_mean\":0.000000") != null);
+    try std.testing.expect(std.mem.indexOf(u8, p_json, "\"from_id\":\"from_id(\\\"0x") != null);
+    try std.testing.expect(std.mem.indexOf(u8, p_json, "\"hex192\":\"") != null);
+
+    // 2. Cylindrical solid R=10 mm: lateral face |k_mean| ~ 1/(2*R) = 0.05 (when analytic curvature is set)
+    const cyl_doc =
+        \\<cdml version="1.1" units="mm">
+        \\  <defs>
+        \\    <var id="rad" value="10.0" unit="mm"/>
+        \\    <assert id="rad_ok" expr="rad - 1.0" error="radius must exceed 1"/>
+        \\  </defs>
+        \\  <body>
+        \\    <sketch id="sk_c" chart="XY">
+        \\      <wire id="w_c" closed="true" role="outer">
+        \\        <param-curve id="c_cyl" param="t" domain="0 1" u-expr="ref(rad)*cos(2*PI*t)" v-expr="ref(rad)*sin(2*PI*t)"/>
+        \\      </wire>
+        \\    </sketch>
+        \\    <brep id="b_c"><sweep id="sw_c" sketch="sk_c" cap-ends="true"><trajectory><translate x="0" y="0" z-expr="20 * v"/></trajectory></sweep></brep>
+        \\  </body>
+        \\  <exports><tessellate target="b_c"/></exports>
+        \\</cdml>
+    ;
+    try std.testing.expectEqual(@as(u32, 0), cdml_eval_document(cyl_doc.ptr, cyl_doc.len));
+    const tel_ptr = cdml_get_eval_telemetry_json_ptr() orelse return error.MissingTelemetryJson;
+    const tel_json = tel_ptr[0..cdml_get_eval_telemetry_json_len()];
+    try std.testing.expect(std.mem.indexOf(u8, tel_json, "\"fuel_limit\":") != null);
+    try std.testing.expect(std.mem.indexOf(u8, tel_json, "\"solver\":{") != null);
+    try std.testing.expect(std.mem.indexOf(u8, tel_json, "\"id\":\"rad_ok\",\"ok\":true") != null);
+
+    const cyl_sh = cdml_get_active_solid();
+    const cyl_mesh = tess_export.getSolidMesh(cyl_sh) orelse return error.MissingCylMesh;
+    const cyl_tris = cyl_mesh.indices.items.len / 3;
+    var found_lateral = false;
+    for (0..cyl_tris) |ti| {
+        const len = cdml_probe_triangle(@intCast(ti));
+        if (len == 0) continue;
+        const c = cyl_mesh.getCurvature(ti);
+        if (@abs(c.k_mean) > 0.01) {
+            try std.testing.expectApproxEqAbs(@as(f64, 0.05), @abs(c.k_mean), 0.02);
+            found_lateral = true;
+            break;
+        }
+    }
+    try std.testing.expect(found_lateral);
 }

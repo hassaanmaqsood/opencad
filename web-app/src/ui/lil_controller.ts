@@ -31,6 +31,7 @@ export interface LilControllerConfig {
   actions?: string[];
   params?: Record<string, number | boolean | string | LilParamDef>;
   telemetry?: Record<string, string | number>;
+  constraintsSummary?: { assertsText: string; solverText: string };
   probeValues?: Record<string, number | string>;
   onParamChange?: (name: string, value: any) => void;
   onLensToggle?: (lensId: string, active: boolean) => void;
@@ -179,6 +180,19 @@ export class LilController {
       }
     }
 
+    // 3b. Constraints & QR Solver Folder (read-only)
+    if (this.config.constraintsSummary) {
+      const cState = {
+        asserts: this.config.constraintsSummary.assertsText,
+        solver: this.config.constraintsSummary.solverText,
+      };
+      const cFolder = this.gui.addFolder('Constraints & Solver');
+      cFolder.open();
+      cFolder.domElement.setAttribute('data-testid', 'lil-folder-constraints');
+      cFolder.add(cState, 'asserts').name('Asserts').disable();
+      cFolder.add(cState, 'solver').name('QR Solver').disable();
+    }
+
     // 4. Actions & Exports Folder
     const hasExports = (this.config.exports && this.config.exports.length > 0) || (this.config.actions && this.config.actions.length > 0);
     if (hasExports) {
@@ -234,6 +248,13 @@ export class LilController {
           el.textContent = formatted;
         }
       }
+    }
+  }
+
+  public updateConstraintsSummary(summary: { assertsText: string; solverText: string }): void {
+    this.config.constraintsSummary = summary;
+    if (this.gui) {
+      this.buildGui();
     }
   }
 

@@ -47,6 +47,15 @@ const studioOut = path.resolve(pagesDir, 'studio');
 fs.mkdirSync(studioOut, { recursive: true });
 fs.cpSync(studioDist, studioOut, { recursive: true });
 
+// Copy standalone URL-loaded SDK bundle (`opencad.mjs` + `.sha384`) to `/sdk/` and `/studio/sdk/`
+const sdkPubDir = path.resolve(rootDir, 'web-app/public/sdk');
+if (fs.existsSync(sdkPubDir)) {
+  for (const dest of [path.resolve(pagesDir, 'sdk'), path.resolve(studioOut, 'sdk')]) {
+    fs.mkdirSync(dest, { recursive: true });
+    fs.cpSync(sdkPubDir, dest, { recursive: true });
+  }
+}
+
 // Also copy WASM binaries and coi-serviceworker.js to root of dist-pages/ for demos & drop-in modules
 for (const file of ['cad_kernel.wasm', 'cad_core.wasm', 'cad_kernel_single.wasm', 'coi-serviceworker.js']) {
   const src = path.resolve(rootDir, 'web-app/public', file);

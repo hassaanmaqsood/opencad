@@ -236,5 +236,46 @@ export interface CadCoreWasmExports {
     cad_shared_alloc?: (size: number) => number;
     cad_shared_free?: (ptr: number, size: number) => void;
     hlr_get_last_boundary_edge_count?: () => number;
+    cdml_probe_triangle?: (triIndex: number) => number;
+    get_probe_triangle_ptr?: () => number;
+    get_probe_triangle_len?: () => number;
+    cdml_get_eval_telemetry_json?: (outPtr: number, outLen: number) => number;
+    cdml_get_eval_telemetry_json_ptr?: () => number;
+    cdml_get_eval_telemetry_json_len?: () => number;
+}
+export interface TriangleDifferentialProbe {
+    tri_index: number;
+    point: [number, number, number];
+    normal: [number, number, number];
+    k_min: number;
+    k_max: number;
+    k_gauss: number;
+    k_mean: number;
+    word0: string;
+    word1: string;
+    word2: string;
+    hex192: string;
+    from_id: string;
+}
+export interface SolverDofReport {
+    params: number;
+    residuals: number;
+    rank: number;
+    dof: number;
+    iterations: number;
+}
+export interface AssertTelemetryItem {
+    id: string;
+    ok: boolean;
+    value: number;
+}
+export interface EvalTelemetryReport {
+    fuel_used: number;
+    fuel_limit: number;
+    budget_clamped: boolean;
+    triangle_count: number;
+    max_output_triangles: number;
+    solver: SolverDofReport;
+    asserts: AssertTelemetryItem[];
 }
 //# sourceMappingURL=types.d.ts.map

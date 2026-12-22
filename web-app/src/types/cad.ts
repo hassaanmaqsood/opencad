@@ -52,6 +52,7 @@ export type SubShapeSelection =
   | {
       type: 'face';
       faceId: number;
+      faceIndex?: number;
       topoId?: bigint;
       decodedTopo?: DecodedCadTopoId;
       point: [number, number, number];

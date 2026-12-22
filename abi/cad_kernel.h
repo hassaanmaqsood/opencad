@@ -2877,6 +2877,17 @@ size_t section_eval_sdf_slice(
 const float* get_sdf_slice_ptr(void);
 size_t get_sdf_slice_len(void);
 
+/* ------------------------------------------------------------------------- */
+/* Differential Surface Probe & Evaluation Telemetry Readback                */
+/* ------------------------------------------------------------------------- */
+uint32_t cdml_probe_triangle(uint32_t tri_index);
+const uint8_t* get_probe_triangle_ptr(void);
+size_t get_probe_triangle_len(void);
+
+uint32_t cdml_get_eval_telemetry_json(uint32_t* out_ptr, uint32_t* out_len);
+const uint8_t* cdml_get_eval_telemetry_json_ptr(void);
+size_t cdml_get_eval_telemetry_json_len(void);
+
 #ifdef __cplusplus
 }
 #endif

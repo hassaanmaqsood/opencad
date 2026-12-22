@@ -5,6 +5,8 @@
  */
 
 import { loadKernelWasm, type LoadKernelWasmOptions, type WasmBinarySource } from './loader.js';
+import type { TriangleDifferentialProbe, EvalTelemetryReport } from './types.js';
+export type { TriangleDifferentialProbe, EvalTelemetryReport, SolverDofReport, AssertTelemetryItem } from './types.js';
 
 export interface KernelRuntimeConfig {
   defaultOctreeDepth?: number;
@@ -128,6 +130,8 @@ export interface OpenCadModelExports {
   check(): MeshCheckReport;
   materials(): MaterialsReport;
   probe(probeId: string): number;
+  probeTriangle(triIndex: number): TriangleDifferentialProbe | null;
+  evalTelemetry(): EvalTelemetryReport;
 }
 
 export interface MaterialPropertyReport {
@@ -451,6 +455,11 @@ export class OpenCad {
     this.memory = memory;
     this.shared = shared;
     this.dwgConverter = dwgConverter;
+  }
+
+  /** Memory mode indicator derived from the backing WebAssembly.Memory buffer. */
+  public get memoryMode(): 'SAB' | 'Single' {
+    return typeof SharedArrayBuffer === 'function' && this.memory.buffer instanceof SharedArrayBuffer ? 'SAB' : 'Single';
   }
 
   /** Number of times `cdml_eval_document` has been invoked on this WASM instance. */
@@ -806,6 +815,8 @@ export class OpenCadModel {
       check: () => self.check(),
       materials: () => self.materials(),
       probe: (probeId) => self.probe(probeId),
+      probeTriangle: (triIndex) => self.probeTriangle(triIndex),
+      evalTelemetry: () => self.evalTelemetry(),
     };
   }
 
@@ -871,6 +882,49 @@ export class OpenCadModel {
       return new DataView(this.session.memory.buffer).getFloat64(outAddr, true);
     } finally {
       this.session.freeBytes(idBuf);
+    }
+  }
+
+  /** Read exact differential curvature, normal, centroid, and 192-bit TopoId for one triangle (zero re-eval). */
+  public probeTriangle(triIndex: number): TriangleDifferentialProbe | null {
+    this.assertOk('probeTriangle');
+    const api = this.session.wasmExports;
+    if (typeof api.cdml_probe_triangle !== 'function') return null;
+    if (!Number.isInteger(triIndex) || triIndex < 0) return null;
+    const len = Number(api.cdml_probe_triangle(triIndex >>> 0));
+    if (!len) return null;
+    const ptr = Number(api.get_probe_triangle_ptr());
+    if (!ptr) return null;
+    try {
+      const json = this.dec.decode(new Uint8Array(this.session.memory.buffer, ptr, len).slice());
+      return JSON.parse(json) as TriangleDifferentialProbe;
+    } catch {
+      return null;
+    }
+  }
+
+  /** Read fuel usage, triangle budget, QR solver rank/DOF, and assert status from the last evaluation (zero re-eval). */
+  public evalTelemetry(): EvalTelemetryReport {
+    this.assertOk('evalTelemetry');
+    const api = this.session.wasmExports;
+    const fallback: EvalTelemetryReport = {
+      fuel_used: 0,
+      fuel_limit: 0,
+      budget_clamped: false,
+      triangle_count: 0,
+      max_output_triangles: 0,
+      solver: { params: 0, residuals: 0, rank: 0, dof: 0, iterations: 0 },
+      asserts: [],
+    };
+    if (typeof api.cdml_get_eval_telemetry_json_ptr !== 'function') return fallback;
+    const ptr = Number(api.cdml_get_eval_telemetry_json_ptr());
+    const len = Number(api.cdml_get_eval_telemetry_json_len());
+    if (!ptr || !len) return fallback;
+    try {
+      const json = this.dec.decode(new Uint8Array(this.session.memory.buffer, ptr, len).slice());
+      return JSON.parse(json) as EvalTelemetryReport;
+    } catch {
+      return fallback;
     }
   }
 

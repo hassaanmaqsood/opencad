@@ -44,6 +44,7 @@ export class CadPicker {
           return {
             type: 'face',
             faceId: faceId ?? Number(finalTopoId & 0xffffn),
+            faceIndex,
             topoId: finalTopoId,
             decodedTopo: decoded,
             point: [hit.point.x, hit.point.y, hit.point.z],

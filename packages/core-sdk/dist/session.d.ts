@@ -4,6 +4,8 @@
  * Works identically across Browser Main Thread, Web Workers, Node.js, and Bun.
  */
 import { type LoadKernelWasmOptions, type WasmBinarySource } from './loader.js';
+import type { TriangleDifferentialProbe, EvalTelemetryReport } from './types.js';
+export type { TriangleDifferentialProbe, EvalTelemetryReport, SolverDofReport, AssertTelemetryItem } from './types.js';
 export interface KernelRuntimeConfig {
     defaultOctreeDepth?: number;
     minOctreeDepth?: number;
@@ -118,6 +120,8 @@ export interface OpenCadModelExports {
     check(): MeshCheckReport;
     materials(): MaterialsReport;
     probe(probeId: string): number;
+    probeTriangle(triIndex: number): TriangleDifferentialProbe | null;
+    evalTelemetry(): EvalTelemetryReport;
 }
 export interface MaterialPropertyReport {
     id: string;
@@ -224,6 +228,8 @@ export declare class OpenCad {
     private readonly dec;
     private scratchCursor;
     private constructor();
+    /** Memory mode indicator derived from the backing WebAssembly.Memory buffer. */
+    get memoryMode(): 'SAB' | 'Single';
     /** Number of times `cdml_eval_document` has been invoked on this WASM instance. */
     get evalCount(): number;
     /** Number of times `clear()` has been invoked on this session. */
@@ -293,6 +299,10 @@ export declare class OpenCadModel {
     setVar(id: string, value: number): number;
     /** Query a named `<probe>` value without re-evaluating the model. */
     probe(probeId: string): number;
+    /** Read exact differential curvature, normal, centroid, and 192-bit TopoId for one triangle (zero re-eval). */
+    probeTriangle(triIndex: number): TriangleDifferentialProbe | null;
+    /** Read fuel usage, triangle budget, QR solver rank/DOF, and assert status from the last evaluation (zero re-eval). */
+    evalTelemetry(): EvalTelemetryReport;
     /** Read parsed `<material>` property bags and kernel-computed `mass_g`. */
     materials(): MaterialsReport;
     /** Extract 3D HLR part edge polylines for a given edgeMask & viewDir without re-eval. */

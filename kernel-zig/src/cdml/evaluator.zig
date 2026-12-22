@@ -161,6 +161,12 @@ pub const MaterialDef = struct {
     }
 };
 
+pub const AssertEvalRecord = struct {
+    id: []const u8,
+    ok: bool,
+    value: f64,
+};
+
 pub const DocumentEvaluator = struct {
     allocator: std.mem.Allocator,
     root_node: ?*XmlNode = null,
@@ -168,6 +174,13 @@ pub const DocumentEvaluator = struct {
     vars: std.StringHashMap(VarDef),
     exprs: std.StringHashMap(ExprDef),
     asserts: std.ArrayList(AssertDef),
+    assert_eval_records: std.ArrayList(AssertEvalRecord),
+    last_solver_params: u32 = 0,
+    last_solver_residuals: u32 = 0,
+    last_solver_rank: u32 = 0,
+    last_solver_dof: i32 = 0,
+    last_solver_iters: u32 = 0,
+    eval_telemetry_json_buf: ?[]u8 = null,
     field_slots: std.AutoHashMap(u32, FieldSlotDef),
     charts: std.StringHashMap(ChartDef),
     sketches: std.StringHashMap(SketchDef),
@@ -199,6 +212,8 @@ pub const DocumentEvaluator = struct {
             .vars = std.StringHashMap(VarDef).init(allocator),
             .exprs = std.StringHashMap(ExprDef).init(allocator),
             .asserts = .empty,
+            .assert_eval_records = .empty,
+            .eval_telemetry_json_buf = null,
             .field_slots = std.AutoHashMap(u32, FieldSlotDef).init(allocator),
             .charts = std.StringHashMap(ChartDef).init(allocator),
             .sketches = std.StringHashMap(SketchDef).init(allocator),
@@ -233,6 +248,11 @@ pub const DocumentEvaluator = struct {
         self.vars.deinit();
         self.exprs.deinit();
         self.asserts.deinit(self.allocator);
+        self.assert_eval_records.deinit(self.allocator);
+        if (self.eval_telemetry_json_buf) |tbuf| {
+            self.allocator.free(tbuf);
+            self.eval_telemetry_json_buf = null;
+        }
         self.field_slots.deinit();
         self.probes.deinit();
         self.section_views.deinit(self.allocator);
@@ -865,7 +885,13 @@ pub fn cdml_eval_document(xml_ptr: [*]const u8, xml_len: usize) u32 {
                 }) catch {};
 
                 const failed = if (is_predicate_assert) (val == 0.0) else (val < 0.0);
+                ev.assert_eval_records.append(alloc, .{
+                    .id = id,
+                    .ok = !failed,
+                    .value = val,
+                }) catch {};
                 if (failed) {
+                    rebuildEvalTelemetryJson(ev);
                     setDiagnostic(types.ERR_ASSERT_VIOLATED, id, err_msg, child.line);
                     return types.ERR_ASSERT_VIOLATED;
                 }
@@ -971,6 +997,71 @@ pub fn cdml_get_materials_json_len() usize {
     const ev = if (active_evaluator) |*e| e else return 0;
     if (ev.materials_json_buf) |b| return b.len;
     return 0;
+}
+
+pub fn cdml_get_eval_telemetry_json_ptr() ?[*]const u8 {
+    const ev = if (active_evaluator) |*e| e else return null;
+    if (ev.eval_telemetry_json_buf) |b| {
+        if (b.len > 0) return b.ptr;
+    }
+    return null;
+}
+
+pub fn cdml_get_eval_telemetry_json_len() usize {
+    const ev = if (active_evaluator) |*e| e else return 0;
+    if (ev.eval_telemetry_json_buf) |b| return b.len;
+    return 0;
+}
+
+fn rebuildEvalTelemetryJson(ev: *DocumentEvaluator) void {
+    const alloc = ev.allocator;
+    if (ev.eval_telemetry_json_buf) |old| {
+        alloc.free(old);
+        ev.eval_telemetry_json_buf = null;
+    }
+    const fuel_limit: u64 = @as(u64, config.runtime.eval_fuel_limit);
+    const fuel_used: u64 = if (config.fuel_enabled and fuel_limit >= config.fuel_remaining)
+        fuel_limit - config.fuel_remaining
+    else
+        0;
+    var tri_count: usize = 0;
+    const solid_h = if (ev.last_tess_solid_h != 0) ev.last_tess_solid_h else ev.active_solid_h;
+    if (solid_h != 0) {
+        if (tess_export.getSolidMesh(solid_h)) |mesh| {
+            tri_count = mesh.indices.items.len / 3;
+        }
+    }
+
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(alloc);
+    out.print(
+        alloc,
+        "{{\"fuel_used\":{d},\"fuel_limit\":{d},\"budget_clamped\":{s},\"triangle_count\":{d},\"max_output_triangles\":{d},\"solver\":{{\"params\":{d},\"residuals\":{d},\"rank\":{d},\"dof\":{d},\"iterations\":{d}}},\"asserts\":[",
+        .{
+            fuel_used,
+            fuel_limit,
+            if (config.budget_clamped) "true" else "false",
+            tri_count,
+            config.runtime.max_output_triangles,
+            ev.last_solver_params,
+            ev.last_solver_residuals,
+            ev.last_solver_rank,
+            ev.last_solver_dof,
+            ev.last_solver_iters,
+        },
+    ) catch return;
+    for (ev.assert_eval_records.items, 0..) |rec, ai| {
+        if (ai > 0) out.append(alloc, ',') catch return;
+        out.appendSlice(alloc, "{\"id\":") catch return;
+        appendJsonEscaped(&out, alloc, rec.id) catch return;
+        const safe_val = if (std.math.isFinite(rec.value)) rec.value else 0.0;
+        out.print(alloc, ",\"ok\":{s},\"value\":{d:.6}}}", .{
+            if (rec.ok) "true" else "false",
+            safe_val,
+        }) catch return;
+    }
+    out.appendSlice(alloc, "]}") catch return;
+    ev.eval_telemetry_json_buf = out.toOwnedSlice(alloc) catch null;
 }
 
 fn evalVec3Components(ev: *DocumentEvaluator, raw: []const u8) ![3]f64 {
@@ -1461,7 +1552,14 @@ pub fn executeBodyAndExports(ev: *DocumentEvaluator, skip_heavy_file_exports: bo
                     setDiagnostic(types.ERR_UNDEFINED_REF, id, "Body assertion references undefined variable", child.line);
                     return types.ERR_UNDEFINED_REF;
                 };
-                if ((is_pred and val == 0.0) or (!is_pred and val < 0.0)) {
+                const failed_body = (is_pred and val == 0.0) or (!is_pred and val < 0.0);
+                ev.assert_eval_records.append(alloc, .{
+                    .id = id,
+                    .ok = !failed_body,
+                    .value = val,
+                }) catch {};
+                if (failed_body) {
+                    rebuildEvalTelemetryJson(ev);
                     setDiagnostic(types.ERR_ASSERT_VIOLATED, id, err_msg, child.line);
                     return types.ERR_ASSERT_VIOLATED;
                 }
@@ -1527,6 +1625,7 @@ pub fn executeBodyAndExports(ev: *DocumentEvaluator, skip_heavy_file_exports: bo
 
     rebuildSectionViewsJson(ev);
     rebuildMaterialsJson(ev);
+    rebuildEvalTelemetryJson(ev);
     if (config.budget_clamped and active_diagnostic.code == types.CDML_OK) {
         setDiagnostic(types.CDML_WARN_BUDGET_CLAMPED, "config", config.getBudgetClampReason(), 0);
     }
@@ -1809,6 +1908,14 @@ fn evaluateSketchNode(ev: *DocumentEvaluator, node: *const XmlNode) u32 {
 
         if (sys.residuals.items.len > 0 and sys.params.items.len > 0) {
             _ = sys.solve(1e-7, max_iter);
+            const dof = sys.getDof();
+            const n_params: u32 = @intCast(sys.params.items.len);
+            const rank_i = @as(i32, @intCast(n_params)) - dof;
+            ev.last_solver_params = n_params;
+            ev.last_solver_residuals = @intCast(sys.residuals.items.len);
+            ev.last_solver_dof = dof;
+            ev.last_solver_rank = if (rank_i > 0) @intCast(rank_i) else 0;
+            ev.last_solver_iters = if (sys.last_state == .Solved) 1 else max_iter;
             if (sys.last_state == .Conflicting) {
                 setDiagnostic(types.ERR_SKETCH_CONFLICT, sk_id, "Sketch constraint system conflicting", node.line);
                 return types.ERR_SKETCH_CONFLICT;

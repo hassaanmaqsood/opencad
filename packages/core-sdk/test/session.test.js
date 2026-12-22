@@ -127,6 +127,21 @@ test('OpenCad stateful session proves zero re-evaluation (evalCount === 1) acros
     for (let i = 0; i < Math.min(fullPng.length, cut3d.length); i++) if (fullPng[i] !== cut3d[i]) diff++;
     assert.ok(diff > 500, `Expected cutaway3d PNG to differ measurably from unclipped PNG, diff=${diff}`);
 
+    // Differential surface probe & eval telemetry (strictly zero re-eval!)
+    const triProbe = model.exports.probeTriangle(0);
+    assert.ok(triProbe !== null, 'Expected probeTriangle(0) to return differential probe JSON');
+    assert.equal(triProbe.tri_index, 0);
+    assert.equal(triProbe.hex192.length, 48);
+    assert.ok(triProbe.from_id.startsWith('from_id("0x'));
+    assert.ok(Math.abs(triProbe.k_gauss) < 1e-4);
+    assert.equal(model.exports.probeTriangle(999999), null);
+
+    const tel = model.exports.evalTelemetry();
+    assert.ok(tel.fuel_limit > 0);
+    assert.ok(tel.triangle_count > 0);
+    assert.ok(tel.solver && typeof tel.solver.dof === 'number');
+    assert.ok(Array.isArray(tel.asserts));
+
     // CRITICAL: Still strictly ONE cdml_eval_document invocation!
     assert.equal(cad.evalCount, 1, 'Zero re-eval violated: exports invoked cdml_eval_document again!');
 

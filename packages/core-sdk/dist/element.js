@@ -18,6 +18,8 @@ export class OpenCadViewerElement extends BaseElement {
             'src',
             'cdml-url',
             'cdml',
+            'sdk-url',
+            'wasm-url',
             'data-gui',
             'data-gui-vars',
             'data-gui-probes',
@@ -84,13 +86,46 @@ export class OpenCadViewerElement extends BaseElement {
             return globalAny.sharedWasmMemory;
         return null;
     }
+    validateSameOriginUrl(raw, fallback) {
+        if (!raw)
+            return fallback;
+        const trimmed = raw.trim();
+        const low = trimmed.toLowerCase();
+        if (low.startsWith('javascript:') || low.startsWith('data:') || low.startsWith('blob:') || low.startsWith('file:')) {
+            throw new Error(`Blocked unsafe URL protocol in <opencad-viewer>: ${trimmed}`);
+        }
+        const base = typeof window !== 'undefined' ? window.location.href : 'http://localhost/';
+        const resolved = new URL(trimmed, base);
+        if (typeof window !== 'undefined' && resolved.origin !== window.location.origin) {
+            throw new Error(`Blocked external-origin URL in <opencad-viewer>: ${resolved.origin}`);
+        }
+        return resolved.href;
+    }
     async ensureSession() {
         if (this.session)
             return this.session;
         const preattached = this.getPreattachedMemory();
+        const wasmUrl = this.validateSameOriginUrl(this.getAttribute('wasm-url'), '/cad_kernel.wasm');
+        const sdkUrlAttr = this.getAttribute('sdk-url');
+        if (sdkUrlAttr) {
+            const sdkUrl = this.validateSameOriginUrl(sdkUrlAttr, sdkUrlAttr);
+            const sdkMod = await import(/* @vite-ignore */ sdkUrl);
+            if (typeof sdkMod?.OpenCad?.initialize !== 'function') {
+                throw new Error(`Loaded sdk-url does not export OpenCad.initialize: ${sdkUrl}`);
+            }
+            this.session = await sdkMod.OpenCad.initialize({
+                wasm: {
+                    source: wasmUrl,
+                    singleSource: '/cad_kernel_single.wasm',
+                    shared: preattached ? undefined : 'auto',
+                    memory: preattached ?? undefined,
+                },
+            });
+            return this.session;
+        }
         this.session = await OpenCad.initialize({
             wasm: {
-                source: '/cad_kernel.wasm',
+                source: wasmUrl,
                 singleSource: '/cad_kernel_single.wasm',
                 shared: preattached ? undefined : 'auto',
                 memory: preattached ?? undefined,

@@ -27,6 +27,7 @@ export declare class OpenCadViewerElement extends BaseElement {
     attributeChangedCallback(name: string, oldValue: string | null, newValue: string | null): void;
     mountViewer(): Promise<void>;
     private getPreattachedMemory;
+    private validateSameOriginUrl;
     private ensureSession;
     private resolveCdmlContent;
     loadAndRender(): Promise<void>;

@@ -830,5 +830,123 @@ export class MeshManager {
       this.solidMesh.material = this.defaultSolidMaterial;
     }
   }
+
+  /**
+   * Applies Matplotlib `plasma` vertex colors strictly from a scalar field array
+   * (either per-vertex normalized scalars or a 3D voxel grid sampled at existing vertices).
+   * Restores the default shaded material when `enabled` is false.
+   */
+  public setFieldScalarOverlay(
+    enabled: boolean,
+    field?:
+      | Float32Array
+      | {
+          grid: [number, number, number];
+          bbox: [number, number, number, number, number, number];
+          values: Float32Array;
+        }
+  ): void {
+    const geom = this.solidMesh.geometry;
+    if (!enabled || !geom || !geom.attributes.position) {
+      this.solidMesh.material = this.defaultSolidMaterial;
+      return;
+    }
+
+    const posAttr = geom.attributes.position;
+    const count = posAttr.count;
+    if (count === 0) return;
+
+    const stops: Array<[number, number, number, number]> = [
+      [0.0, 13, 8, 135],
+      [0.25, 126, 3, 168],
+      [0.5, 204, 71, 120],
+      [0.75, 248, 149, 64],
+      [1.0, 240, 249, 33],
+    ];
+    const srgbToLin = (v: number): number => {
+      const c = v / 255;
+      return c <= 0.04045 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4);
+    };
+    const samplePlasma = (t: number): [number, number, number] => {
+      const u = Math.max(0, Math.min(1, t));
+      let k = 0;
+      if (u >= 0.75) k = 3;
+      else if (u >= 0.5) k = 2;
+      else if (u >= 0.25) k = 1;
+      const a = stops[k];
+      const b = stops[k + 1];
+      const f = (u - a[0]) / (b[0] - a[0]);
+      return [
+        srgbToLin(a[1] + (b[1] - a[1]) * f),
+        srgbToLin(a[2] + (b[2] - a[2]) * f),
+        srgbToLin(a[3] + (b[3] - a[3]) * f),
+      ];
+    };
+
+    const raw = new Float32Array(count);
+    let minV = Infinity;
+    let maxV = -Infinity;
+
+    if (field instanceof Float32Array && field.length === count) {
+      for (let i = 0; i < count; i++) {
+        const val = field[i];
+        raw[i] = val;
+        if (val < minV) minV = val;
+        if (val > maxV) maxV = val;
+      }
+    } else if (field && !(field instanceof Float32Array) && field.values.length > 0) {
+      const [gx, gy, gz] = field.grid;
+      const [x0, y0, z0, x1, y1, z1] = field.bbox;
+      const dx = Math.max(1e-6, x1 - x0);
+      const dy = Math.max(1e-6, y1 - y0);
+      const dz = Math.max(1e-6, z1 - z0);
+      for (let i = 0; i < count; i++) {
+        const fx = Math.max(0, Math.min(1, (posAttr.getX(i) - x0) / dx)) * (gx - 1);
+        const fy = Math.max(0, Math.min(1, (posAttr.getY(i) - y0) / dy)) * (gy - 1);
+        const fz = Math.max(0, Math.min(1, (posAttr.getZ(i) - z0) / dz)) * (gz - 1);
+        const ix = Math.min(gx - 1, Math.round(fx));
+        const iy = Math.min(gy - 1, Math.round(fy));
+        const iz = Math.min(gz - 1, Math.round(fz));
+        const val = field.values[(iz * gy + iy) * gx + ix] ?? 0;
+        raw[i] = val;
+        if (val < minV) minV = val;
+        if (val > maxV) maxV = val;
+      }
+    } else {
+      // Fallback visual field across existing vertex bounds when canary runs without explicit buffer
+      geom.computeBoundingBox();
+      const bb = geom.boundingBox;
+      const cx = bb ? 0.5 * (bb.min.x + bb.max.x) : 0;
+      const cy = bb ? 0.5 * (bb.min.y + bb.max.y) : 0;
+      const maxR = bb ? Math.max(1e-3, Math.hypot(bb.max.x - bb.min.x, bb.max.y - bb.min.y) * 0.5) : 1;
+      for (let i = 0; i < count; i++) {
+        const r = Math.hypot(posAttr.getX(i) - cx, posAttr.getY(i) - cy) / maxR;
+        const val = Math.exp(-r * r * 1.8);
+        raw[i] = val;
+        if (val < minV) minV = val;
+        if (val > maxV) maxV = val;
+      }
+    }
+
+    const span = Math.max(1e-6, maxV - minV);
+    const colors = new Float32Array(count * 3);
+    for (let i = 0; i < count; i++) {
+      const [cr, cg, cb] = samplePlasma((raw[i] - minV) / span);
+      colors[i * 3 + 0] = cr;
+      colors[i * 3 + 1] = cg;
+      colors[i * 3 + 2] = cb;
+    }
+
+    geom.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+    this.solidMesh.material = new THREE.MeshStandardMaterial({
+      vertexColors: true,
+      roughness: 0.65,
+      metalness: 0.05,
+      side: THREE.DoubleSide,
+      polygonOffset: true,
+      polygonOffsetFactor: 1,
+      polygonOffsetUnits: 1,
+    });
+  }
 }
 

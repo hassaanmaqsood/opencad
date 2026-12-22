@@ -10,7 +10,10 @@ import { CaptureModal } from './ui/capture_modal';
 import { SectionInspector } from './ui/section_inspector';
 import { getAssetUrl } from './utils/assets';
 import { autoFixCdml, createCdmlEditorExtensions } from './cdml_editor';
-import '../../packages/core-sdk/src/element';
+import { resolveStudioSdkConfig } from './sdk/sdk_resolver';
+import { PipelineRail } from './ui/pipeline_rail';
+import { SurfaceProbePanel } from './ui/surface_probe';
+import { ExportBar, type ExportBarAction } from './ui/export_bar';
 
 declare global {
   interface Window {
@@ -242,6 +245,9 @@ async function initApp() {
   const canaryParam = urlParams.get('canary') || urlParams.get('data-canary-ext');
   const runCanary = canaryParam === 'true' || canaryParam === '1';
 
+  // Resolve URL-loaded SDK & WASM config (same-origin default + external-origin confirmation)
+  const resolvedSdk = await resolveStudioSdkConfig(window.location.search);
+
   // Instantiate Worker Bridge & Viewer
   const bridge = new CadWorkerBridge();
   window.__cadBridge = bridge;
@@ -319,6 +325,33 @@ async function initApp() {
   }
 
   let sectionInspector: SectionInspector | null = null;
+  let pipelineRail: PipelineRail | null = null;
+  let surfaceProbe: SurfaceProbePanel | null = null;
+  let exportBar: ExportBar | null = null;
+  let activeCanaryState = runCanary;
+  let activeFieldUploads: Array<{ slot: number; data: Float32Array; grid: [number, number, number]; bbox?: [number, number, number, number, number, number] }> | undefined = undefined;
+  let activeMemoryMode: 'SAB' | 'Single' = window.crossOriginIsolated ? 'SAB' : 'Single';
+
+  if (viewportContainer) {
+    pipelineRail = new PipelineRail(viewportContainer);
+    pipelineRail.setHidden(isEmbed);
+    pipelineRail.update({ stage: 'INIT', memoryMode: activeMemoryMode, evalCount: 0 });
+  }
+
+  // Boot URL-loaded SDK in Worker (canonical Stage 1: initialize)
+  const initInfo = await bridge.initSdk({
+    sdkUrl: resolvedSdk.sdkUrl,
+    wasmUrl: resolvedSdk.wasmUrl,
+    wasmSingleUrl: resolvedSdk.wasmSingleUrl,
+    canaryUrl: getAssetUrl('ext_field_canary.wasm'),
+  });
+  activeMemoryMode = initInfo.memoryMode;
+  pipelineRail?.update({
+    stage: 'INIT',
+    memoryMode: activeMemoryMode,
+    evalCount: initInfo.evalCount,
+    elapsedMs: initInfo.elapsedMs,
+  });
 
   // Setup ResizeObserver on viewportContainer to keep 60 FPS and 0 aspect distortion
   if (viewportContainer) {
@@ -427,6 +460,7 @@ async function initApp() {
           if (res.probes && lilController) {
             lilController.updateProbes(res.probes);
           }
+          applyPipelineTelemetry(res, 'CDML', elapsed);
           endBuildFeedback(true, elapsed, 'Built');
         } else {
           renderDiagnosticError(res?.status ?? -1, res?.diagnostic || 'Parameter evaluation error');
@@ -612,6 +646,41 @@ async function initApp() {
     }
   };
 
+  const formatConstraintsSummary = (telemetry: any): { assertsText: string; solverText: string } | undefined => {
+    if (!telemetry) return undefined;
+    const asserts: Array<{ id: string; ok: boolean }> = Array.isArray(telemetry.asserts) ? telemetry.asserts : [];
+    const passed = asserts.filter((a) => a.ok).length;
+    const assertsText = asserts.length > 0 ? `${passed}/${asserts.length} OK` : 'None';
+    const sv = telemetry.solver;
+    const solverText = sv && sv.params > 0 ? `DOF ${sv.dof} · rank ${sv.rank}` : 'Idle';
+    return { assertsText, solverText };
+  };
+
+  const applyPipelineTelemetry = (res: any, stage: 'CDML' | 'EXPORTS' | 'CLEAR', elapsedMs?: number) => {
+    if (res?.memoryMode) {
+      activeMemoryMode = res.memoryMode;
+      sectionInspector?.setMemoryMode(res.memoryMode);
+    }
+    const tel = res?.telemetry;
+    pipelineRail?.update({
+      stage,
+      elapsedMs: elapsedMs ?? res?.elapsedMs,
+      memoryMode: activeMemoryMode,
+      evalCount: res?.evalCount,
+      fuelUsed: tel?.fuel_used,
+      fuelLimit: tel?.fuel_limit,
+      triangleCount: tel?.triangle_count,
+      maxOutputTriangles: tel?.max_output_triangles,
+      budgetClamped: tel?.budget_clamped,
+    });
+    if (res?.materials) {
+      exportBar?.setMass(res.materials.mass_g, res.materials.active_material);
+    }
+    if (res?.probes) {
+      sectionInspector?.setProbes(res.probes);
+    }
+  };
+
   const evaluateCode = async (xml: string) => {
     const t0 = performance.now();
     beginBuildFeedback('Building…');
@@ -620,12 +689,13 @@ async function initApp() {
       const imports = await resolveImports(currentDocUrl, xml);
       const volProbeMatch = xml.match(/<probe\s+[^>]*type="volume"[^>]*id="([^"]+)"|<probe\s+[^>]*id="([^"]+)"[^>]*type="volume"/);
       activeVolumeProbeId = volProbeMatch ? (volProbeMatch[1] || volProbeMatch[2] || null) : null;
-      const res = await bridge.evalCDML(xml, imports, runCanary);
+      const res = await bridge.evalCDML(xml, imports, activeCanaryState, activeFieldUploads);
       if (res.probes) {
         activeProbeIds = Object.keys(res.probes);
       }
       const elapsed = performance.now() - t0;
       endBuildFeedback(res.status === 0, elapsed, res.status === 0 ? 'Built' : 'Error');
+      applyPipelineTelemetry(res, 'CDML', elapsed);
 
       if (res.status === 0) {
         if (statusIndicator) statusIndicator.className = 'status-dot status-ok';
@@ -647,6 +717,17 @@ async function initApp() {
         if (res.mesh) {
           viewer.meshManager.updateFromCdmlMesh(res.mesh);
           viewer.fitCameraToMesh(true);
+          if (activeFieldUploads && activeFieldUploads.length > 0) {
+            const f0 = activeFieldUploads[0];
+            const bb = res.mesh.bbox && res.mesh.bbox.length >= 6
+              ? [res.mesh.bbox[0], res.mesh.bbox[1], res.mesh.bbox[2], res.mesh.bbox[3], res.mesh.bbox[4], res.mesh.bbox[5]] as [number, number, number, number, number, number]
+              : ([0, 0, 0, 1, 1, 1] as [number, number, number, number, number, number]);
+            viewer.setFieldScalarOverlay(true, { grid: f0.grid, bbox: f0.bbox ?? bb, values: f0.data });
+          } else if (activeCanaryState && activeMemoryMode === 'SAB') {
+            viewer.setFieldScalarOverlay(true);
+          } else {
+            viewer.setFieldScalarOverlay(false);
+          }
           updateTelemetry(res.probes);
           if (statTriangles) statTriangles.textContent = String(res.mesh.triangleCount);
           if (statVertices) statVertices.textContent = String(res.mesh.vertexCount);
@@ -662,10 +743,7 @@ async function initApp() {
         if (lilController) {
           const paramsMap: Record<string, any> = {};
           for (const v of res.vars) {
-            // Check public vs private visibility
-            if (v.isPublic === false || v.id.startsWith('_')) {
-              continue;
-            }
+            if (v.isPublic === false || v.id.startsWith('_')) continue;
             paramsMap[v.id] = {
               value: v.value,
               min: v.min ?? 0,
@@ -676,9 +754,7 @@ async function initApp() {
           }
           const baseExports = res.exports.length > 0 ? res.exports : ['step', 'stl'];
           const exportsToSet = exportsFilter ? exportsFilter : baseExports;
-          const probesToSet = probesFilter
-            ? probesFilter
-            : Object.keys(res.probes);
+          const probesToSet = probesFilter ? probesFilter : Object.keys(res.probes);
 
           lilController.setConfig({
             vars: varsFilter,
@@ -686,6 +762,7 @@ async function initApp() {
             exports: exportsToSet,
             params: paramsMap,
             probeValues: res.probes,
+            constraintsSummary: formatConstraintsSummary(res.telemetry),
           });
         }
       } else {
@@ -789,7 +866,125 @@ async function initApp() {
       onToggleStateChange: (open) => {
         btnToggleSection?.classList.toggle('active', open);
       },
+      onCanaryToggle: (enabled) => {
+        activeCanaryState = enabled;
+        const src = editorView ? editorView.state.doc.toString() : cdmlEditor?.value ?? initialCode;
+        void evaluateCode(src);
+      },
+      onUploadFieldGrid: (desc) => {
+        activeFieldUploads = [desc];
+        const src = editorView ? editorView.state.doc.toString() : cdmlEditor?.value ?? initialCode;
+        void evaluateCode(src);
+      },
+      onClearField: () => {
+        activeCanaryState = false;
+        activeFieldUploads = undefined;
+        viewer.setFieldScalarOverlay(false);
+      },
     });
+    sectionInspector.setMemoryMode(activeMemoryMode);
+
+    if (!isEmbed) {
+      surfaceProbe = new SurfaceProbePanel(viewportContainer, (snippet) => {
+        if (editorView) {
+          const pos = editorView.state.selection.main.head;
+          const insertText = snippet;
+          isInternalSync = true;
+          editorView.dispatch({
+            changes: { from: pos, to: pos, insert: insertText },
+            selection: { anchor: pos + insertText.length },
+          });
+          isInternalSync = false;
+          if (cdmlEditor) {
+            isInternalSync = true;
+            cdmlEditor.value = editorView.state.doc.toString();
+            isInternalSync = false;
+          }
+        } else if (cdmlEditor) {
+          cdmlEditor.value += `\n<!-- ${snippet} -->`;
+        }
+      });
+
+      const handleExportBar = async (action: ExportBarAction) => {
+        const t0 = performance.now();
+        try {
+          if (action === 'step') {
+            const s = await bridge.exportCDMLStep();
+            if (s) downloadFile(s, 'model.step', 'text/plain');
+          } else if (action === 'stl') {
+            const s = await bridge.exportCDMLStl();
+            if (s.length > 0) downloadFile(s, 'model.stl', 'application/octet-stream');
+          } else if (action === 'png') {
+            const p = await bridge.renderCDMLImage({ format: 'png', viewPreset: 'iso' });
+            if (p.length > 0) downloadFile(p, 'model.png', 'image/png');
+          } else if (action === 'svg') {
+            const s = await bridge.exportCDMLSvg('iso', 0, true);
+            if (s) downloadFile(s, 'model.svg', 'image/svg+xml');
+          } else if (action === 'dxf') {
+            const s = await bridge.exportCDMLDxf('iso', 0, true);
+            if (s) downloadFile(s, 'model.dxf', 'application/dxf');
+          } else if (action === 'section' || action === 'cutaway') {
+            const plane = sectionInspector?.getActivePlane() ?? {
+              origin: [0, 0, 0] as [number, number, number],
+              normal: [0, 0, 1] as [number, number, number],
+              hatchSpacing: 2.0,
+              hatchAngle: 45,
+              background: true,
+            };
+            const png = await bridge.renderCDMLSectionImage({
+              mode: action === 'cutaway' ? 'cutaway3d' : '2d',
+              ...plane,
+              width: 1024,
+              height: 768,
+            });
+            if (png.length > 0) downloadFile(png, `model-${action}.png`, 'image/png');
+          }
+          const ec = await bridge.getEvalCount();
+          pipelineRail?.update({
+            stage: 'EXPORTS',
+            elapsedMs: performance.now() - t0,
+            memoryMode: ec.memoryMode,
+            evalCount: ec.evalCount,
+          });
+        } catch (err) {
+          console.error('Export bar action failed:', action, err);
+        }
+      };
+
+      exportBar = new ExportBar(viewportContainer, (a) => void handleExportBar(a));
+    }
+
+    // Differential Surface & Topology Probe (strictly on click, never mousemove)
+    (viewer as any).onSelectionChange = async (selection: any) => {
+      if (isEmbed || !surfaceProbe) return;
+      if (!selection || selection.type === 'none') {
+        surfaceProbe.hide();
+        return;
+      }
+      if (selection.type === 'face' && typeof selection.faceIndex === 'number') {
+        const tri = await bridge.probeTriangle(selection.faceIndex);
+        if (tri) {
+          surfaceProbe.show({ kind: 'face', ...tri });
+          return;
+        }
+      }
+      const hex = selection.topoId ? BigInt(selection.topoId).toString(16).padStart(48, '0') : '0'.repeat(48);
+      const w0 = `0x${hex.slice(0, 16)}`;
+      surfaceProbe.show({
+        kind: selection.type === 'edge' ? 'edge' : 'face',
+        point: selection.point || [0, 0, 0],
+        normal: selection.normal || [0, 0, 1],
+        k_min: 0,
+        k_max: 0,
+        k_gauss: 0,
+        k_mean: 0,
+        word0: w0,
+        word1: `0x${hex.slice(16, 32)}`,
+        word2: `0x${hex.slice(32, 48)}`,
+        hex192: hex,
+        from_id: `from_id("${w0}")`,
+      });
+    };
   }
 
   if (btnToggleSection) {
@@ -1019,9 +1214,24 @@ async function initApp() {
   // Mount CodeMirror 6 in #codemirror-mount (horizontal scroll enabled, no line wrapping)
   let editorView: EditorView | null = null;
 
-  const runAutoFix = (view: EditorView | null) => {
+  const runAutoFix = async (view: EditorView | null) => {
     const current = view ? view.state.doc.toString() : cdmlEditor?.value ?? '';
-    const { fixed, fixCount } = autoFixCdml(current);
+    let fixed = current;
+    let label = 'Auto-fixed CDML';
+    try {
+      const kRes = await bridge.autofix(current);
+      if (kRes.changed && kRes.fixed) {
+        fixed = kRes.fixed;
+      } else {
+        const local = autoFixCdml(current);
+        fixed = local.fixed;
+        label = local.fixCount > 0 ? `Auto-fixed ${local.fixCount} issue${local.fixCount === 1 ? '' : 's'}` : 'Formatted CDML';
+      }
+    } catch {
+      const local = autoFixCdml(current);
+      fixed = local.fixed;
+      label = local.fixCount > 0 ? `Auto-fixed ${local.fixCount} issue${local.fixCount === 1 ? '' : 's'}` : 'Formatted CDML';
+    }
     if (fixed !== current) {
       if (view) {
         const cursor = Math.min(view.state.selection.main.head, fixed.length);
@@ -1037,10 +1247,7 @@ async function initApp() {
         cdmlEditor.value = fixed;
         isInternalSync = false;
       }
-      if (statusMessage) {
-        statusMessage.textContent =
-          fixCount > 0 ? `Auto-fixed ${fixCount} issue${fixCount === 1 ? '' : 's'}` : 'Formatted CDML';
-      }
+      if (statusMessage) statusMessage.textContent = label;
       handleCodeChange(fixed);
     } else if (statusMessage) {
       statusMessage.textContent = 'CDML is clean';
@@ -1114,38 +1321,7 @@ async function initApp() {
     });
   }
 
-  // If not cross-origin isolated yet, allow coi-serviceworker to activate and reload cleanly
-  if (!window.crossOriginIsolated && 'serviceWorker' in navigator) {
-    if (statusMessage) {
-      statusMessage.textContent = 'Enabling secure CAD execution context...';
-    }
-    if (statusIndicator) {
-      statusIndicator.className = 'status-dot status-busy';
-    }
-    const didReload = await new Promise<boolean>((resolve) => {
-      let done = false;
-      const finish = (reloaded: boolean) => {
-        if (!done) {
-          done = true;
-          resolve(reloaded);
-        }
-      };
-      navigator.serviceWorker.addEventListener('controllerchange', () => {
-        finish(true);
-      });
-      navigator.serviceWorker.ready.then((reg) => {
-        if (reg.active && !navigator.serviceWorker.controller) {
-          window.location.reload();
-          finish(true);
-        }
-      }).catch(() => {});
-      setTimeout(() => finish(false), 1200);
-    });
-
-    if (didReload) {
-      return;
-    }
-  }
+  // Non-COOP/COEP hosts automatically run in Single mode (`cad_kernel_single.wasm`), zero reload loop needed.
 
   // Initial Load from URL if provided, otherwise evaluate initialCode
   if (hasExplicitUrl && cdmlParam) {
