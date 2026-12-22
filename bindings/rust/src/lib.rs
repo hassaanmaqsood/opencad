@@ -404,8 +404,8 @@ pub mod runtime {
         /// Initialize from a custom `cad_kernel.wasm` / `cad_kernel_single.wasm` byte slice.
         pub fn init_from_wasm(wasm_bytes: &[u8], config_json: Option<&str>) -> Result<Self, String> {
             let mut cfg = Config::new();
+            // wasmtime 27 enables SharedMemory and shared imports via wasm_threads(true) (no Config::shared_memory method).
             cfg.wasm_threads(true);
-            cfg.shared_memory(true);
             let engine = Engine::new(&cfg).map_err(|e| e.to_string())?;
             let mut store = Store::new(&engine, ());
             let module = Module::new(&engine, wasm_bytes).map_err(|e| e.to_string())?;
