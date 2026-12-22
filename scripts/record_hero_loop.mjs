@@ -750,11 +750,12 @@ async function main() {
   cad.clear();
 
   // --- Beat 3: Real kernel Gyroid TPMS wall_t adaptation across 12 real evaluated wall thicknesses ---
-  console.log('[hero-loop]   Evaluating Beat 3 Gyroid TPMS field-coupled wall thickening (12 kernel states)...');
+  console.log('[hero-loop]   Evaluating Beat 3 Gyroid TPMS field-coupled wall thickening (12 kernel states + 60 per-frame HLR silhouettes)...');
   const tpmsModel = cad.cdml(tpmsXml);
   if (tpmsModel.status !== 0) throw new Error(`TPMS cdml() failed: ${tpmsModel.diagnostic.raw}`);
   const TPMS_STEPS = 12;
   const tpmsStates = [];
+  const tpmsFrameEdges = new Array(FRAMES_PER_BEAT);
   for (let s = 0; s < TPMS_STEPS; s++) {
     const u = s / (TPMS_STEPS - 1);
     const wt = 1.05 + 1.45 * u; // 1.05 mm -> 2.50 mm real wall thickening
@@ -772,6 +773,15 @@ async function main() {
       halfV: 17.0,
       res: 64,
     });
+    // Extract exact view-matched silhouette + domain crease edges for every frame belonging to this wall_t state
+    for (let fi = 0; fi < FRAMES_PER_BEAT; fi++) {
+      const fu = fi / (FRAMES_PER_BEAT - 1);
+      const targetState = Math.min(TPMS_STEPS - 1, Math.floor(fu * TPMS_STEPS));
+      if (targetState !== s) continue;
+      const faz = 28 + 52 * easeInOutSine(fu);
+      const felev = 0.58 + 0.08 * Math.sin(Math.PI * fu);
+      tpmsFrameEdges[fi] = Array.from(tpmsModel.exports.extractPartEdges(0x0F, orbitDir(faz, felev)));
+    }
     tpmsStates.push({
       wallT: wt,
       openE: chk.openE,
@@ -779,7 +789,6 @@ async function main() {
       mesh: {
         positions: Array.from(three.positions),
         indices: Array.from(three.indices),
-        edgeVertices: Array.from(three.edgeVertices),
       },
       sdf: {
         res: sdf.res,
@@ -952,16 +961,16 @@ async function main() {
           <div class="footer-metrics">
             <span><span class="metric-k">SHARED MEM</span><span class="metric-v accent">0x1F0000 (OCFD v1)</span></span>
             <span><span class="metric-k">COLORMAP</span><span class="metric-v">plasma (#0D0887 → #F0F921)</span></span>
-            <span><span class="metric-k">WATERPROOF</span><span class="metric-v">openE = 0</span></span>
+            <span><span class="metric-k">WATERTIGHT</span><span class="metric-v">openE = 0</span></span>
           </div>
           <div>03 / 04 · FIELD-COUPLED TPMS</div>
         </div>
       </div>`;
-      await page.evaluate(({ h, mesh, sdf, azDeg, elevVal, fStr, wt }) => {
+      await page.evaluate(({ h, mesh, frameEdges, sdf, azDeg, elevVal, fStr, wt }) => {
         document.getElementById('root').innerHTML = h;
-        window.renderPlasmaTpmsCanvas('tpms-3d', mesh, azDeg, elevVal, fStr, wt);
+        window.renderPlasmaTpmsCanvas('tpms-3d', { ...mesh, edgeVertices: frameEdges }, azDeg, elevVal, fStr, wt);
         window.renderPlasmaSlice2D('tpms-2d', sdf, fStr, wt);
-      }, { h: html, mesh: st.mesh, sdf: st.sdf, azDeg: az, elevVal: elev, fStr: easeInOutSine(u), wt: st.wallT });
+      }, { h: html, mesh: st.mesh, frameEdges: tpmsFrameEdges[i], sdf: st.sdf, azDeg: az, elevVal: elev, fStr: easeInOutSine(u), wt: st.wallT });
       await page.screenshot({ path: path.join(framesDir, `frame_${String(frameIdx++).padStart(4, '0')}.png`), type: 'png' });
     }
 

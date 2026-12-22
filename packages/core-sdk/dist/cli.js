@@ -201,56 +201,56 @@ export async function runCli(argv) {
         const kernelCfg = args.configPath ? JSON.parse(fs.readFileSync(args.configPath, 'utf8')) : undefined;
         const baseName = path.basename(args.file).replace(/\.(cdml|cdmlc|xml)$/i, '');
         fs.mkdirSync(args.outDir, { recursive: true });
-        const cad = await OpenCad.init({ kernel: kernelCfg });
+        const cad = await OpenCad.initialize({ kernel: kernelCfg });
         try {
-            const model = cad.build(source);
+            const model = cad.cdml(source);
             if (model.status !== 0) {
                 throw new Error(`CDML evaluation failed (0x${model.status.toString(16)}): ${model.diagnostic.raw}`);
             }
             const anyExplicit = args.exportStep || args.exportStl || args.exportDxf || args.exportSvg || args.exportPng || args.exportSectionPng || args.exportCutawayPng;
             if (args.exportStep || !anyExplicit) {
-                const step = model.toStep();
+                const step = model.exports.toStep();
                 const p = path.join(args.outDir, `${baseName}.step`);
                 fs.writeFileSync(p, step, 'utf8');
                 console.log(`  Generated STEP B-Rep (${step.length} B): ${p}`);
             }
             if (args.exportStl || !anyExplicit) {
-                const stl = model.toStl({ binary: true });
+                const stl = model.exports.toStl({ binary: true });
                 const p = path.join(args.outDir, `${baseName}.stl`);
                 fs.writeFileSync(p, stl);
                 console.log(`  Generated Watertight Binary STL (${stl.length} B): ${p}`);
             }
             if (args.exportDxf || !anyExplicit) {
-                const dxf = (await model.toVector({ format: 'dxf', view: 'iso' }));
+                const dxf = (await model.exports.toVector({ format: 'dxf', view: 'iso' }));
                 const p = path.join(args.outDir, `${baseName}.dxf`);
                 fs.writeFileSync(p, dxf, 'utf8');
                 console.log(`  Generated HLR DXF (${dxf.length} B): ${p}`);
             }
             if (args.exportSvg || !anyExplicit) {
-                const svg = (await model.toVector({ format: 'svg', view: 'iso' }));
+                const svg = (await model.exports.toVector({ format: 'svg', view: 'iso' }));
                 const p = path.join(args.outDir, `${baseName}.svg`);
                 fs.writeFileSync(p, svg, 'utf8');
                 console.log(`  Generated HLR SVG (${svg.length} B): ${p}`);
             }
             if (args.exportPng || !anyExplicit) {
-                const png = model.toImage({ format: 'png', view: 'iso', width: 640, height: 480 });
+                const png = model.exports.toImage({ format: 'png', view: 'iso', width: 640, height: 480 });
                 const p = path.join(args.outDir, `${baseName}.png`);
                 fs.writeFileSync(p, png);
                 console.log(`  Generated a3drlib PNG (${png.length} B): ${p}`);
             }
             if (args.exportSectionPng) {
-                const sec = model.toSection({ format: 'png', mode: '2d', plane: 'XZ', offset: 0, width: 640, height: 480 });
+                const sec = model.exports.toSection({ format: 'png', mode: '2d', plane: 'XZ', offset: 0, width: 640, height: 480 });
                 const p = path.join(args.outDir, `${baseName}_section.png`);
                 fs.writeFileSync(p, sec);
                 console.log(`  Generated 2D Section PNG (${sec.length} B): ${p}`);
             }
             if (args.exportCutawayPng) {
-                const cut = model.toSection({ format: 'png', mode: 'cutaway3d', plane: 'XZ', offset: 0, width: 640, height: 480 });
+                const cut = model.exports.toSection({ format: 'png', mode: 'cutaway3d', plane: 'XZ', offset: 0, width: 640, height: 480 });
                 const p = path.join(args.outDir, `${baseName}_cutaway.png`);
                 fs.writeFileSync(p, cut);
                 console.log(`  Generated 3D Cutaway PNG (${cut.length} B): ${p}`);
             }
-            model.dispose();
+            cad.clear();
         }
         finally {
             cad.dispose();

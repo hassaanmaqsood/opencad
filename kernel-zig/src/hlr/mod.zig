@@ -182,32 +182,23 @@ pub const PartEdgeMesh = struct {
                 remap[i] = existing;
                 continue;
             }
-            // Check immediate adjacent quantization bins when near a 0.5-cell boundary to prevent
-            // f32 seam ulp jitter (e.g. 5e-6 mm across u=0 / u=2pi) from splitting coincident vertices.
-            const dx_alt: i64 = if (sx - rx > 0.25) 1 else if (sx - rx < -0.25) -1 else 0;
-            const dy_alt: i64 = if (sy - ry > 0.25) 1 else if (sy - ry < -0.25) -1 else 0;
-            const dz_alt: i64 = if (sz - rz > 0.25) 1 else if (sz - rz < -0.25) -1 else 0;
+            // Check all 26 immediate neighbor quantization bins when exact bin misses so any
+            // pair of coincident vertices within weld_eps (1e-5 mm) welds regardless of bin boundary
+            // or insertion order (e.g. x=0.0 in bin 0 vs x=6e-6 in bin 1).
             var matched: ?u32 = null;
-            if (dx_alt != 0 or dy_alt != 0 or dz_alt != 0) {
-                const dxs = [2]i64{ 0, dx_alt };
-                const dys = [2]i64{ 0, dy_alt };
-                const dzs = [2]i64{ 0, dz_alt };
-                outer: for (dxs) |ox| {
-                    if (ox != 0 and dx_alt == 0) continue;
-                    for (dys) |oy| {
-                        if (oy != 0 and dy_alt == 0) continue;
-                        for (dzs) |oz| {
-                            if (oz != 0 and dz_alt == 0) continue;
-                            if (ox == 0 and oy == 0 and oz == 0) continue;
-                            if (vmap.get(.{ .qx = key.qx + ox, .qy = key.qy + oy, .qz = key.qz + oz })) |cand| {
-                                const cv = mesh.verts.items[cand];
-                                const ddx = cv.x - x;
-                                const ddy = cv.y - y;
-                                const ddz = cv.z - z;
-                                if (ddx * ddx + ddy * ddy + ddz * ddz <= weld_eps2) {
-                                    matched = cand;
-                                    break :outer;
-                                }
+            const offsets = [3]i64{ -1, 0, 1 };
+            outer: for (offsets) |ox| {
+                for (offsets) |oy| {
+                    for (offsets) |oz| {
+                        if (ox == 0 and oy == 0 and oz == 0) continue;
+                        if (vmap.get(.{ .qx = key.qx + ox, .qy = key.qy + oy, .qz = key.qz + oz })) |cand| {
+                            const cv = mesh.verts.items[cand];
+                            const ddx = cv.x - x;
+                            const ddy = cv.y - y;
+                            const ddz = cv.z - z;
+                            if (ddx * ddx + ddy * ddy + ddz * ddz <= weld_eps2) {
+                                matched = cand;
+                                break :outer;
                             }
                         }
                     }
@@ -1299,8 +1290,8 @@ test "test_hlr_no_coplanar_or_seam_edges" {
             const o1 = outer_pts[ni];
             const h0 = inner_pts[i];
             const h1 = inner_pts[ni];
-            // Simulate UV seam vertex duplication + tiny 3e-6 mm f32 jitter on last segment
-            const jitter: f64 = if (ni == 0) 3e-6 else 0.0;
+            // Simulate UV seam vertex duplication + bin-crossing 6e-6 mm jitter (<= 1e-5 mm) on last segment
+            const jitter: f64 = if (ni == 0) 6e-6 else 0.0;
 
             // Top flat face (z = H) with DISTINCT TopoIds per triangle (simulating boolean splits)
             try pushTri(alloc, &pos, &idx, &fids, .{ o0[0], o0[1], H }, .{ o1[0], o1[1], H }, .{ h1[0] + jitter, h1[1], H }, @intCast(100 + 2 * i));

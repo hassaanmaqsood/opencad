@@ -429,9 +429,7 @@ async function initApp() {
           }
           endBuildFeedback(true, elapsed, 'Built');
         } else {
-          if (statusIndicator) statusIndicator.className = 'status-dot status-err';
-          if (statusMessage) statusMessage.textContent = res?.diagnostic || 'Parameter evaluation error';
-          if (brandMark) brandMark.innerHTML = renderControlMarkSvg(20, 'fault');
+          renderDiagnosticError(res?.status ?? -1, res?.diagnostic || 'Parameter evaluation error');
           endBuildFeedback(false, elapsed, 'Error');
         }
       }
@@ -487,6 +485,70 @@ async function initApp() {
   let currentDocUrl = window.location.href;
   let activeProbeIds: string[] = [];
   let activeVolumeProbeId: string | null = null;
+
+  const renderDiagnosticError = (statusCode: number, diagnostic: string) => {
+    // Fault tolerant: display structured element_id + fix_hint without disturbing previous Three.js mesh
+    if (statusIndicator) statusIndicator.className = 'status-dot status-err';
+    if (brandMark) brandMark.innerHTML = renderControlMarkSvg(20, 'fault');
+
+    lastDiagnosticPayload = diagnostic;
+    let parsed: any = {};
+    try {
+      parsed = JSON.parse(diagnostic);
+    } catch {
+      parsed = { message: diagnostic };
+    }
+
+    const codeNum = statusCode >= 0 ? statusCode : 0;
+    const errCodeName = parsed.name || parsed.code || `ERR_0x${codeNum.toString(16).toUpperCase()}`;
+    const hexStatus = `0x${codeNum.toString(16).padStart(4, '0')}`;
+    const errElem = parsed.element_id || parsed.id || '';
+    const errMsg = parsed.message || diagnostic || 'Unknown error';
+    const fixHint = parsed.fix_hint ? ` · Hint: ${parsed.fix_hint}` : '';
+
+    const verboseSummary = `[${errCodeName}] (${hexStatus})${errElem ? ` <${errElem}>` : ''} ${errMsg}${fixHint}`;
+    if (statusMessage) {
+      statusMessage.textContent = verboseSummary;
+      statusMessage.title = verboseSummary;
+    }
+
+    if (diagBadge) {
+      diagBadge.textContent = 'ERROR';
+      diagBadge.className = 'diag-badge diag-badge-err';
+    }
+    if (diagSummaryTitle) {
+      diagSummaryTitle.textContent = `${errCodeName} (${hexStatus})`;
+    }
+    if (diagMsgVal) {
+      diagMsgVal.textContent = `${errMsg}${fixHint}`;
+    }
+    if (diagCodeVal && diagCodeRow) {
+      diagCodeRow.style.display = 'flex';
+      diagCodeVal.textContent = `${errCodeName} (${hexStatus})${errElem ? ` · element_id=${errElem}` : ''}`;
+    }
+    if (parsed.line !== undefined && diagLocVal && diagLocRow) {
+      diagLocRow.style.display = 'flex';
+      diagLocVal.textContent = `Line ${parsed.line}${parsed.col ? `, Col ${parsed.col}` : ''}${parsed.tag ? ` (<${parsed.tag}>)` : ''}`;
+    } else if (diagLocRow) {
+      diagLocRow.style.display = 'none';
+    }
+    if (diagRawContent) {
+      diagRawContent.textContent = typeof diagnostic === 'string'
+        ? diagnostic
+        : JSON.stringify(diagnostic, null, 2);
+    }
+    if (btnToggleDiag) {
+      btnToggleDiag.style.display = 'inline-block';
+    }
+
+    console.error('[OpenCAD Diagnostic Error]', {
+      status: statusCode,
+      code: errCodeName,
+      message: errMsg,
+      details: parsed,
+      raw: diagnostic,
+    });
+  };
 
   const computeMeshVolumeMm3 = (): number | null => {
     const geom = viewer.meshManager.solidMesh?.geometry;
@@ -627,67 +689,7 @@ async function initApp() {
           });
         }
       } else {
-        // Fault tolerant: DO NOT change viewer geometry!
-        if (statusIndicator) statusIndicator.className = 'status-dot status-err';
-        if (brandMark) brandMark.innerHTML = renderControlMarkSvg(20, 'fault');
-
-        lastDiagnosticPayload = res.diagnostic;
-        let parsed: any = {};
-        try {
-          parsed = JSON.parse(res.diagnostic);
-        } catch {
-          parsed = { message: res.diagnostic };
-        }
-
-        const errCodeName = parsed.name || parsed.code || `ERR_0x${res.status.toString(16).toUpperCase()}`;
-        const hexStatus = `0x${res.status.toString(16).padStart(4, '0')}`;
-        const errElem = parsed.element_id || parsed.id || '';
-        const errMsg = parsed.message || res.diagnostic || 'Unknown error';
-        const fixHint = parsed.fix_hint ? ` · Hint: ${parsed.fix_hint}` : '';
-
-        const verboseSummary = `[${errCodeName}] (${hexStatus})${errElem ? ` <${errElem}>` : ''} ${errMsg}${fixHint}`;
-        if (statusMessage) {
-          statusMessage.textContent = verboseSummary;
-          statusMessage.title = verboseSummary;
-        }
-
-        // Populate diagnostic drawer details
-        if (diagBadge) {
-          diagBadge.textContent = 'ERROR';
-          diagBadge.className = 'diag-badge diag-badge-err';
-        }
-        if (diagSummaryTitle) {
-          diagSummaryTitle.textContent = `${errCodeName} (${hexStatus})`;
-        }
-        if (diagMsgVal) {
-          diagMsgVal.textContent = `${errMsg}${fixHint}`;
-        }
-        if (diagCodeVal && diagCodeRow) {
-          diagCodeRow.style.display = 'flex';
-          diagCodeVal.textContent = `${errCodeName} (${hexStatus})${errElem ? ` · element_id=${errElem}` : ''}`;
-        }
-        if (parsed.line !== undefined && diagLocVal && diagLocRow) {
-          diagLocRow.style.display = 'flex';
-          diagLocVal.textContent = `Line ${parsed.line}${parsed.col ? `, Col ${parsed.col}` : ''}${parsed.tag ? ` (<${parsed.tag}>)` : ''}`;
-        } else if (diagLocRow) {
-          diagLocRow.style.display = 'none';
-        }
-        if (diagRawContent) {
-          diagRawContent.textContent = typeof res.diagnostic === 'string'
-            ? res.diagnostic
-            : JSON.stringify(res.diagnostic, null, 2);
-        }
-        if (btnToggleDiag) {
-          btnToggleDiag.style.display = 'inline-block';
-        }
-
-        console.error('[OpenCAD Diagnostic Error]', {
-          status: res.status,
-          code: errCodeName,
-          message: errMsg,
-          details: parsed,
-          raw: res.diagnostic,
-        });
+        renderDiagnosticError(res.status, res.diagnostic);
       }
 
       return res;

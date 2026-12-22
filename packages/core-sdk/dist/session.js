@@ -481,7 +481,7 @@ export class OpenCad {
             }
         }
         const activeSolid = status === 0 && typeof api.cdml_get_active_solid === 'function'
-            ? BigInt(api.cdml_get_active_solid())
+            ? BigInt.asUintN(64, BigInt(api.cdml_get_active_solid()))
             : 0n;
         if (status === 0 && activeSolid !== 0n) {
             const posLen = typeof api.get_positions_len === 'function' ? Number(api.get_positions_len()) : 0;
@@ -594,7 +594,7 @@ export class OpenCadModel {
             this.status = st;
             this.diagnostic = this.session.readDiagnostic();
             if (st === 0 && typeof api.cdml_get_active_solid === 'function') {
-                this.activeSolid = BigInt(api.cdml_get_active_solid());
+                this.activeSolid = BigInt.asUintN(64, BigInt(api.cdml_get_active_solid()));
                 const posLen = Number(api.get_positions_len());
                 const packTris = typeof api.get_instance_pack_total_tris === 'function' ? Number(api.get_instance_pack_total_tris()) : 0;
                 const dv = new DataView(this.session.memory.buffer, 0x0F0000, 32);
@@ -733,8 +733,10 @@ export class OpenCadModel {
             }
         }
         let edgeVertices = new Float32Array(0);
+        // Extract strictly view-independent geometric edges (BOUNDARY | CREASE | BREP_EXPLICIT = 0x07)
+        // so Three.js orbit views & rotating renders never display view-frozen silhouette lines on smooth faces.
         if (!instanceTemplates && typeof api.hlr_extract_part_edges === 'function') {
-            const eLen = Number(api.hlr_extract_part_edges(0x0F, 1, -1, 0.8));
+            const eLen = Number(api.hlr_extract_part_edges(0x07, 1, -1, 0.8));
             const ePtr = Number(api.get_part_edges_ptr());
             if (ePtr && eLen > 0) {
                 edgeVertices = new Float32Array(this.session.memory.buffer, ePtr, eLen).slice();

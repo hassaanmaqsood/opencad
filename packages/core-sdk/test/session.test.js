@@ -226,6 +226,48 @@ test('Canonical 4-stage lifecycle: initialize -> cdml -> exports -> clear -> cdm
     assert.equal(m3.status, 0, m3.diagnostic.raw);
     assert.equal(cad.clearCount, prevClearCount + 1, 'cdml() must clear prior active model automatically');
     assert.ok(Math.abs(m3.exports.probe('vol') - 8000) < 10);
+
+    // Regression: toThreeData().edgeVertices must be view-independent (0x07 only, no frozen silhouettes on smooth cylinder wall)
+    const cylXml = `<?xml version="1.0" encoding="UTF-8"?>
+<cdml version="1.1" units="mm">
+  <body>
+    <sketch id="sk" chart="XY">
+      <wire id="w" closed="true" role="outer">
+        <param-curve id="c" param="t" domain="0 1" u-expr="10*cos(2*PI*t)" v-expr="10*sin(2*PI*t)"/>
+      </wire>
+    </sketch>
+    <brep id="cyl"><sweep id="sw" sketch="sk" cap-ends="true"><trajectory><translate x="0" y="0" z-expr="20 * v"/></trajectory></sweep></brep>
+  </body>
+  <exports><tessellate target="cyl"/></exports>
+</cdml>`;
+    const mCyl = cad.cdml(cylXml);
+    assert.equal(mCyl.status, 0, mCyl.diagnostic.raw);
+    const cylThree = mCyl.exports.toThreeData();
+    let wallVerticalEdges = 0;
+    for (let i = 0; i < cylThree.edgeVertices.length; i += 6) {
+      const az = cylThree.edgeVertices[i + 2];
+      const bz = cylThree.edgeVertices[i + 5];
+      if (Math.abs(az - bz) > 1.0) wallVerticalEdges++;
+    }
+    assert.equal(wallVerticalEdges, 0, 'toThreeData().edgeVertices must have zero frozen longitudinal silhouette/seam lines on smooth cylinder wall');
+
+    // Regression: implicit solid handles (bit 63 set) must be unsigned BigInt (> 0n) matching 0x0F0000 tess header
+    const impXml = `<?xml version="1.0" encoding="UTF-8"?>
+<cdml version="1.1" units="mm">
+  <body>
+    <implicit id="sph">
+      <domain xmin="-10" xmax="10" ymin="-10" ymax="10" zmin="-10" zmax="10" octree-depth="4"/>
+      <field expr="x^2 + y^2 + z^2 - 64"/>
+    </implicit>
+  </body>
+  <exports><tessellate target="sph"/></exports>
+</cdml>`;
+    const mImp = cad.cdml(impXml);
+    assert.equal(mImp.status, 0, mImp.diagnostic.raw);
+    assert.ok(mImp.activeSolid > 0n, 'implicit activeSolid handle must be unsigned 64-bit BigInt');
+    const dv = new DataView(cad.memory.buffer, 0x0F0000, 32);
+    const tessSolid = (BigInt(dv.getUint32(0x1C, true)) << 32n) | BigInt(dv.getUint32(0x00, true));
+    assert.equal(mImp.activeSolid, tessSolid, 'activeSolid must match unsigned tessellation header solid handle');
   } finally {
     cad.dispose();
   }

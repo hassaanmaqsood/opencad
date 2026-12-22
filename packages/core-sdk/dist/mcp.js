@@ -152,7 +152,7 @@ export class OpenCadMcpSession {
     model = null;
     async ensureCad() {
         if (!this.cad) {
-            this.cad = await OpenCad.init({
+            this.cad = await OpenCad.initialize({
                 kernel: { evalFuelLimit: 50_000_000 },
             });
         }
@@ -182,10 +182,10 @@ export class OpenCadMcpSession {
             const repaired = fixed !== rawSource;
             const vars = args.vars && typeof args.vars === 'object' ? args.vars : undefined;
             if (this.model) {
-                this.model.dispose();
+                cad.clear();
                 this.model = null;
             }
-            const m = cad.build(fixed, { vars });
+            const m = cad.cdml(fixed, { vars });
             if (m.status !== 0) {
                 const d = m.diagnostic;
                 return {
@@ -201,7 +201,7 @@ export class OpenCadMcpSession {
                 };
             }
             this.model = m;
-            const chk = m.check();
+            const chk = m.exports.check();
             return {
                 text: compactJson({
                     ok: chk.pass,
@@ -249,7 +249,7 @@ export class OpenCadMcpSession {
                     };
                 }
             }
-            const chk = this.model.check();
+            const chk = this.model.exports.check();
             return {
                 text: compactJson({
                     ok: chk.pass,
@@ -281,32 +281,32 @@ export class OpenCadMcpSession {
             const height = typeof args.height === 'number' ? args.height : 480;
             let bytesWritten = 0;
             if (format === 'step') {
-                const step = this.model.toStep();
+                const step = this.model.exports.toStep();
                 fs.writeFileSync(outPath, step, 'utf8');
                 bytesWritten = step.length;
             }
             else if (format === 'stl') {
-                const stl = this.model.toStl({ binary: true });
+                const stl = this.model.exports.toStl({ binary: true });
                 fs.writeFileSync(outPath, stl);
                 bytesWritten = stl.length;
             }
             else if (format === 'svg' || format === 'dxf') {
-                const vec = (await this.model.toVector({ format, view }));
+                const vec = (await this.model.exports.toVector({ format, view }));
                 fs.writeFileSync(outPath, vec, 'utf8');
                 bytesWritten = vec.length;
             }
             else if (format === 'png') {
-                const png = this.model.toImage({ format: 'png', view, width, height });
+                const png = this.model.exports.toImage({ format: 'png', view, width, height });
                 fs.writeFileSync(outPath, png);
                 bytesWritten = png.length;
             }
             else if (format === 'section_png') {
-                const png = this.model.toSection({ format: 'png', mode: '2d', plane, offset, width, height });
+                const png = this.model.exports.toSection({ format: 'png', mode: '2d', plane, offset, width, height });
                 fs.writeFileSync(outPath, png);
                 bytesWritten = png.length;
             }
             else if (format === 'cutaway_png') {
-                const png = this.model.toSection({ format: 'png', mode: 'cutaway3d', plane, offset, view, width, height });
+                const png = this.model.exports.toSection({ format: 'png', mode: 'cutaway3d', plane, offset, view, width, height });
                 fs.writeFileSync(outPath, png);
                 bytesWritten = png.length;
             }
@@ -325,10 +325,10 @@ export class OpenCadMcpSession {
         return { isError: true, text: compactJson({ ok: false, msg: `unknown tool ${name}` }) };
     }
     dispose() {
-        if (this.model)
-            this.model.dispose();
-        if (this.cad)
+        if (this.cad) {
+            this.cad.clear();
             this.cad.dispose();
+        }
         this.model = null;
         this.cad = null;
     }

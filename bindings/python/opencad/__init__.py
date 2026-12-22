@@ -2338,7 +2338,7 @@ class OpenCad:
                 if status != 0:
                     break
 
-        active_solid = int(self._exports["cdml_get_active_solid"](self._store)) if status == 0 else 0
+        active_solid = (int(self._exports["cdml_get_active_solid"](self._store)) & 0xFFFFFFFFFFFFFFFF) if status == 0 else 0
         if status == 0 and active_solid != 0:
             pos_len = int(self._exports["get_positions_len"](self._store))
             pack_tris = int(self._exports["get_instance_pack_total_tris"](self._store)) if "get_instance_pack_total_tris" in self._exports else 0
@@ -2476,7 +2476,7 @@ class OpenCadModel:
         self.status = st
         self.diagnostic = self.session._read_diagnostic()
         if st == 0:
-            self.active_solid = int(self.session._exports["cdml_get_active_solid"](self.session._store))
+            self.active_solid = int(self.session._exports["cdml_get_active_solid"](self.session._store)) & 0xFFFFFFFFFFFFFFFF
             pos_len = int(self.session._exports["get_positions_len"](self.session._store))
             pack_tris = int(self.session._exports["get_instance_pack_total_tris"](self.session._store)) if "get_instance_pack_total_tris" in self.session._exports else 0
             hdr = _read_mem_bytes(self.session._mem, self.session._store, 0x0F0000, 32)
