@@ -67,6 +67,8 @@ jobs:
           npm run build:sdk
 
       - name: Verify Rust Bindings (default + --features wasmtime)
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/opencad-cargo-target
         run: |
           cargo test --manifest-path bindings/rust/Cargo.toml
           cargo test --manifest-path bindings/rust/Cargo.toml --features wasmtime

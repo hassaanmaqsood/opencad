@@ -194,11 +194,33 @@ cargo add opencad --git https://github.com/hassaanmaqsood/opencad --branch dist
 `;
 fs.writeFileSync(path.resolve(distPublishDir, 'README.md'), distReadme, 'utf8');
 
+// Shared filter to keep build artifacts, caches, and VCS junk out of dist-publish/
+const EXCLUDED_NAMES = new Set([
+  'target',
+  'node_modules',
+  '__pycache__',
+  '.pytest_cache',
+  '.mypy_cache',
+  '.venv',
+  '.pio',
+  'build',
+  'dist',
+  '.git',
+  '.DS_Store',
+  'Cargo.lock',
+]);
+function copyFilter(src) {
+  const base = path.basename(src);
+  if (EXCLUDED_NAMES.has(base)) return false;
+  if (base.endsWith('.pyc') || base.endsWith('.pyo') || base.endsWith('.egg-info')) return false;
+  return true;
+}
+
 // 9. Stage Python distribution
 console.log('[dist-publish] Staging Python wrapper in dist-publish/python/...');
 const pythonSrc = path.resolve(rootDir, 'bindings/python');
 const pythonDest = path.resolve(distPublishDir, 'python');
-fs.cpSync(pythonSrc, pythonDest, { recursive: true });
+fs.cpSync(pythonSrc, pythonDest, { recursive: true, filter: copyFilter });
 fs.copyFileSync(wasmSrc, path.resolve(pythonDest, 'opencad/cad_core.wasm'));
 const kernelWasmSrc = path.resolve(rootDir, 'web-app/public/cad_kernel.wasm');
 if (fs.existsSync(kernelWasmSrc)) {
@@ -209,7 +231,7 @@ if (fs.existsSync(kernelWasmSrc)) {
 console.log('[dist-publish] Staging Rust wrapper in dist-publish/rust/...');
 const rustSrc = path.resolve(rootDir, 'bindings/rust');
 const rustDest = path.resolve(distPublishDir, 'rust');
-fs.cpSync(rustSrc, rustDest, { recursive: true });
+fs.cpSync(rustSrc, rustDest, { recursive: true, filter: copyFilter });
 fs.copyFileSync(wasmSrc, path.resolve(rustDest, 'cad_core.wasm'));
 
 // 10a. Stage Edge SDK distribution
@@ -217,14 +239,14 @@ console.log('[dist-publish] Staging Edge SDK in dist-publish/edge-sdk/...');
 const edgeSrc = path.resolve(rootDir, 'packages/edge-sdk');
 const edgeDest = path.resolve(distPublishDir, 'edge-sdk');
 if (fs.existsSync(edgeSrc)) {
-  fs.cpSync(edgeSrc, edgeDest, { recursive: true });
+  fs.cpSync(edgeSrc, edgeDest, { recursive: true, filter: copyFilter });
 }
 
 // 10b. Stage Examples distribution & create opencad-examples.zip
 console.log('[dist-publish] Staging examples in dist-publish/examples/...');
 const examplesSrc = path.resolve(rootDir, 'examples');
 const examplesDest = path.resolve(distPublishDir, 'examples');
-fs.cpSync(examplesSrc, examplesDest, { recursive: true });
+fs.cpSync(examplesSrc, examplesDest, { recursive: true, filter: copyFilter });
 
 console.log('[dist-publish] Creating opencad-examples.zip...');
 try {
@@ -414,6 +436,30 @@ const skillSrc = path.resolve(rootDir, 'docs/reference/skill.md');
 if (fs.existsSync(skillSrc)) {
   fs.copyFileSync(skillSrc, path.resolve(distPublishDir, 'skill.md'));
   fs.copyFileSync(skillSrc, path.resolve(rootDir, 'web-app/dist/skill.md'));
+}
+
+// 12. Guard against accidentally staging large build artifacts (GitHub hard limit is 100 MiB)
+const MAX_STAGED_FILE_BYTES = 25 * 1024 * 1024;
+const oversizedFiles = [];
+function checkStagedSizes(dir) {
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) {
+      checkStagedSizes(full);
+    } else if (entry.isFile()) {
+      const size = fs.statSync(full).size;
+      if (size > MAX_STAGED_FILE_BYTES) {
+        oversizedFiles.push({ file: path.relative(distPublishDir, full), size });
+      }
+    }
+  }
+}
+checkStagedSizes(distPublishDir);
+if (oversizedFiles.length > 0) {
+  const details = oversizedFiles
+    .map(o => `  - ${o.file} (${(o.size / (1024 * 1024)).toFixed(2)} MiB)`)
+    .join('\n');
+  throw new Error(`[dist-publish] Staged file(s) exceed 25 MiB limit:\n${details}`);
 }
 
 console.log('[dist-publish] Assembly complete! Staged artifacts:');
