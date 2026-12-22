@@ -2144,7 +2144,22 @@ def _compute_mesh_check_py(positions: Sequence[float], indices: Sequence[int]) -
 
 
 class OpenCad:
-    """Stateful zero-re-eval OpenCAD Python session backed by a cached wasmtime instance."""
+    """Stateful zero-re-eval OpenCAD Python session backed by a cached wasmtime instance.
+
+    Canonical 4-stage lifecycle (View strictly separated from Data):
+        OpenCad.initialize(config?) -> cad.cdml(source, ...) -> exports(...) -> cad.clear()
+    """
+
+    @classmethod
+    def initialize(
+        cls,
+        config: Optional[Dict[str, Any]] = None,
+        *,
+        wasm_path: Optional[str] = None,
+        dwg_converter: Optional[Any] = None,
+    ) -> "OpenCad":
+        """Canonical Stage 1: Boot WASM once with optional runtime configuration."""
+        return cls(config=config, wasm_path=wasm_path, dwg_converter=dwg_converter)
 
     def __init__(
         self,
@@ -2156,6 +2171,8 @@ class OpenCad:
         self._wasm_path = wasm_path or _resolve_wasm_path()
         self._dwg_converter = dwg_converter
         self._eval_count = 0
+        self._clear_count = 0
+        self._active_model: Optional[OpenCadModel] = None
         self._scratch_cursor = 0x300000
         self._closed = False
 
@@ -2201,6 +2218,20 @@ class OpenCad:
     @property
     def eval_count(self) -> int:
         return self._eval_count
+
+    @property
+    def clear_count(self) -> int:
+        return self._clear_count
+
+    @property
+    def active_model(self) -> Optional["OpenCadModel"]:
+        return self._active_model
+
+    @property
+    def exports(self) -> "OpenCadExports":
+        if self._active_model is None:
+            raise RuntimeError("OpenCad.exports: no active model — call cdml(source, ...) first")
+        return self._active_model.exports
 
     def __enter__(self) -> OpenCad:
         return self
@@ -2255,7 +2286,21 @@ class OpenCad:
             return source
         return _read_mem_bytes(self._mem, self._store, out_ptr, out_len).decode("utf-8", errors="replace")
 
-    def build(
+    def clear(self) -> None:
+        """Canonical Stage 4: Free active solid/tessellation/export state while keeping session & config alive."""
+        if self._closed:
+            return
+        self._clear_count += 1
+        if self._active_model is not None:
+            self._active_model._mark_cleared()
+            self._active_model = None
+        self._scratch_cursor = 0x300000
+        if "cad_kernel_clear" in self._exports:
+            self._exports["cad_kernel_clear"](self._store)
+        else:
+            _write_mem_bytes(self._mem, self._store, 0x0F0000, bytes(0x80))
+
+    def cdml(
         self,
         source: Union[str, CdmlDocument],
         *,
@@ -2264,9 +2309,12 @@ class OpenCad:
         chord_tol: Optional[float] = None,
         angle_tol: Optional[float] = None,
         autofix: bool = False,
-    ) -> OpenCadModel:
+    ) -> "OpenCadModel":
+        """Canonical Stage 2: Compile/evaluate CDML XML or CDML-C (clearing any prior active model first)."""
         if self._closed:
             raise RuntimeError("OpenCad session has been disposed")
+        if self._active_model is not None:
+            self.clear()
         src_str = source.to_cdml() if isinstance(source, CdmlDocument) else str(source)
         if autofix:
             src_str = self.autofix(src_str)
@@ -2305,16 +2353,78 @@ class OpenCad:
                 at = float(angle_tol if angle_tol is not None else eff["default_angle_tol_rad"])
                 self._exports["solid_tessellate"](self._store, active_solid, ct, at)
 
-        return OpenCadModel(self, status, self._read_diagnostic(), active_solid, self._dwg_converter)
+        model = OpenCadModel(self, status, self._read_diagnostic(), active_solid, self._dwg_converter)
+        self._active_model = model if status == 0 else None
+        return model
+
+    def build(
+        self,
+        source: Union[str, CdmlDocument],
+        *,
+        vars: Optional[Dict[str, float]] = None,
+        imports: Optional[Dict[str, Union[str, bytes]]] = None,
+        chord_tol: Optional[float] = None,
+        angle_tol: Optional[float] = None,
+        autofix: bool = False,
+    ) -> "OpenCadModel":
+        """Backward-compatible alias for `cdml()`."""
+        return self.cdml(
+            source,
+            vars=vars,
+            imports=imports,
+            chord_tol=chord_tol,
+            angle_tol=angle_tol,
+            autofix=autofix,
+        )
 
     def dispose(self) -> None:
         if not self._closed:
+            if self._active_model is not None:
+                self._active_model._mark_cleared()
+                self._active_model = None
             self._closed = True
             if "cad_kernel_deinit" in self._exports:
                 try:
                     self._exports["cad_kernel_deinit"](self._store)
                 except Exception:
                     pass
+
+
+class OpenCadExports:
+    """Zero-re-eval export view bound to an evaluated `OpenCadModel`."""
+
+    def __init__(self, model: "OpenCadModel") -> None:
+        self._model = model
+
+    def to_tessellation(self) -> Dict[str, Any]:
+        return self._model.to_tessellation()
+
+    def to_three_data(self) -> Dict[str, Any]:
+        return self._model.to_tessellation()
+
+    def to_stl(self, *, binary: bool = True) -> Union[bytes, str]:
+        return self._model.to_stl(binary=binary)
+
+    def to_step(self) -> str:
+        return self._model.to_step()
+
+    def to_image(self, **kwargs: Any) -> bytes:
+        return self._model.to_image(**kwargs)
+
+    def to_vector(self, **kwargs: Any) -> Union[str, bytes]:
+        return self._model.to_vector(**kwargs)
+
+    def to_section(self, **kwargs: Any) -> Union[str, bytes]:
+        return self._model.to_section(**kwargs)
+
+    def check(self) -> Dict[str, Any]:
+        return self._model.check()
+
+    def materials(self) -> Dict[str, Any]:
+        return self._model.materials()
+
+    def probe(self, probe_id: str) -> float:
+        return self._model.probe(probe_id)
 
 
 class OpenCadModel:
@@ -2341,8 +2451,22 @@ class OpenCadModel:
         self.diagnostic = diagnostic
         self.active_solid = active_solid
         self._dwg_converter = dwg_converter
+        self._cleared = False
+        self.exports = OpenCadExports(self)
+
+    def _mark_cleared(self) -> None:
+        self._cleared = True
+        self.active_solid = 0
+
+    def clear(self) -> None:
+        if self.session._active_model is self:
+            self.session.clear()
+        else:
+            self._mark_cleared()
 
     def _assert_ok(self, op: str) -> None:
+        if self._cleared:
+            raise RuntimeError(f"OpenCadModel.{op}: model has been cleared")
         if self.status != 0:
             raise RuntimeError(f"OpenCadModel.{op}: build failed (0x{self.status:x}): {self.diagnostic.get('raw', '')}")
 
@@ -2585,6 +2709,7 @@ class OpenCadModel:
 __all__ = [
     "OpenCad",
     "OpenCadModel",
+    "OpenCadExports",
     "CdmlEvaluationResult",
     "CdmlRenderResult",
     "MaterialBuilder",

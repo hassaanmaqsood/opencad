@@ -147,6 +147,12 @@ int cad_kernel_init_with_config(const cad_kernel_config_t *cfg);
 /** Read back the active clamped Edge runtime configuration. */
 cad_kernel_config_t cad_kernel_get_effective_config_struct(void);
 
+/**
+ * Clear active runtime scratch/session state while preserving the initialized
+ * Edge runtime configuration. Returns 0 (OK).
+ */
+int cad_kernel_clear(void);
+
 #ifdef __cplusplus
 }
 #endif

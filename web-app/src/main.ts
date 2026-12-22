@@ -641,9 +641,11 @@ async function initApp() {
 
         const errCodeName = parsed.name || parsed.code || `ERR_0x${res.status.toString(16).toUpperCase()}`;
         const hexStatus = `0x${res.status.toString(16).padStart(4, '0')}`;
+        const errElem = parsed.element_id || parsed.id || '';
         const errMsg = parsed.message || res.diagnostic || 'Unknown error';
+        const fixHint = parsed.fix_hint ? ` · Hint: ${parsed.fix_hint}` : '';
 
-        const verboseSummary = `[${errCodeName}] (${hexStatus}) ${errMsg}`;
+        const verboseSummary = `[${errCodeName}] (${hexStatus})${errElem ? ` <${errElem}>` : ''} ${errMsg}${fixHint}`;
         if (statusMessage) {
           statusMessage.textContent = verboseSummary;
           statusMessage.title = verboseSummary;
@@ -658,11 +660,11 @@ async function initApp() {
           diagSummaryTitle.textContent = `${errCodeName} (${hexStatus})`;
         }
         if (diagMsgVal) {
-          diagMsgVal.textContent = errMsg;
+          diagMsgVal.textContent = `${errMsg}${fixHint}`;
         }
         if (diagCodeVal && diagCodeRow) {
           diagCodeRow.style.display = 'flex';
-          diagCodeVal.textContent = `${errCodeName} (${hexStatus})`;
+          diagCodeVal.textContent = `${errCodeName} (${hexStatus})${errElem ? ` · element_id=${errElem}` : ''}`;
         }
         if (parsed.line !== undefined && diagLocVal && diagLocRow) {
           diagLocRow.style.display = 'flex';
@@ -702,6 +704,17 @@ async function initApp() {
   window.__evaluateCdml = evaluateCode;
   window.__exportStep = () => bridge.exportCDMLStep();
   window.__exportStl = () => bridge.exportCDMLStl();
+  (window as any).__clearCdml = () => bridge.clearModel();
+  (window as any).__reconfigureKernel = async (kernelCfg: Record<string, any>) => {
+    const res = await bridge.reconfigureKernel(kernelCfg);
+    if (res.status === 0 && res.mesh) {
+      viewer.meshManager.updateFromCdmlMesh(res.mesh);
+      updateTelemetry(res.probes);
+      if (statTriangles) statTriangles.textContent = String(res.mesh.triangleCount);
+      if (statVertices) statVertices.textContent = String(res.mesh.vertexCount);
+    }
+    return res;
+  };
 
   // Diagnostics Drawer Toggle and Handlers
   if (btnToggleDiag && diagnosticDrawer) {

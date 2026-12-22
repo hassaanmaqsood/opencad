@@ -186,3 +186,47 @@ test('OpenCad.init({ wasm: { shared: false, maxMemoryPages: 512 } }) loads cad_k
     cad.dispose();
   }
 });
+
+test('Canonical 4-stage lifecycle: initialize -> cdml -> exports -> clear -> cdml', async () => {
+  const cad = await OpenCad.initialize({
+    wasm: { shared: 'auto', maxMemoryPages: 4096 },
+    kernel: { evalFuelLimit: 42_000_000 },
+  });
+  try {
+    assert.equal(cad.effectiveConfig().eval_fuel_limit, 42_000_000);
+    assert.equal(cad.activeModel, null);
+
+    // Stage 2: cdml()
+    const m1 = cad.cdml(SAMPLE_XML);
+    assert.equal(m1.status, 0, m1.diagnostic.raw);
+    assert.equal(cad.evalCount, 1);
+
+    // Stage 3: exports (both model.exports and cad.exports, zero re-eval)
+    const three = m1.exports.three;
+    assert.ok(three.positions.length >= 24 && three.transferables.length >= 5);
+    assert.ok(Math.abs(cad.exports.probe('vol') - 8000) < 10);
+    assert.ok(cad.exports.toStep().includes('MANIFOLD_SOLID_BREP'));
+    assert.equal(cad.evalCount, 1);
+
+    // Stage 4: clear() resets WASM active solid & tessellation while preserving session + config
+    cad.clear();
+    assert.equal(cad.activeModel, null);
+    assert.equal(Number(cad.wasmExports.cdml_get_active_solid()), 0);
+    assert.equal(Number(cad.wasmExports.get_positions_len()), 0);
+    assert.equal(cad.effectiveConfig().eval_fuel_limit, 42_000_000);
+    assert.throws(() => cad.exports, /no active model/i);
+    assert.throws(() => m1.toStep(), /disposed/i);
+
+    // Subsequent cdml() on same initialized session auto-clears & works cleanly
+    const m2 = cad.cdml(SAMPLE_CDMLC);
+    assert.equal(m2.status, 0, m2.diagnostic.raw);
+    assert.ok(Math.abs(m2.exports.probe('vol_c') - 6000) < 10);
+    const prevClearCount = cad.clearCount;
+    const m3 = cad.cdml(SAMPLE_XML);
+    assert.equal(m3.status, 0, m3.diagnostic.raw);
+    assert.equal(cad.clearCount, prevClearCount + 1, 'cdml() must clear prior active model automatically');
+    assert.ok(Math.abs(m3.exports.probe('vol') - 8000) < 10);
+  } finally {
+    cad.dispose();
+  }
+});

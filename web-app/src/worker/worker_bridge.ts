@@ -83,6 +83,7 @@ export class CadWorkerBridge {
   private pendingCdmlSectionViewsRequests = new Map<number, { resolve: (val: any[]) => void; reject: (err: any) => void }>();
   private pendingCdmlSectionVecRequests = new Map<number, { resolve: (val: string) => void; reject: (err: any) => void }>();
   private pendingCdmlSdfSliceRequests = new Map<number, { resolve: (val: Float32Array) => void; reject: (err: any) => void }>();
+  private pendingCdmlClearRequests = new Map<number, { resolve: (val: number) => void; reject: (err: any) => void }>();
   private nextRequestId = 1;
 
   constructor() {
@@ -108,6 +109,15 @@ export class CadWorkerBridge {
   private handleMessage(e: MessageEvent) {
     const data = e.data;
     if (!data || typeof data !== 'object') return;
+
+    if (data.type === 'CDML_CLEARED') {
+      const pending = this.pendingCdmlClearRequests.get(data.requestId);
+      if (pending) {
+        this.pendingCdmlClearRequests.delete(data.requestId);
+        pending.resolve(data.status ?? 0);
+      }
+      return;
+    }
 
     if (data.type === 'CDML_EVALUATED') {
       const pending = this.pendingCdmlEvalRequests.get(data.requestId);
@@ -656,6 +666,33 @@ export class CadWorkerBridge {
         ...request,
       };
       this.worker.postMessage(req);
+    });
+  }
+
+  public clearModel(): Promise<number> {
+    const requestId = this.nextRequestId++;
+    return new Promise((resolve, reject) => {
+      this.pendingCdmlClearRequests.set(requestId, { resolve, reject });
+      this.worker.postMessage({ type: 'CDML_CLEAR', requestId });
+    });
+  }
+
+  public reconfigureKernel(kernelConfig: Record<string, any>): Promise<{
+    status: number;
+    diagnostic: string;
+    mesh: any;
+    vars: Array<{ id: string; value: number; min?: number; max?: number; unit?: string; isPublic?: boolean }>;
+    probes: Record<string, number>;
+    exports: string[];
+  }> {
+    const requestId = this.nextRequestId++;
+    return new Promise((resolve, reject) => {
+      this.pendingCdmlEvalRequests.set(requestId, { resolve, reject });
+      this.worker.postMessage({
+        type: 'CDML_RECONFIGURE',
+        requestId,
+        kernelConfig,
+      });
     });
   }
 

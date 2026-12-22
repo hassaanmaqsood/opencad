@@ -81,6 +81,12 @@ export interface MeshCheckReport {
     signedVolume: number;
     bbox: [number, number, number, number, number, number];
 }
+export interface InstanceTemplateData {
+    positions: Float32Array;
+    normals: Float32Array;
+    indices: Uint32Array;
+    instances: Float32Array;
+}
 export interface TessellationData {
     positions: Float32Array;
     normals: Float32Array;
@@ -90,9 +96,28 @@ export interface TessellationData {
     bbox: [number, number, number, number, number, number];
     vertexCount: number;
     triangleCount: number;
+    solidId?: number;
+    instanceTemplates?: InstanceTemplateData[];
 }
 export interface ThreeMeshData extends TessellationData {
     transferables: ArrayBuffer[];
+}
+export interface OpenCadModelExports {
+    readonly three: ThreeMeshData;
+    toThreeData(): ThreeMeshData;
+    toTessellation(): TessellationData;
+    toStl(opts?: {
+        binary?: boolean;
+    }): Uint8Array | string;
+    toStep(): string;
+    toImage(opts?: ImageExportOptions): Uint8Array;
+    toVector(opts?: VectorExportOptions): Promise<string | Uint8Array>;
+    toSection(opts?: SectionQueryOptions): string | Uint8Array | SdfSliceGrid;
+    extractPartEdges(edgeMask?: number, viewDir?: [number, number, number]): Float32Array;
+    sectionViews(): any[];
+    check(): MeshCheckReport;
+    materials(): MaterialsReport;
+    probe(probeId: string): number;
 }
 export interface MaterialPropertyReport {
     id: string;
@@ -182,22 +207,34 @@ export declare function buildThreeGroup(THREE: any, data: TessellationData, opts
 }): any;
 /**
  * Stateful OpenCAD session holding a single cached WebAssembly instance.
- * Call `OpenCad.init(cfg)` once, then `cad.build(source, opts)` once per model,
- * and derive any combination of exports with ZERO re-evaluation.
+ * Canonical 4-stage lifecycle (View strictly separated from Data):
+ *   `OpenCad.initialize(cfg?)` -> `cad.cdml(source, opts?)` -> `exports(...)` -> `cad.clear()`
+ * Backward-compatible aliases `init` / `build` / `dispose` remain supported.
  */
 export declare class OpenCad {
     readonly memory: WebAssembly.Memory;
-    readonly exports: any;
+    readonly wasmExports: any;
     readonly shared: boolean;
     private readonly dwgConverter?;
     private _evalCount;
+    private _clearCount;
     private _disposed;
+    private _activeModel;
     private readonly enc;
     private readonly dec;
     private scratchCursor;
     private constructor();
     /** Number of times `cdml_eval_document` has been invoked on this WASM instance. */
     get evalCount(): number;
+    /** Number of times `clear()` has been invoked on this session. */
+    get clearCount(): number;
+    /** Active evaluated model handle, or null after `clear()` / before first `cdml()`. */
+    get activeModel(): OpenCadModel | null;
+    /** Zero-re-eval export accessors for the currently active model. */
+    get exports(): OpenCadModelExports;
+    /** Canonical Stage 1: Boot WASM once with optional runtime config (`shared: 'auto'`). */
+    static initialize(cfg?: OpenCadInitConfig): Promise<OpenCad>;
+    /** Backward-compatible alias for `OpenCad.initialize(cfg?)`. */
     static init(cfg?: OpenCadInitConfig): Promise<OpenCad>;
     /** Allocate/write temporary bytes inside WASM linear memory (prefers cad_shared_alloc, falls back to scratch). */
     writeBytes(bytes: Uint8Array): {
@@ -218,9 +255,17 @@ export declare class OpenCad {
     /** Upload an OCFD v1 voxel field directly into 0x1F0000 shared memory. */
     uploadField(desc: FieldUploadDescriptor): void;
     /**
-     * Build a CDML XML or CDML-C model ONCE in the cached WASM session.
+     * Canonical Stage 4: Explicitly free active solid/tessellation/export state in WASM
+     * and zero JS model references while keeping the initialized kernel session alive.
+     */
+    clear(): void;
+    /**
+     * Canonical Stage 2: Compile/evaluate CDML XML or CDML-C with optional `{ vars, imports, fields }`.
+     * Automatically invokes `clear()` first when a prior model is active so no stale geometry/memory leaks.
      * All subsequent exports on the returned `OpenCadModel` reuse the built solid with ZERO re-evaluation.
      */
+    cdml(source: string, opts?: BuildOptions): OpenCadModel;
+    /** Backward-compatible alias for `cad.cdml(source, opts?)`. */
     build(source: string, opts?: BuildOptions): OpenCadModel;
     dispose(): void;
 }
@@ -233,11 +278,16 @@ export declare class OpenCadModel {
     status: number;
     diagnostic: DiagnosticInfo;
     activeSolid: bigint;
+    readonly exports: OpenCadModelExports;
     private readonly dwgConverter?;
     private readonly enc;
     private readonly dec;
     private _disposed;
     constructor(session: OpenCad, status: number, diagnostic: DiagnosticInfo, activeSolid: bigint, dwgConverter?: DwgConverterHook);
+    /** @internal Invoked by `OpenCad.clear()` to invalidate stale model handles. */
+    _markCleared(): void;
+    /** Clear this model and reset active kernel geometry while keeping the session alive. */
+    clear(): void;
     private assertOk;
     /** Update a single parametric variable in-place without re-instantiating WASM or re-parsing XML. */
     setVar(id: string, value: number): number;
@@ -245,6 +295,10 @@ export declare class OpenCadModel {
     probe(probeId: string): number;
     /** Read parsed `<material>` property bags and kernel-computed `mass_g`. */
     materials(): MaterialsReport;
+    /** Extract 3D HLR part edge polylines for a given edgeMask & viewDir without re-eval. */
+    extractPartEdges(edgeMask?: number, viewDir?: [number, number, number]): Float32Array;
+    /** Read declared `<section-view>` presets from the evaluated CDML document. */
+    sectionViews(): any[];
     /** Extract flat tessellation buffers (`positions`, `normals`, `indices`, `faceIds`, `edgeVertices`, `bbox`) with zero re-eval. */
     toTessellation(): TessellationData;
     /** Return Three.js-ready TypedArrays + Transferables list for Worker postMessage. */

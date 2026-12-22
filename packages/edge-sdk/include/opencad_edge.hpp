@@ -5,8 +5,16 @@
 
 namespace oc {
 
-inline bool initWithConfig(const cad_kernel_config_t *cfg = nullptr) {
+inline bool initialize(const cad_kernel_config_t *cfg = nullptr) {
   return cad_kernel_init_with_config(cfg) == 0;
+}
+
+inline bool initWithConfig(const cad_kernel_config_t *cfg = nullptr) {
+  return initialize(cfg);
+}
+
+inline bool clear() {
+  return cad_kernel_clear() == 0;
 }
 
 inline cad_kernel_config_t effectiveConfig() {

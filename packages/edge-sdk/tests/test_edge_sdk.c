@@ -273,6 +273,28 @@ static void test_runtime_config_abi(void) {
   assert(eff.max_output_triangles == 2000000u);
   assert(eff.eval_fuel_limit == 500000u);
 
+  /* cad_kernel_clear & oc_session_clear preserve runtime config while resetting active buffers */
+  assert(cad_kernel_clear() == 0);
+  eff = cad_kernel_get_effective_config_struct();
+  assert(eff.eval_fuel_limit == 500000u);
+#if OC_ENABLE_SCENE && OC_ENABLE_MESH
+  {
+    oc_scene_t sc;
+    oc_solid_t sol;
+    oc_scene_init(&sc);
+    oc_solid_clear(&sol);
+    oc_scene_add_box(&sc, oc_v3(0.0f, 0.0f, 0.0f), oc_v3(10.0f, 10.0f, 10.0f), OC_OP_UNION);
+    assert(oc_scene_evaluate(&sc, &sol));
+    assert(sol.tri_count > 0);
+    assert(oc_session_clear(&sc, &sol) == 0);
+    assert(sc.node_count == 0);
+    assert(sol.tri_count == 0);
+    assert(cad_kernel_get_effective_config_struct().eval_fuel_limit == 500000u);
+  }
+#else
+  assert(oc_session_clear(NULL, NULL) == 0);
+#endif
+
   /* Bad ABI version rejected cleanly */
   cfg.abi_version = 999u;
   assert(cad_kernel_init_with_config(&cfg) != 0);

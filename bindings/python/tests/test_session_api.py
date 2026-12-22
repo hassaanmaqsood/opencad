@@ -107,6 +107,36 @@ class TestOpenCadStatefulSession(unittest.TestCase):
             self.assertAlmostEqual(c_model.check()["signedVolume"], 8000.0, delta=10.0)
             self.assertEqual(session.eval_count, 2)
 
+    def test_canonical_initialize_cdml_exports_clear_lifecycle(self):
+        with cad.OpenCad.initialize(config={"eval_fuel_limit": 42000000}) as session:
+            self.assertEqual(session.effective_config()["eval_fuel_limit"], 42000000)
+            self.assertIsNone(session.active_model)
+
+            m1 = session.cdml(SAMPLE_XML)
+            self.assertEqual(m1.status, 0, m1.diagnostic)
+            self.assertAlmostEqual(m1.exports.probe("vol"), 8000.0, delta=10.0)
+            self.assertIn("MANIFOLD_SOLID_BREP", session.exports.to_step())
+            self.assertEqual(session.eval_count, 1)
+
+            session.clear()
+            self.assertIsNone(session.active_model)
+            self.assertEqual(int(session._exports["cdml_get_active_solid"](session._store)), 0)
+            self.assertEqual(int(session._exports["get_positions_len"](session._store)), 0)
+            self.assertEqual(session.effective_config()["eval_fuel_limit"], 42000000)
+            with self.assertRaises(RuntimeError):
+                _ = session.exports
+            with self.assertRaises(RuntimeError):
+                m1.to_step()
+
+            # Consecutive cdml() calls auto-clear prior active model cleanly
+            m2 = session.cdml(SAMPLE_CDMLC)
+            self.assertEqual(m2.status, 0, m2.diagnostic)
+            prev_clears = session.clear_count
+            m3 = session.cdml(SAMPLE_XML)
+            self.assertEqual(m3.status, 0, m3.diagnostic)
+            self.assertEqual(session.clear_count, prev_clears + 1)
+            self.assertAlmostEqual(m3.exports.probe("vol"), 8000.0, delta=10.0)
+
 
 if __name__ == "__main__":
     unittest.main()

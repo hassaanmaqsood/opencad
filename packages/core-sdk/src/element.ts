@@ -4,7 +4,7 @@
  * CDML v1.0 URL Sourcing, Declarative HTML data-* Attributes & lil-gui Controller.
  */
 
-import { loadKernelWasm } from './loader.js';
+import { OpenCad, type OpenCadModel, type ThreeMeshData } from './session.js';
 
 const BaseElement =
   typeof HTMLElement !== 'undefined' ? HTMLElement : (class {} as unknown as typeof HTMLElement);
@@ -21,8 +21,8 @@ export class OpenCadViewerElement extends BaseElement {
   private canvas: HTMLCanvasElement | null = null;
   private animId: number | null = null;
   private currentXml: string = '';
-  private wasmMemory: WebAssembly.Memory | null = null;
-  private wasmApi: any = null;
+  private session: OpenCad | null = null;
+  private activeModel: OpenCadModel | null = null;
   private lilController: any = null;
 
   static get observedAttributes() {
@@ -49,6 +49,12 @@ export class OpenCadViewerElement extends BaseElement {
     if (this.lilController) {
       try { this.lilController.destroy(); } catch {}
       this.lilController = null;
+    }
+    if (this.session) {
+      this.session.clear();
+      this.session.dispose();
+      this.session = null;
+      this.activeModel = null;
     }
   }
 
@@ -83,7 +89,6 @@ export class OpenCadViewerElement extends BaseElement {
   }
 
   private getPreattachedMemory(): WebAssembly.Memory | null {
-    if (this.wasmMemory) return this.wasmMemory;
     const globalAny = globalThis as any;
     if (globalAny.__opencadSharedMemory) return globalAny.__opencadSharedMemory;
     if (globalAny.__openCadSharedMemory) return globalAny.__openCadSharedMemory;
@@ -91,29 +96,18 @@ export class OpenCadViewerElement extends BaseElement {
     return null;
   }
 
-  private async getSharedMemory(): Promise<WebAssembly.Memory> {
-    const mem = this.getPreattachedMemory();
-    if (mem) return mem;
-    await this.ensureWasmApi();
-    if (!this.wasmMemory) throw new Error('OpenCAD WebAssembly memory not initialized');
-    return this.wasmMemory;
-  }
-
-  private async ensureWasmApi(): Promise<any> {
-    if (this.wasmApi) return this.wasmApi;
+  private async ensureSession(): Promise<OpenCad> {
+    if (this.session) return this.session;
     const preattached = this.getPreattachedMemory();
-    const bundle = await loadKernelWasm({
-      source: '/cad_kernel.wasm',
-      singleSource: '/cad_kernel_single.wasm',
-      shared: preattached ? undefined : 'auto',
-      memory: preattached ?? undefined,
+    this.session = await OpenCad.initialize({
+      wasm: {
+        source: '/cad_kernel.wasm',
+        singleSource: '/cad_kernel_single.wasm',
+        shared: preattached ? undefined : 'auto',
+        memory: preattached ?? undefined,
+      },
     });
-    this.wasmMemory = bundle.memory ?? (bundle.exports as any).memory ?? preattached;
-    this.wasmApi = bundle.exports;
-    if (typeof this.wasmApi.kernel_init === 'function') {
-      this.wasmApi.kernel_init();
-    }
-    return this.wasmApi;
+    return this.session;
   }
 
   private async resolveCdmlContent(): Promise<{ xml: string; imports: Record<string, string> }> {
@@ -159,38 +153,19 @@ export class OpenCadViewerElement extends BaseElement {
     if (!xml) return;
     this.currentXml = xml;
 
-    const api = await this.ensureWasmApi();
-    const memory = await this.getSharedMemory();
+    const session = await this.ensureSession();
+    // Canonical workflow: clear -> cdml -> exports.toThreeData()
+    session.clear();
+    let model = session.cdml(xml, { imports });
 
-    let scratchCursor = 0x300000;
-    function writeString(str: string) {
-      const bytes = new TextEncoder().encode(str);
-      scratchCursor = (scratchCursor + 15) & ~15;
-      const ptr = scratchCursor;
-      new Uint8Array(memory.buffer).set(bytes, ptr);
-      scratchCursor += bytes.length + 16;
-      return { ptr, len: bytes.length };
-    }
-
-    // Register imports
-    for (const [path, content] of Object.entries(imports)) {
-      const p = writeString(path);
-      const c = writeString(content);
-      api.cdml_register_import(p.ptr, p.len, c.ptr, c.len);
-    }
-
-    // Evaluate CDML
-    const docStr = writeString(xml);
-    const status = api.cdml_eval_document(docStr.ptr, docStr.len);
-
-    if (status === 0) {
+    if (model.status === 0) {
       const runCanary = this.getAttribute('data-canary-ext') === 'true';
       if (runCanary) {
         try {
           const cResp = await fetch('/ext_field_canary.wasm');
           const cBytes = await cResp.arrayBuffer();
           const { instance: cInst } = await WebAssembly.instantiate(cBytes, {
-            env: { memory },
+            env: { memory: session.memory },
             opencad: {
               field_alloc: () => 0,
               field_eval_scalar: () => 0.0,
@@ -199,30 +174,25 @@ export class OpenCadViewerElement extends BaseElement {
             },
           });
           (cInst.exports as any).extension_tick(16.0);
-          api.cdml_eval_document(docStr.ptr, docStr.len);
+          model = session.cdml(xml, { imports });
         } catch (e) {
           console.warn('Canary run error:', e);
         }
       }
 
-      await this.renderMeshFromMemory(memory);
-      this.updateGui();
+      if (model.status === 0) {
+        this.activeModel = model;
+        const threeData = model.exports.toThreeData();
+        await this.renderThreeData(threeData);
+        this.updateGui();
+      }
     }
   }
 
-  private async renderMeshFromMemory(memory: WebAssembly.Memory) {
-    const ctrl = new DataView(memory.buffer, 0x0F0000, 64);
-    const vertexCount = ctrl.getUint32(0x04, true);
-    const triangleCount = ctrl.getUint32(0x08, true);
-    const posOffset = ctrl.getUint32(0x0C, true);
-    const nrmOffset = ctrl.getUint32(0x10, true);
-    const idxOffset = ctrl.getUint32(0x14, true);
+  private async renderThreeData(data: ThreeMeshData) {
+    if (data.vertexCount === 0 || data.triangleCount === 0) return;
 
-    if (vertexCount === 0 || triangleCount === 0) return;
-
-    const positions = new Float32Array(memory.buffer, posOffset, vertexCount * 3).slice();
-    const normals = new Float32Array(memory.buffer, nrmOffset, vertexCount * 3).slice();
-    const indices = new Uint32Array(memory.buffer, idxOffset, triangleCount * 3).slice();
+    const { positions, normals, indices } = data;
 
     const globalAny = globalThis as any;
     const THREE = globalAny.THREE ?? (await (Function('return import("three")')() as Promise<any>).catch(() => null));
@@ -342,21 +312,16 @@ export class OpenCadViewerElement extends BaseElement {
       }
     }
 
-    // Read live probes from WASM
+    // Read live probes strictly through the SDK exports accessor
     const probeValues: Record<string, number> = {};
-    const probeMem = this.wasmMemory ?? this.getPreattachedMemory();
-    if (this.wasmApi && probeMem) {
+    if (this.activeModel && this.activeModel.status === 0) {
       const probeMatches = this.currentXml.matchAll(/<probe\s+[^>]*id="([^"]+)"/g);
       for (const m of probeMatches) {
         const pid = m[1];
-        const bytes = new TextEncoder().encode(pid);
-        const ptr = 0x360000;
-        new Uint8Array(probeMem.buffer).set(bytes, ptr);
-        const outPtr = 0x361000;
-        const res = this.wasmApi.cdml_get_probe_value(ptr, bytes.length, outPtr);
-        if (res === 0) {
-          const val = new Float64Array(probeMem.buffer, outPtr, 1)[0];
-          probeValues[pid] = val;
+        try {
+          probeValues[pid] = this.activeModel.exports.probe(pid);
+        } catch {
+          // probe not evaluated
         }
       }
     }
@@ -373,14 +338,10 @@ export class OpenCadViewerElement extends BaseElement {
         params,
         probeValues,
         onParamChange: async (key: string, val: number) => {
-          if (this.wasmApi) {
-            const memory = await this.getSharedMemory();
-            const bytes = new TextEncoder().encode(key);
-            const ptr = 0x360000;
-            new Uint8Array(memory.buffer).set(bytes, ptr);
-            const res = this.wasmApi.cdml_set_var(ptr, bytes.length, val);
-            if (res === 0) {
-              await this.renderMeshFromMemory(memory);
+          if (this.activeModel) {
+            const st = this.activeModel.setVar(key, val);
+            if (st === 0) {
+              await this.renderThreeData(this.activeModel.exports.toThreeData());
             }
           }
         },

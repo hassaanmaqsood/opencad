@@ -29,6 +29,13 @@ import { exportStl } from './stl_io';
 import { solveAssemblyClient } from './assembly_solver';
 import { getAssetUrl } from '../utils/assets';
 import { OPENCAD_CONFIG } from '../config/opencadConfig';
+import {
+  OpenCad,
+  type OpenCadModel,
+  type KernelRuntimeConfig,
+  type ThreeMeshData,
+  type SdfSliceGrid,
+} from '../../../packages/core-sdk/src/session';
 
 interface WasmExports {
   memory: WebAssembly.Memory;
@@ -188,7 +195,13 @@ self.addEventListener('unhandledrejection', (e: PromiseRejectionEvent) => {
 let canaryInstance: WebAssembly.Instance | null = null;
 let configuredWasmUrl: string | null = null;
 let configuredCanaryUrl: string | null = null;
-let kernelInitPromise: Promise<boolean> | null = null;
+let sdkSession: OpenCad | null = null;
+let sdkModel: OpenCadModel | null = null;
+let sdkInitPromise: Promise<OpenCad | null> | null = null;
+let activeKernelConfig: KernelRuntimeConfig | undefined = undefined;
+let lastEvaluatedXml: string = '';
+let lastEvaluatedImports: Record<string, string> | undefined = undefined;
+let lastRunCanary: boolean = false;
 
 function getCandidateWasmUrls(filename: string): string[] {
   const list: string[] = [];
@@ -217,7 +230,7 @@ function withWasmCacheKey(url: string): string {
   return `${url}${sep}pages=${OPENCAD_CONFIG.wasm.maxMemoryPages}`;
 }
 
-async function ensureCanary(): Promise<WebAssembly.Instance | null> {
+async function ensureCanary(mem: WebAssembly.Memory): Promise<WebAssembly.Instance | null> {
   if (canaryInstance) return canaryInstance;
   const candidates = getCandidateWasmUrls('ext_field_canary.wasm');
   for (const url of candidates) {
@@ -227,7 +240,7 @@ async function ensureCanary(): Promise<WebAssembly.Instance | null> {
         const buf = await resp.arrayBuffer();
         const mod = await WebAssembly.compile(buf);
         canaryInstance = await WebAssembly.instantiate(mod, {
-          env: { memory: sharedWasmMemory },
+          env: { memory: mem },
           opencad: {
             field_alloc: () => 0,
             field_eval_scalar: () => 0.0,
@@ -237,7 +250,7 @@ async function ensureCanary(): Promise<WebAssembly.Instance | null> {
         });
         return canaryInstance;
       }
-    } catch (err) {
+    } catch {
       // Try next candidate
     }
   }
@@ -245,44 +258,55 @@ async function ensureCanary(): Promise<WebAssembly.Instance | null> {
   return null;
 }
 
-async function ensureKernelWasm(): Promise<boolean> {
-  if (wasmExports && (wasmExports as any).cdml_eval_document) return true;
-  if (kernelInitPromise) return kernelInitPromise;
+/**
+ * Canonical Stage 1 (`OpenCad.initialize`): Boot the unified JS SDK session once
+ * using the worker's single shared WebAssembly.Memory (Gate 4 invariant preserved).
+ */
+async function ensureSdkSession(kernelCfg?: KernelRuntimeConfig, forceReinit = false): Promise<OpenCad | null> {
+  if (forceReinit) {
+    if (sdkSession) {
+      sdkSession.clear();
+      sdkSession.dispose();
+      sdkSession = null;
+      sdkModel = null;
+    }
+    sdkInitPromise = null;
+    activeKernelConfig = kernelCfg;
+  }
+  if (sdkSession) return sdkSession;
+  if (sdkInitPromise) return sdkInitPromise;
 
-  kernelInitPromise = (async () => {
-    const candidates = getCandidateWasmUrls('cad_kernel.wasm');
+  sdkInitPromise = (async () => {
+    const isShared = typeof SharedArrayBuffer === 'function' && sharedWasmMemory.buffer instanceof SharedArrayBuffer;
+    const filename = isShared ? 'cad_kernel.wasm' : 'cad_kernel_single.wasm';
+    const candidates = getCandidateWasmUrls(filename);
     for (const url of candidates) {
       try {
         const resp = await fetch(withWasmCacheKey(url), { cache: 'no-cache' });
-        if (resp.ok) {
-          const buf = await resp.arrayBuffer();
-          const ok = await initWasm(buf);
-          if (ok) return true;
-        }
+        if (!resp.ok) continue;
+        const buf = new Uint8Array(await resp.arrayBuffer());
+        const session = await OpenCad.initialize({
+          wasm: {
+            source: buf,
+            singleSource: buf,
+            memory: sharedWasmMemory,
+          },
+          kernel: activeKernelConfig,
+        });
+        sdkSession = session;
+        wasmExports = session.wasmExports as WasmExports;
+        return session;
       } catch (err) {
-        // Try next candidate URL
+        console.warn(`[cad.worker] OpenCad.initialize candidate failed (${url}):`, err);
       }
     }
-    console.error('Failed to load cad_kernel.wasm across all candidates:', candidates);
-    return false;
+    console.error(`Failed to initialize OpenCad SDK from ${filename} across candidates:`, candidates);
+    return null;
   })();
 
-  const res = await kernelInitPromise;
-  if (!res) kernelInitPromise = null;
+  const res = await sdkInitPromise;
+  if (!res) sdkInitPromise = null;
   return res;
-}
-
-let scratchCursor = 0x300000;
-function writeWasmString(str: string): { ptr: number; len: number } {
-  const bytes = new TextEncoder().encode(str);
-  scratchCursor = (scratchCursor + 15) & ~15;
-  if (scratchCursor + bytes.length + 32 > 0x3F0000) {
-    scratchCursor = 0x300000;
-  }
-  const ptr = scratchCursor;
-  new Uint8Array(sharedWasmMemory.buffer).set(bytes, ptr);
-  scratchCursor += bytes.length + 16;
-  return { ptr, len: bytes.length };
 }
 
 function parseVarsFromXml(xml: string) {
@@ -349,100 +373,43 @@ function parseExportsFromXml(xml: string): string[] {
   return exports;
 }
 
-function readInstancePackFromWasm() {
-  if (!wasmExports) return null;
-  const getCnt = (wasmExports as any).get_instance_pack_template_count;
-  const getHdrPtr = (wasmExports as any).get_instance_pack_header_ptr;
-  const getTotalTris = (wasmExports as any).get_instance_pack_total_tris;
-  const getTotalVerts = (wasmExports as any).get_instance_pack_total_verts;
-  const getBboxPtr = (wasmExports as any).get_instance_pack_bbox_ptr;
-  if (!getCnt || !getHdrPtr) return null;
-
-  const tplCount = getCnt() >>> 0;
-  if (tplCount === 0) return null;
-  const hdrPtr = getHdrPtr() >>> 0;
-  if (!hdrPtr) return null;
-
-  const hdr = new Uint32Array(sharedWasmMemory.buffer, hdrPtr, tplCount * 8);
-  const templates: Array<{
+type StudioMeshSnapshot = {
+  solidId: number;
+  vertexCount: number;
+  triangleCount: number;
+  positions: Float32Array;
+  normals: Float32Array;
+  indices: Uint32Array;
+  edgeVertices: Float32Array;
+  instanceTemplates?: Array<{
     positions: Float32Array;
     normals: Float32Array;
     indices: Uint32Array;
     instances: Float32Array;
-  }> = [];
+  }>;
+  bbox?: Float64Array;
+};
 
-  for (let i = 0; i < tplCount; i++) {
-    const base = i * 8;
-    const posPtr = hdr[base + 0] >>> 0;
-    const posLen = hdr[base + 1] >>> 0;
-    const nrmPtr = hdr[base + 2] >>> 0;
-    const nrmLen = hdr[base + 3] >>> 0;
-    const idxPtr = hdr[base + 4] >>> 0;
-    const idxLen = hdr[base + 5] >>> 0;
-    const instPtr = hdr[base + 6] >>> 0;
-    const instCnt = hdr[base + 7] >>> 0;
-    if (!posPtr || !posLen || !nrmPtr || !idxPtr || !idxLen || !instPtr || !instCnt) continue;
-    templates.push({
-      positions: new Float32Array(sharedWasmMemory.buffer, posPtr, posLen).slice(),
-      normals: new Float32Array(sharedWasmMemory.buffer, nrmPtr, nrmLen).slice(),
-      indices: new Uint32Array(sharedWasmMemory.buffer, idxPtr, idxLen).slice(),
-      instances: new Float32Array(sharedWasmMemory.buffer, instPtr, instCnt * 4).slice(),
-    });
-  }
-  if (templates.length === 0) return null;
-
-  const bboxPtr = getBboxPtr ? (getBboxPtr() >>> 0) : 0;
-  const bbox = bboxPtr ? new Float64Array(sharedWasmMemory.buffer, bboxPtr, 6).slice() : new Float64Array(6);
-  const totalTris = getTotalTris ? (getTotalTris() >>> 0) : 0;
-  const totalVerts = getTotalVerts ? (getTotalVerts() >>> 0) : 0;
-  return { templates, bbox, totalTris, totalVerts };
-}
-
-function readTessellationFromSharedMemory() {
-  const ctrlView = new DataView(sharedWasmMemory.buffer, 0x0F0000, 128);
-  const solidId = ctrlView.getUint32(0x00, true);
-  const baseVertexCount = ctrlView.getUint32(0x04, true);
-  const baseTriangleCount = ctrlView.getUint32(0x08, true);
-  const posOffset = ctrlView.getUint32(0x0C, true);
-  const nrmOffset = ctrlView.getUint32(0x10, true);
-  const idxOffset = ctrlView.getUint32(0x14, true);
-  const genCounter = ctrlView.getUint32(0x1C, true);
-
-  const pack = readInstancePackFromWasm();
-  if (baseTriangleCount === 0 && !pack) {
+function toStudioMeshSnapshot(three: ThreeMeshData): StudioMeshSnapshot | null {
+  if (three.triangleCount === 0 && (!three.instanceTemplates || three.instanceTemplates.length === 0)) {
     return null;
   }
-
-  const positions = baseVertexCount > 0 && baseTriangleCount > 0
-    ? new Float32Array(sharedWasmMemory.buffer, posOffset, baseVertexCount * 3).slice()
-    : new Float32Array(0);
-  const normals = baseVertexCount > 0 && baseTriangleCount > 0
-    ? new Float32Array(sharedWasmMemory.buffer, nrmOffset, baseVertexCount * 3).slice()
-    : new Float32Array(0);
-  const indices = baseVertexCount > 0 && baseTriangleCount > 0
-    ? new Uint32Array(sharedWasmMemory.buffer, idxOffset, baseTriangleCount * 3).slice()
-    : new Uint32Array(0);
-
-  // True CAD feature edges are generated client-side via EdgesGeometry with 38-deg dihedral threshold
-  const edgeVertices = new Float32Array(0);
-
   return {
-    solidId,
-    vertexCount: baseVertexCount + (pack?.totalVerts ?? 0),
-    triangleCount: baseTriangleCount + (pack?.totalTris ?? 0),
-    positions,
-    normals,
-    indices,
-    edgeVertices,
-    genCounter,
-    instanceTemplates: pack?.templates,
-    bbox: pack?.bbox,
+    solidId: three.solidId ?? 0,
+    vertexCount: three.vertexCount,
+    triangleCount: three.triangleCount,
+    positions: three.positions,
+    normals: three.normals,
+    indices: three.indices,
+    edgeVertices: three.edgeVertices,
+    instanceTemplates: three.instanceTemplates,
+    bbox: three.bbox ? new Float64Array(three.bbox) : undefined,
   };
 }
 
-let cachedInstanceMeshForStl: ReturnType<typeof readTessellationFromSharedMemory> | null = null;
+let cachedInstanceMeshForStl: StudioMeshSnapshot | null = null;
 
-function buildBinaryStlFromCdmlMesh(mesh: NonNullable<ReturnType<typeof readTessellationFromSharedMemory>>): Uint8Array<ArrayBuffer> {
+function buildBinaryStlFromCdmlMesh(mesh: StudioMeshSnapshot): Uint8Array<ArrayBuffer> {
   let totalTris = mesh.indices.length / 3;
   if (mesh.instanceTemplates) {
     for (const tpl of mesh.instanceTemplates) {
@@ -630,10 +597,46 @@ self.onmessage = async (e: MessageEvent) => {
     if (data.type === 'INIT_CONFIG') {
       if (data.wasmUrl) configuredWasmUrl = data.wasmUrl;
       if (data.canaryUrl) configuredCanaryUrl = data.canaryUrl;
-      // Eagerly initialize WASM in background so user can write code immediately
-      ensureKernelWasm().catch(err => console.warn('Background WASM initialization warning:', err));
+      const forceReinit = Boolean(data.kernelConfig);
+      ensureSdkSession(data.kernelConfig as KernelRuntimeConfig | undefined, forceReinit).catch(err =>
+        console.warn('Background OpenCad.initialize warning:', err)
+      );
       return;
     }
+
+  if (data.type === 'CDML_CLEAR') {
+    const reqId = data.requestId ?? 0;
+    if (sdkSession) {
+      sdkSession.clear();
+    }
+    sdkModel = null;
+    cachedInstanceMeshForStl = null;
+    self.postMessage({ type: 'CDML_CLEARED', requestId: reqId, status: 0 });
+    return;
+  }
+
+  if (data.type === 'CDML_RECONFIGURE') {
+    const reqId = data.requestId ?? 0;
+    try {
+      const session = await ensureSdkSession(data.kernelConfig as KernelRuntimeConfig | undefined, true);
+      if (!session) {
+        self.postMessage({ type: 'CDML_EVALUATED', requestId: reqId, status: -1, diagnostic: 'OpenCad.initialize failed', mesh: null, vars: [], probes: {}, exports: [] });
+        return;
+      }
+      if (!lastEvaluatedXml) {
+        self.postMessage({ type: 'CDML_EVALUATED', requestId: reqId, status: 0, diagnostic: '', mesh: null, vars: [], probes: {}, exports: [] });
+        return;
+      }
+      data.type = 'CDML_EVAL';
+      data.xml = lastEvaluatedXml;
+      data.imports = lastEvaluatedImports;
+      data.runCanary = lastRunCanary;
+      // fall through into canonical CDML_EVAL pipeline below
+    } catch (err: any) {
+      self.postMessage({ type: 'CDML_EVALUATED', requestId: reqId, status: -1, diagnostic: String(err?.message || err), mesh: null, vars: [], probes: {}, exports: [] });
+      return;
+    }
+  }
 
   if (data.type === 'LOAD_WASM' && data.wasmBinary instanceof ArrayBuffer) {
     const success = await initWasm(data.wasmBinary);
@@ -642,11 +645,13 @@ self.onmessage = async (e: MessageEvent) => {
   }
 
   if (data.type === 'CDML_EVAL') {
-    scratchCursor = 0x300000;
     const reqId = data.requestId ?? 0;
+    lastEvaluatedXml = data.xml;
+    lastEvaluatedImports = data.imports;
+    lastRunCanary = Boolean(data.runCanary);
     try {
-      const ok = await ensureKernelWasm();
-      if (!ok) {
+      const session = await ensureSdkSession();
+      if (!session) {
         const isShared = typeof SharedArrayBuffer !== 'undefined' && sharedWasmMemory.buffer instanceof SharedArrayBuffer;
         const diagnostic = isShared
           ? 'Kernel WASM failed to initialize'
@@ -664,41 +669,24 @@ self.onmessage = async (e: MessageEvent) => {
         return;
       }
 
-      // Register imports
-      if (data.imports) {
-        for (const [path, content] of Object.entries(data.imports as Record<string, string>)) {
-          const p = writeWasmString(path);
-          const c = writeWasmString(content);
-          (wasmExports as any).cdml_register_import(p.ptr, p.len, c.ptr, c.len);
-        }
-      }
+      // Canonical 4-stage SDK pipeline: clear() -> cdml() -> exports.toThreeData()
+      session.clear();
+      sdkModel = null;
+      let model = session.cdml(data.xml, { imports: data.imports });
 
-      // Evaluate
-      const docStr = writeWasmString(data.xml);
-      const status = (wasmExports as any).cdml_eval_document(docStr.ptr, docStr.len);
-
-      const readScratchDiagnostic = (): string => {
-        const diagPtr = (wasmExports as any).get_string_ptr?.();
-        const diagLen = (wasmExports as any).get_string_len?.() ?? 0;
-        if (diagPtr && diagLen > 0 && diagLen < 16384) {
-          const raw = new TextDecoder().decode(new Uint8Array(sharedWasmMemory.buffer, diagPtr, diagLen).slice());
-          if (raw.trim().startsWith('{')) return raw;
-        }
-        return '';
-      };
-
-      if (status !== 0) {
-        const diag = readScratchDiagnostic() || `CDML Error 0x${status.toString(16)}`;
-        const isUserErr = status >= 0x0100 && status <= 0x0502;
+      if (model.status !== 0) {
+        const diag = model.diagnostic.raw || model.diagnostic.message || `CDML Error 0x${model.status.toString(16)}`;
+        const isUserErr = model.status >= 0x0100 && model.status <= 0x0502;
         console.warn(
           isUserErr
-            ? `[OpenCAD — User CDML Model Error 0x${status.toString(16)}] ${diag}`
-            : `[OpenCAD — CAD Kernel Error 0x${status.toString(16)}] ${diag}`
+            ? `[OpenCAD — User CDML Model Error 0x${model.status.toString(16)}] ${diag}`
+            : `[OpenCAD — CAD Kernel Error 0x${model.status.toString(16)}] ${diag}`
         );
+        // Fault tolerance: return mesh: null so the Three.js viewport preserves the previous valid buffer
         self.postMessage({
           type: 'CDML_EVALUATED',
           requestId: reqId,
-          status,
+          status: model.status,
           diagnostic: diag,
           mesh: null,
           vars: [],
@@ -709,20 +697,21 @@ self.onmessage = async (e: MessageEvent) => {
       }
 
       if (data.runCanary) {
-        const canary = await ensureCanary();
+        const canary = await ensureCanary(session.memory);
         if (canary && typeof (canary.exports as any).extension_tick === 'function') {
           (canary.exports as any).extension_tick(16.0);
-          // Re-evaluate to let infill absorb field changes
-          (wasmExports as any).cdml_eval_document(docStr.ptr, docStr.len);
+          model = session.cdml(data.xml, { imports: data.imports });
         }
       }
 
-      const noticeDiag = readScratchDiagnostic();
+      sdkModel = model;
+      const noticeDiag = model.diagnostic.raw || '';
       if (noticeDiag && noticeDiag.includes('Notice')) {
         console.info(`[OpenCAD — User CDML Model Notice] ${noticeDiag}`);
       }
 
-      const mesh = readTessellationFromSharedMemory();
+      const threeData = model.exports.toThreeData();
+      const mesh = toStudioMeshSnapshot(threeData);
       if (mesh && mesh.instanceTemplates && mesh.instanceTemplates.length > 0) {
         cachedInstanceMeshForStl = {
           ...mesh,
@@ -741,30 +730,12 @@ self.onmessage = async (e: MessageEvent) => {
       } else {
         cachedInstanceMeshForStl = null;
       }
+
       if (mesh && (!mesh.instanceTemplates || mesh.instanceTemplates.length === 0) && mesh.indices.length >= 3 && mesh.triangleCount <= 150000) {
-        const edgeCounts = new Map<string, number>();
-        const pos = mesh.positions;
-        const vKey = (vi: number) =>
-          `${Math.round(pos[vi * 3] * 1e4)},${Math.round(pos[vi * 3 + 1] * 1e4)},${Math.round(pos[vi * 3 + 2] * 1e4)}`;
-        const addEdge = (u: string, v: string) => {
-          const k = u < v ? `${u}|${v}` : `${v}|${u}`;
-          edgeCounts.set(k, (edgeCounts.get(k) || 0) + 1);
-        };
-        for (let i = 0; i < mesh.indices.length; i += 3) {
-          const a = vKey(mesh.indices[i]);
-          const b = vKey(mesh.indices[i + 1]);
-          const c = vKey(mesh.indices[i + 2]);
-          addEdge(a, b);
-          addEdge(b, c);
-          addEdge(c, a);
-        }
-        let openBoundaryEdges = 0;
-        for (const cnt of edgeCounts.values()) {
-          if (cnt === 1) openBoundaryEdges++;
-        }
-        if (openBoundaryEdges > 0) {
+        const chk = model.exports.check();
+        if (chk.openE > 0) {
           console.error(
-            `[OpenCAD — CAD Kernel Topology Warning] Mesh has ${openBoundaryEdges} open boundary edges (V=${mesh.vertexCount}, T=${mesh.triangleCount}).`
+            `[OpenCAD — CAD Kernel Topology Warning] Mesh has ${chk.openE} open boundary edges (V=${mesh.vertexCount}, T=${mesh.triangleCount}).`
           );
         } else {
           console.info(
@@ -779,17 +750,14 @@ self.onmessage = async (e: MessageEvent) => {
       const probes: Record<string, number> = {};
 
       for (const pid of probeIds) {
-        const pStr = writeWasmString(pid);
-        scratchCursor = (scratchCursor + 15) & ~15;
-        const outPtr = scratchCursor;
-        scratchCursor += 16;
-        const pRes = (wasmExports as any).cdml_get_probe_value(pStr.ptr, pStr.len, outPtr);
-        if (pRes === 0) {
-          probes[pid] = new Float64Array(sharedWasmMemory.buffer, outPtr, 1)[0];
+        try {
+          probes[pid] = model.exports.probe(pid);
+        } catch {
+          // probe not evaluated
         }
       }
 
-      const exports = parseExportsFromXml(data.xml);
+      const exportsList = parseExportsFromXml(data.xml);
 
       if (mesh) {
         const transferList: Transferable[] = [
@@ -826,7 +794,7 @@ self.onmessage = async (e: MessageEvent) => {
           },
           vars,
           probes,
-          exports,
+          exports: exportsList,
         }, transferList);
       } else {
         self.postMessage({
@@ -837,7 +805,7 @@ self.onmessage = async (e: MessageEvent) => {
           mesh: null,
           vars,
           probes,
-          exports,
+          exports: exportsList,
         });
       }
     } catch (err: any) {
@@ -858,33 +826,22 @@ self.onmessage = async (e: MessageEvent) => {
 
   if (data.type === 'CDML_SET_VAR') {
     const reqId = data.requestId ?? 0;
-    const ok = await ensureKernelWasm();
-    if (!ok || !wasmExports) {
+    const session = await ensureSdkSession();
+    if (!session || !sdkModel) {
       self.postMessage({
         type: 'CDML_VAR_UPDATED',
         requestId: reqId,
         status: -1,
-        diagnostic: 'Kernel WASM not initialized',
+        diagnostic: 'No active OpenCad model — call cdml() first',
         mesh: null,
         probes: {},
       });
       return;
     }
-    const varStr = writeWasmString(data.varId);
-    const status = (wasmExports as any).cdml_set_var(varStr.ptr, varStr.len, data.value);
-
-    const readVarDiagnostic = (): string => {
-      const diagPtr = (wasmExports as any).get_string_ptr?.();
-      const diagLen = (wasmExports as any).get_string_len?.() ?? 0;
-      if (diagPtr && diagLen > 0 && diagLen < 16384) {
-        const raw = new TextDecoder().decode(new Uint8Array(sharedWasmMemory.buffer, diagPtr, diagLen).slice());
-        if (raw.trim().startsWith('{')) return raw;
-      }
-      return '';
-    };
+    const status = sdkModel.setVar(data.varId, data.value);
 
     if (status !== 0) {
-      const diag = readVarDiagnostic() || `CDML Error 0x${status.toString(16)}`;
+      const diag = sdkModel.diagnostic.raw || sdkModel.diagnostic.message || `CDML Error 0x${status.toString(16)}`;
       const isUserErr = status >= 0x0100 && status <= 0x0502;
       console.warn(
         isUserErr
@@ -902,12 +859,13 @@ self.onmessage = async (e: MessageEvent) => {
       return;
     }
 
-    const varNotice = readVarDiagnostic();
+    const varNotice = sdkModel.diagnostic.raw || '';
     if (varNotice && varNotice.includes('Notice')) {
       console.info(`[OpenCAD — User CDML Parameter Notice (${data.varId}=${data.value})] ${varNotice}`);
     }
 
-    const mesh = readTessellationFromSharedMemory();
+    const threeData = sdkModel.exports.toThreeData();
+    const mesh = toStudioMeshSnapshot(threeData);
     if (mesh && mesh.instanceTemplates && mesh.instanceTemplates.length > 0) {
       cachedInstanceMeshForStl = {
         ...mesh,
@@ -931,13 +889,10 @@ self.onmessage = async (e: MessageEvent) => {
     const probes: Record<string, number> = {};
 
     for (const pid of probeIds) {
-      const pStr = writeWasmString(pid);
-      scratchCursor = (scratchCursor + 15) & ~15;
-      const outPtr = scratchCursor;
-      scratchCursor += 16;
-      const pRes = (wasmExports as any).cdml_get_probe_value(pStr.ptr, pStr.len, outPtr);
-      if (pRes === 0) {
-        probes[pid] = new Float64Array(sharedWasmMemory.buffer, outPtr, 1)[0];
+      try {
+        probes[pid] = sdkModel.exports.probe(pid);
+      } catch {
+        // probe not evaluated
       }
     }
 
@@ -991,48 +946,21 @@ self.onmessage = async (e: MessageEvent) => {
 
   if (data.type === 'CDML_EXPORT_STEP') {
     const reqId = data.requestId ?? 0;
-    const ok = await ensureKernelWasm();
-    if (!ok || !wasmExports) {
-      self.postMessage({ type: 'CDML_STEP_EXPORTED', requestId: reqId, stepStr: '' });
-      return;
-    }
-    let stepLen = ((wasmExports as any).get_step_len?.() ?? 0) >>> 0;
-    if (stepLen === 0 && typeof (wasmExports as any).cdml_get_active_solid === 'function') {
-      const activeH = (wasmExports as any).cdml_get_active_solid();
-      if (activeH) {
-        stepLen = (((wasmExports as any).solid_export_step?.(activeH) ?? 0) >>> 0);
-      }
-    }
-    const stepPtr = ((wasmExports as any).get_step_ptr?.() ?? 0) >>> 0;
-    let stepStr = '';
-    if (stepPtr && stepLen > 0) {
-      stepStr = new TextDecoder().decode(new Uint8Array(sharedWasmMemory.buffer, stepPtr, stepLen).slice());
-    }
+    const stepStr = sdkModel && sdkModel.status === 0 ? sdkModel.exports.toStep() : '';
     self.postMessage({ type: 'CDML_STEP_EXPORTED', requestId: reqId, stepStr });
     return;
   }
 
   if (data.type === 'CDML_EXPORT_STL') {
     const reqId = data.requestId ?? 0;
-    const ok = await ensureKernelWasm();
-    if (!ok || !wasmExports) {
-      const emptyBuf = new Uint8Array(0);
-      self.postMessage({ type: 'CDML_STL_EXPORTED', requestId: reqId, stlBuf: emptyBuf.buffer }, [emptyBuf.buffer]);
-      return;
-    }
-    let stlLen = ((wasmExports as any).get_stl_len?.() ?? 0) >>> 0;
-    if (stlLen === 0 && typeof (wasmExports as any).cdml_get_active_solid === 'function') {
-      const activeH = (wasmExports as any).cdml_get_active_solid();
-      if (activeH) {
-        stlLen = (((wasmExports as any).solid_export_stl?.(activeH, true) ?? 0) >>> 0);
+    let stlBuf: Uint8Array<ArrayBuffer> = new Uint8Array(new ArrayBuffer(0));
+    if (sdkModel && sdkModel.status === 0) {
+      const raw = sdkModel.exports.toStl({ binary: true });
+      if (raw instanceof Uint8Array && raw.length > 0) {
+        stlBuf = new Uint8Array(raw.slice().buffer);
+      } else if (cachedInstanceMeshForStl) {
+        stlBuf = buildBinaryStlFromCdmlMesh(cachedInstanceMeshForStl);
       }
-    }
-    let stlPtr = ((wasmExports as any).get_stl_ptr?.() ?? 0) >>> 0;
-    let stlBuf = new Uint8Array(0);
-    if (stlPtr && stlLen > 0) {
-      stlBuf = new Uint8Array(sharedWasmMemory.buffer, stlPtr, stlLen).slice();
-    } else if (cachedInstanceMeshForStl) {
-      stlBuf = buildBinaryStlFromCdmlMesh(cachedInstanceMeshForStl);
     }
     self.postMessage({ type: 'CDML_STL_EXPORTED', requestId: reqId, stlBuf: stlBuf.buffer }, [stlBuf.buffer]);
     return;
@@ -1040,19 +968,9 @@ self.onmessage = async (e: MessageEvent) => {
 
   if (data.type === 'CDML_EXTRACT_PART_EDGES') {
     const reqId = data.requestId ?? 0;
-    const ok = await ensureKernelWasm();
-    if (!ok || !wasmExports || typeof (wasmExports as any).hlr_extract_part_edges !== 'function') {
-      const empty = new Float32Array(0);
-      self.postMessage({ type: 'CDML_PART_EDGES_EXTRACTED', requestId: reqId, edgeBuf: empty.buffer }, [empty.buffer]);
-      return;
-    }
     const mask = (data.edgeMask ?? 0x0F) >>> 0;
-    const vd = Array.isArray(data.viewDir) ? data.viewDir : [1, 1, 1];
-    const len = ((wasmExports as any).hlr_extract_part_edges(mask, vd[0], vd[1], vd[2]) ?? 0) >>> 0;
-    const ptr = ((wasmExports as any).get_part_edges_ptr?.() ?? 0) >>> 0;
-    const edges = (ptr && len > 0)
-      ? new Float32Array(sharedWasmMemory.buffer, ptr, len).slice()
-      : new Float32Array(0);
+    const vd: [number, number, number] = Array.isArray(data.viewDir) ? [data.viewDir[0], data.viewDir[1], data.viewDir[2]] : [1, 1, 1];
+    const edges = sdkModel && sdkModel.status === 0 ? sdkModel.exports.extractPartEdges(mask, vd) : new Float32Array(0);
     self.postMessage({ type: 'CDML_PART_EDGES_EXTRACTED', requestId: reqId, edgeBuf: edges.buffer }, [edges.buffer]);
     return;
   }
@@ -1061,136 +979,129 @@ self.onmessage = async (e: MessageEvent) => {
     const reqId = data.requestId ?? 0;
     const isSvg = data.type === 'CDML_EXPORT_SVG';
     const respType = isSvg ? 'CDML_SVG_EXPORTED' : 'CDML_DXF_EXPORTED';
-    const ok = await ensureKernelWasm();
-    if (!ok || !wasmExports) {
+    if (!sdkModel || sdkModel.status !== 0) {
       self.postMessage({ type: respType, requestId: reqId, text: '' });
       return;
     }
-    const presetMap: Record<string, number> = { front: 0, top: 1, right: 2, iso: 3 };
-    const preset = typeof data.viewPreset === 'number' ? data.viewPreset : (presetMap[String(data.viewPreset || 'iso')] ?? 3);
-    const mask = (data.edgeMask ?? 0) >>> 0;
-    const hidden = data.includeHidden ? 1 : 0;
+    const presetNames = ['front', 'top', 'right', 'iso'] as const;
+    const viewPreset = typeof data.viewPreset === 'number'
+      ? (presetNames[data.viewPreset] ?? 'iso')
+      : (String(data.viewPreset || 'iso') as 'front' | 'top' | 'right' | 'iso');
     const hasCustom = Array.isArray(data.cameraDir) && Array.isArray(data.cameraUp);
-    const st = hasCustom
-      ? (isSvg
-          ? Number((wasmExports as any).hlr_project_active_custom_svg?.(
-              data.cameraDir[0], data.cameraDir[1], data.cameraDir[2],
-              data.cameraUp[0], data.cameraUp[1], data.cameraUp[2],
-              mask, hidden
-            ) ?? 1)
-          : Number((wasmExports as any).hlr_project_active_custom_dxf?.(
-              data.cameraDir[0], data.cameraDir[1], data.cameraDir[2],
-              data.cameraUp[0], data.cameraUp[1], data.cameraUp[2],
-              mask, hidden
-            ) ?? 1))
-      : (isSvg
-          ? Number((wasmExports as any).hlr_project_active_svg?.(preset, mask, hidden) ?? 1)
-          : Number((wasmExports as any).hlr_project_active_dxf?.(preset, mask, hidden) ?? 1));
-    const ptr = ((wasmExports as any).get_hlr_ptr?.() ?? 0) >>> 0;
-    const len = ((wasmExports as any).get_hlr_len?.() ?? 0) >>> 0;
-    const text = (st === 0 && ptr && len > 0)
-      ? new TextDecoder().decode(new Uint8Array(sharedWasmMemory.buffer, ptr, len).slice())
-      : '';
+    let text = '';
+    try {
+      const out = await sdkModel.exports.toVector({
+        format: isSvg ? 'svg' : 'dxf',
+        view: viewPreset,
+        dir: hasCustom ? [data.cameraDir[0], data.cameraDir[1], data.cameraDir[2]] : undefined,
+        up: hasCustom ? [data.cameraUp[0], data.cameraUp[1], data.cameraUp[2]] : undefined,
+        hidden: Boolean(data.includeHidden),
+        edgeMask: data.edgeMask ? (data.edgeMask >>> 0) : undefined,
+      });
+      text = typeof out === 'string' ? out : '';
+    } catch {
+      text = '';
+    }
     self.postMessage({ type: respType, requestId: reqId, text });
     return;
   }
 
   if (data.type === 'CDML_RENDER_IMAGE') {
     const reqId = data.requestId ?? 0;
-    const ok = await ensureKernelWasm();
-    if (!ok || !wasmExports || typeof (wasmExports as any).hlr_render_active_image !== 'function') {
+    if (!sdkModel || sdkModel.status !== 0) {
       const empty = new Uint8Array(0);
       self.postMessage({ type: 'CDML_IMAGE_RENDERED', requestId: reqId, imageBuf: empty.buffer }, [empty.buffer]);
       return;
     }
-    const presetMap: Record<string, number> = { front: 0, top: 1, right: 2, iso: 3 };
-    const preset = typeof data.viewPreset === 'number' ? data.viewPreset : (presetMap[String(data.viewPreset || 'iso')] ?? 3);
-    const width = (data.width ?? 1024) >>> 0;
-    const height = (data.height ?? 768) >>> 0;
-    const formatId = (data.formatId ?? 2) >>> 0;
-    const mask = (data.edgeMask ?? 0) >>> 0;
+    const presetNames = ['front', 'top', 'right', 'iso'] as const;
+    const viewPreset = typeof data.viewPreset === 'number'
+      ? (presetNames[data.viewPreset] ?? 'iso')
+      : (String(data.viewPreset || 'iso') as 'front' | 'top' | 'right' | 'iso');
+    const fmtNames = ['ppm', 'bmp', 'png'] as const;
+    const format = fmtNames[data.formatId ?? 2] ?? 'png';
     const flags = (data.flags ?? 0x06) >>> 0;
     const hasCustom = Array.isArray(data.cameraDir) && Array.isArray(data.cameraUp);
-    const st = hasCustom
-      ? Number((wasmExports as any).hlr_render_active_custom_image?.(
-          data.cameraDir[0], data.cameraDir[1], data.cameraDir[2],
-          data.cameraUp[0], data.cameraUp[1], data.cameraUp[2],
-          width, height, formatId, mask, flags
-        ) ?? 1)
-      : Number((wasmExports as any).hlr_render_active_image(preset, width, height, formatId, mask, flags));
-    const ptr = ((wasmExports as any).get_render_ptr?.() ?? 0) >>> 0;
-    const len = ((wasmExports as any).get_render_len?.() ?? 0) >>> 0;
-    const imgBuf = (st === 0 && ptr && len > 0)
-      ? new Uint8Array(sharedWasmMemory.buffer, ptr, len).slice()
-      : new Uint8Array(0);
+    let imgBuf: Uint8Array<ArrayBuffer> = new Uint8Array(new ArrayBuffer(0));
+    try {
+      const rawImg = sdkModel.exports.toImage({
+        format,
+        view: viewPreset,
+        dir: hasCustom ? [data.cameraDir[0], data.cameraDir[1], data.cameraDir[2]] : undefined,
+        up: hasCustom ? [data.cameraUp[0], data.cameraUp[1], data.cameraUp[2]] : undefined,
+        width: (data.width ?? 1024) >>> 0,
+        height: (data.height ?? 768) >>> 0,
+        hidden: (flags & 0x01) !== 0,
+        shaded: (flags & 0x02) !== 0,
+        centerlines: (flags & 0x04) !== 0,
+        highlightOpen: (flags & 0x08) !== 0,
+        highlightBackfaces: (flags & 0x10) !== 0,
+        edgeMask: data.edgeMask ? (data.edgeMask >>> 0) : undefined,
+      });
+      imgBuf = new Uint8Array(rawImg.slice().buffer);
+    } catch {
+      imgBuf = new Uint8Array(new ArrayBuffer(0));
+    }
     self.postMessage({ type: 'CDML_IMAGE_RENDERED', requestId: reqId, imageBuf: imgBuf.buffer }, [imgBuf.buffer]);
     return;
   }
 
   if (data.type === 'CDML_SECTION_VIEWS') {
     const reqId = data.requestId ?? 0;
-    const ok = await ensureKernelWasm();
-    if (!ok || !wasmExports || typeof (wasmExports as any).cdml_get_section_view_json_ptr !== 'function') {
-      self.postMessage({ type: 'CDML_SECTION_VIEWS_READY', requestId: reqId, sectionViews: [] });
-      return;
-    }
-    const jPtr = ((wasmExports as any).cdml_get_section_view_json_ptr() ?? 0) >>> 0;
-    const jLen = ((wasmExports as any).cdml_get_section_view_json_len() ?? 0) >>> 0;
-    let sectionViews: any[] = [];
-    if (jPtr && jLen > 0) {
-      try {
-        sectionViews = JSON.parse(new TextDecoder().decode(new Uint8Array(sharedWasmMemory.buffer, jPtr, jLen).slice()));
-      } catch {
-        sectionViews = [];
-      }
-    }
+    const sectionViews = sdkModel && sdkModel.status === 0 ? sdkModel.exports.sectionViews() : [];
     self.postMessage({ type: 'CDML_SECTION_VIEWS_READY', requestId: reqId, sectionViews });
     return;
   }
 
   if (data.type === 'CDML_SECTION_SLICE_VECTOR') {
     const reqId = data.requestId ?? 0;
-    const isDxf = data.format === 'dxf';
-    const ok = await ensureKernelWasm();
-    if (!ok || !wasmExports) {
+    if (!sdkModel || sdkModel.status !== 0) {
       self.postMessage({ type: 'CDML_SECTION_VECTOR_EXPORTED', requestId: reqId, text: '' });
       return;
     }
-    const o = Array.isArray(data.origin) ? data.origin : [0, 0, 0];
-    const n = Array.isArray(data.normal) ? data.normal : [0, 0, 1];
-    const hs = Number(data.hatchSpacing ?? 2.0);
-    const ha = Number(data.hatchAngle ?? 45.0);
-    const bg = data.background !== false ? 1 : 0;
-    const st = isDxf
-      ? Number((wasmExports as any).section_slice_active_dxf?.(o[0], o[1], o[2], n[0], n[1], n[2], hs, ha, bg) ?? 1)
-      : Number((wasmExports as any).section_slice_active_svg?.(o[0], o[1], o[2], n[0], n[1], n[2], hs, ha, bg, 0, 0) ?? 1);
-    const ptr = ((wasmExports as any).get_hlr_ptr?.() ?? 0) >>> 0;
-    const len = ((wasmExports as any).get_hlr_len?.() ?? 0) >>> 0;
-    const text = (st === 0 && ptr && len > 0)
-      ? new TextDecoder().decode(new Uint8Array(sharedWasmMemory.buffer, ptr, len).slice())
-      : '';
+    let text = '';
+    try {
+      const res = sdkModel.exports.toSection({
+        format: data.format === 'dxf' ? 'dxf' : 'svg',
+        origin: Array.isArray(data.origin) ? [data.origin[0], data.origin[1], data.origin[2]] : [0, 0, 0],
+        normal: Array.isArray(data.normal) ? [data.normal[0], data.normal[1], data.normal[2]] : [0, 0, 1],
+        hatchSpacing: Number(data.hatchSpacing ?? 2.0),
+        hatchAngle: Number(data.hatchAngle ?? 45.0),
+        background: data.background !== false,
+      });
+      text = typeof res === 'string' ? res : '';
+    } catch {
+      text = '';
+    }
     self.postMessage({ type: 'CDML_SECTION_VECTOR_EXPORTED', requestId: reqId, text });
     return;
   }
 
   if (data.type === 'CDML_EVAL_SDF_SLICE') {
     const reqId = data.requestId ?? 0;
-    const ok = await ensureKernelWasm();
-    if (!ok || !wasmExports || typeof (wasmExports as any).section_eval_sdf_slice !== 'function') {
+    if (!sdkModel || sdkModel.status !== 0) {
       const empty = new Float32Array(0);
       self.postMessage({ type: 'CDML_SDF_SLICE_EVALUATED', requestId: reqId, gridBuf: empty.buffer }, [empty.buffer]);
       return;
     }
-    const o = Array.isArray(data.origin) ? data.origin : [0, 0, 0];
-    const n = Array.isArray(data.normal) ? data.normal : [0, 0, 1];
-    const halfU = Number(data.halfU ?? 20.0);
-    const halfV = Number(data.halfV ?? 20.0);
-    const res = (data.gridRes ?? 64) >>> 0;
-    const count = ((wasmExports as any).section_eval_sdf_slice(o[0], o[1], o[2], n[0], n[1], n[2], halfU, halfV, res) ?? 0) >>> 0;
-    const ptr = ((wasmExports as any).get_sdf_slice_ptr?.() ?? 0) >>> 0;
-    const grid = (ptr && count > 0)
-      ? new Float32Array(sharedWasmMemory.buffer, ptr, count).slice()
-      : new Float32Array(0);
+    let grid = new Float32Array(0);
+    try {
+      const sdf = sdkModel.exports.toSection({
+        format: 'sdf',
+        origin: Array.isArray(data.origin) ? [data.origin[0], data.origin[1], data.origin[2]] : [0, 0, 0],
+        normal: Array.isArray(data.normal) ? [data.normal[0], data.normal[1], data.normal[2]] : [0, 0, 1],
+        halfU: Number(data.halfU ?? 20.0),
+        halfV: Number(data.halfV ?? 20.0),
+        res: (data.gridRes ?? 64) >>> 0,
+      }) as SdfSliceGrid;
+      grid = new Float32Array(4 + sdf.values.length);
+      grid[0] = sdf.res;
+      grid[1] = sdf.halfU;
+      grid[2] = sdf.halfV;
+      grid[3] = sdf.maxAbs;
+      grid.set(sdf.values, 4);
+    } catch {
+      grid = new Float32Array(0);
+    }
     self.postMessage({ type: 'CDML_SDF_SLICE_EVALUATED', requestId: reqId, gridBuf: grid.buffer }, [grid.buffer]);
     return;
   }

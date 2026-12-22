@@ -18,8 +18,8 @@ export declare class OpenCadViewerElement extends BaseElement {
     private canvas;
     private animId;
     private currentXml;
-    private wasmMemory;
-    private wasmApi;
+    private session;
+    private activeModel;
     private lilController;
     static get observedAttributes(): string[];
     connectedCallback(): void;
@@ -27,11 +27,10 @@ export declare class OpenCadViewerElement extends BaseElement {
     attributeChangedCallback(name: string, oldValue: string | null, newValue: string | null): void;
     mountViewer(): Promise<void>;
     private getPreattachedMemory;
-    private getSharedMemory;
-    private ensureWasmApi;
+    private ensureSession;
     private resolveCdmlContent;
     loadAndRender(): Promise<void>;
-    private renderMeshFromMemory;
+    private renderThreeData;
     private updateGui;
 }
 export declare class OpenCadStudioElement extends OpenCadViewerElement {

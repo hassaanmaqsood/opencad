@@ -112,3 +112,10 @@ cad_kernel_config_t cad_kernel_get_effective_config_struct(void) {
   }
   return g_edge_cfg;
 }
+
+int cad_kernel_clear(void) {
+  if (!g_edge_cfg_initialized) {
+    (void)cad_kernel_init_with_config(NULL);
+  }
+  return 0;
+}

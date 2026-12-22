@@ -331,19 +331,74 @@ pub mod runtime {
     }
 
     /// Stateful OpenCAD runtime session wrapping a single cached `wasmtime` instance.
+    /// Canonical 4-stage lifecycle:
+    ///   `OpenCad::initialize(config?)` -> `cad.cdml(source)` -> `cad.exports()` -> `cad.clear()`
     pub struct OpenCad {
         store: Store<()>,
         instance: Instance,
         mem: WasmMem,
         scratch_cursor: usize,
         eval_count: usize,
+        clear_count: usize,
         active_solid: u64,
     }
 
+    /// Zero-re-eval export view borrowing an evaluated `OpenCad` session.
+    pub struct OpenCadExports<'a> {
+        session: &'a mut OpenCad,
+    }
+
+    impl<'a> OpenCadExports<'a> {
+        pub fn probe(&mut self, id: &str) -> Result<f64, String> {
+            self.session.probe(id)
+        }
+        pub fn to_stl(&mut self, binary: bool) -> Result<Vec<u8>, String> {
+            self.session.export_stl(binary)
+        }
+        pub fn to_step(&mut self) -> Result<String, String> {
+            self.session.export_step()
+        }
+        pub fn to_image_png(&mut self, view_preset: u32, width: u32, height: u32) -> Result<Vec<u8>, String> {
+            self.session.export_image_png(view_preset, width, height)
+        }
+        pub fn to_vector_svg(&mut self, view_preset: u32) -> Result<String, String> {
+            self.session.export_vector_svg(view_preset)
+        }
+        pub fn to_section_2d_png(
+            &mut self,
+            origin: [f64; 3],
+            normal: [f64; 3],
+            hatch_spacing: f64,
+            hatch_angle_deg: f64,
+            width: u32,
+            height: u32,
+        ) -> Result<Vec<u8>, String> {
+            self.session.export_section_2d_png(origin, normal, hatch_spacing, hatch_angle_deg, width, height)
+        }
+        pub fn to_cutaway_3d_png(
+            &mut self,
+            dir: [f64; 3],
+            up: [f64; 3],
+            origin: [f64; 3],
+            normal: [f64; 3],
+            hatch_spacing: f64,
+            hatch_angle_deg: f64,
+            width: u32,
+            height: u32,
+        ) -> Result<Vec<u8>, String> {
+            self.session.export_cutaway_3d_png(dir, up, origin, normal, hatch_spacing, hatch_angle_deg, width, height)
+        }
+    }
+
     impl OpenCad {
-        /// Initialize a stateful OpenCAD session with optional JSON runtime configuration overrides.
-        pub fn init(config_json: Option<&str>) -> Result<Self, String> {
+        /// Canonical Stage 1: Initialize a stateful OpenCAD session with optional JSON runtime configuration.
+        pub fn initialize(config_json: Option<&str>) -> Result<Self, String> {
             Self::init_from_wasm(CAD_CORE_WASM, config_json)
+        }
+
+        /// Backward-compatible alias for `OpenCad::initialize(config_json)`.
+        pub fn init(config_json: Option<&str>) -> Result<Self, String> {
+            Self::initialize(config_json)
         }
 
         /// Initialize from a custom `cad_kernel.wasm` / `cad_kernel_single.wasm` byte slice.
@@ -393,6 +448,7 @@ pub mod runtime {
                 mem,
                 scratch_cursor: 0x300000,
                 eval_count: 0,
+                clear_count: 0,
                 active_solid: 0,
             };
 
@@ -415,6 +471,39 @@ pub mod runtime {
 
         pub fn eval_count(&self) -> usize {
             self.eval_count
+        }
+
+        pub fn clear_count(&self) -> usize {
+            self.clear_count
+        }
+
+        pub fn active_solid(&self) -> u64 {
+            self.active_solid
+        }
+
+        /// Canonical Stage 3: Access zero-re-eval export methods on the active model.
+        pub fn exports(&mut self) -> Result<OpenCadExports<'_>, String> {
+            if self.active_solid == 0 {
+                return Err("OpenCad::exports: no active model — call cdml() first".to_string());
+            }
+            Ok(OpenCadExports { session: self })
+        }
+
+        /// Canonical Stage 4: Free active solid/tessellation/export state while keeping session & config alive.
+        pub fn clear(&mut self) -> Result<(), String> {
+            self.clear_count += 1;
+            self.active_solid = 0;
+            self.scratch_cursor = 0x300000;
+            if let Ok(clear_fn) = self
+                .instance
+                .get_typed_func::<(), i32>(&mut self.store, "cad_kernel_clear")
+            {
+                let _ = clear_fn.call(&mut self.store, ()).map_err(|e| e.to_string())?;
+            } else {
+                let zeros = [0u8; 0x80];
+                self.mem.write_bytes(&mut self.store, 0x0F0000, &zeros)?;
+            }
+            Ok(())
         }
 
         fn write_scratch(&mut self, bytes: &[u8]) -> Result<(u32, u32), String> {
@@ -470,8 +559,11 @@ pub mod runtime {
             Ok(String::from_utf8_lossy(&raw).into_owned())
         }
 
-        /// Evaluate a CDML XML or CDML-C document once; subsequent `export_*` methods do zero re-eval.
-        pub fn build(&mut self, source: &str) -> Result<u32, String> {
+        /// Canonical Stage 2: Evaluate a CDML XML or CDML-C document once (clearing any prior active model first).
+        pub fn cdml(&mut self, source: &str) -> Result<u32, String> {
+            if self.active_solid != 0 {
+                self.clear()?;
+            }
             let (ptr, len) = self.write_scratch(source.as_bytes())?;
             self.eval_count += 1;
             let eval_fn = self
@@ -504,8 +596,15 @@ pub mod runtime {
                     tess.call(&mut self.store, (self.active_solid, 0.05, 0.1))
                         .map_err(|e| e.to_string())?;
                 }
+            } else {
+                self.active_solid = 0;
             }
             Ok(status)
+        }
+
+        /// Backward-compatible alias for `cdml()`.
+        pub fn build(&mut self, source: &str) -> Result<u32, String> {
+            self.cdml(source)
         }
 
         pub fn set_var(&mut self, id: &str, value: f64) -> Result<u32, String> {
@@ -757,7 +856,7 @@ pub mod runtime {
 }
 
 #[cfg(feature = "wasmtime")]
-pub use runtime::OpenCad;
+pub use runtime::{OpenCad, OpenCadExports};
 
 #[cfg(test)]
 mod tests {
@@ -856,5 +955,17 @@ cdml(units="mm") {
         assert_eq!(cad.set_var("span_x", 40.0).expect("set_var"), 0);
         let v2 = cad.probe("vol").expect("probe vol after set_var");
         assert!((v2 - 4000.0).abs() < 20.0);
+
+        // Canonical initialize -> cdml -> exports -> clear -> cdml lifecycle check
+        let mut session = OpenCad::initialize(Some(r#"{"eval_fuel_limit":42000000}"#))
+            .expect("OpenCad::initialize should succeed");
+        assert_eq!(session.cdml(&xml).expect("cdml"), 0);
+        assert!(session.exports().expect("exports").to_step().expect("step").contains("MANIFOLD_SOLID_BREP"));
+        session.clear().expect("clear");
+        assert_eq!(session.active_solid(), 0);
+        assert!(session.exports().is_err());
+        assert!(session.effective_config_json().expect("cfg").contains("\"eval_fuel_limit\":42000000"));
+        assert_eq!(session.cdml(&xml).expect("cdml after clear"), 0);
+        assert!((session.exports().expect("exports").probe("vol").expect("vol") - 6000.0).abs() < 20.0);
     }
 }

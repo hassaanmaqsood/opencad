@@ -205,21 +205,24 @@ function computeMeshCheckFromBuffers(positions, indices) {
 }
 /**
  * Stateful OpenCAD session holding a single cached WebAssembly instance.
- * Call `OpenCad.init(cfg)` once, then `cad.build(source, opts)` once per model,
- * and derive any combination of exports with ZERO re-evaluation.
+ * Canonical 4-stage lifecycle (View strictly separated from Data):
+ *   `OpenCad.initialize(cfg?)` -> `cad.cdml(source, opts?)` -> `exports(...)` -> `cad.clear()`
+ * Backward-compatible aliases `init` / `build` / `dispose` remain supported.
  */
 export class OpenCad {
     memory;
-    exports;
+    wasmExports;
     shared;
     dwgConverter;
     _evalCount = 0;
+    _clearCount = 0;
     _disposed = false;
+    _activeModel = null;
     enc = new TextEncoder();
     dec = new TextDecoder();
     scratchCursor = 0x300000;
-    constructor(exports, memory, shared, dwgConverter) {
-        this.exports = exports;
+    constructor(wasmExports, memory, shared, dwgConverter) {
+        this.wasmExports = wasmExports;
         this.memory = memory;
         this.shared = shared;
         this.dwgConverter = dwgConverter;
@@ -228,7 +231,23 @@ export class OpenCad {
     get evalCount() {
         return this._evalCount;
     }
-    static async init(cfg = {}) {
+    /** Number of times `clear()` has been invoked on this session. */
+    get clearCount() {
+        return this._clearCount;
+    }
+    /** Active evaluated model handle, or null after `clear()` / before first `cdml()`. */
+    get activeModel() {
+        return this._activeModel;
+    }
+    /** Zero-re-eval export accessors for the currently active model. */
+    get exports() {
+        if (!this._activeModel) {
+            throw new Error('OpenCad.exports: no active model — call cdml(source, opts?) first');
+        }
+        return this._activeModel.exports;
+    }
+    /** Canonical Stage 1: Boot WASM once with optional runtime config (`shared: 'auto'`). */
+    static async initialize(cfg = {}) {
         const wasmOpts = cfg.wasm && typeof cfg.wasm === 'object' && !(cfg.wasm instanceof URL) && !(cfg.wasm instanceof Uint8Array) && !(cfg.wasm instanceof ArrayBuffer) && !(cfg.wasm instanceof WebAssembly.Module)
             ? cfg.wasm
             : { source: cfg.wasm };
@@ -236,7 +255,7 @@ export class OpenCad {
         const api = bundle.exports;
         const mem = bundle.memory ?? api.memory;
         if (!mem) {
-            throw new Error('OpenCad.init: WebAssembly.Memory unavailable');
+            throw new Error('OpenCad.initialize: WebAssembly.Memory unavailable');
         }
         if (typeof api.kernel_init === 'function') {
             api.kernel_init();
@@ -250,14 +269,18 @@ export class OpenCad {
             const { ptr, len } = session.writeBytes(session.enc.encode(jsonStr));
             const rc = Number(api.cad_kernel_init_json(ptr, len));
             if (rc !== 0) {
-                throw new Error(`OpenCad.init: cad_kernel_init_json failed (status=${rc})`);
+                throw new Error(`OpenCad.initialize: cad_kernel_init_json failed (status=${rc})`);
             }
         }
         return session;
     }
+    /** Backward-compatible alias for `OpenCad.initialize(cfg?)`. */
+    static async init(cfg = {}) {
+        return OpenCad.initialize(cfg);
+    }
     /** Allocate/write temporary bytes inside WASM linear memory (prefers cad_shared_alloc, falls back to scratch). */
     writeBytes(bytes) {
-        const api = this.exports;
+        const api = this.wasmExports;
         if (bytes.length === 0)
             return { ptr: 0x300000, len: 0, heapAllocated: false };
         if (typeof api.cad_shared_alloc === 'function' && bytes.length > 0x70000) {
@@ -277,12 +300,12 @@ export class OpenCad {
         return { ptr, len: bytes.length, heapAllocated: false };
     }
     freeBytes(buf) {
-        if (buf.heapAllocated && buf.ptr && typeof this.exports.cad_shared_free === 'function') {
-            this.exports.cad_shared_free(buf.ptr, buf.len);
+        if (buf.heapAllocated && buf.ptr && typeof this.wasmExports.cad_shared_free === 'function') {
+            this.wasmExports.cad_shared_free(buf.ptr, buf.len);
         }
     }
     readDiagnostic() {
-        const api = this.exports;
+        const api = this.wasmExports;
         let raw = '';
         if (typeof api.get_string_ptr === 'function' && typeof api.get_string_len === 'function') {
             const p = Number(api.get_string_ptr());
@@ -304,7 +327,7 @@ export class OpenCad {
     }
     /** Deterministically repair malformed CDML XML or CDML-C source inside the WASM kernel. */
     autofix(source) {
-        const api = this.exports;
+        const api = this.wasmExports;
         if (typeof api.cdml_autofix !== 'function') {
             throw new Error('OpenCad.autofix: kernel binary does not export cdml_autofix');
         }
@@ -324,7 +347,7 @@ export class OpenCad {
     }
     /** Query the active clamped runtime kernel configuration JSON. */
     effectiveConfig() {
-        const api = this.exports;
+        const api = this.wasmExports;
         if (typeof api.cad_kernel_get_effective_config !== 'function') {
             throw new Error('OpenCad.effectiveConfig: kernel binary does not export cad_kernel_get_effective_config');
         }
@@ -378,13 +401,43 @@ export class OpenCad {
         }
     }
     /**
-     * Build a CDML XML or CDML-C model ONCE in the cached WASM session.
+     * Canonical Stage 4: Explicitly free active solid/tessellation/export state in WASM
+     * and zero JS model references while keeping the initialized kernel session alive.
+     */
+    clear() {
+        if (this._disposed)
+            return;
+        this._clearCount += 1;
+        if (this._activeModel) {
+            this._activeModel._markCleared();
+            this._activeModel = null;
+        }
+        this.scratchCursor = 0x300000;
+        if (typeof this.wasmExports.cad_kernel_clear === 'function') {
+            this.wasmExports.cad_kernel_clear();
+        }
+        else {
+            // Fallback for older WASM binaries without cad_kernel_clear: zero tess control header
+            try {
+                new Uint8Array(this.memory.buffer, 0x0F0000, 0x80).fill(0);
+            }
+            catch {
+                // ignore
+            }
+        }
+    }
+    /**
+     * Canonical Stage 2: Compile/evaluate CDML XML or CDML-C with optional `{ vars, imports, fields }`.
+     * Automatically invokes `clear()` first when a prior model is active so no stale geometry/memory leaks.
      * All subsequent exports on the returned `OpenCadModel` reuse the built solid with ZERO re-evaluation.
      */
-    build(source, opts = {}) {
+    cdml(source, opts = {}) {
         if (this._disposed)
             throw new Error('OpenCad session has been disposed');
-        const api = this.exports;
+        if (this._activeModel !== null) {
+            this.clear();
+        }
+        const api = this.wasmExports;
         const effectiveSource = opts.autofix ? this.autofix(source) : source;
         if (opts.imports && typeof api.cdml_register_import === 'function') {
             for (const [relPath, content] of Object.entries(opts.imports)) {
@@ -444,15 +497,25 @@ export class OpenCad {
             }
         }
         const diag = this.readDiagnostic();
-        return new OpenCadModel(this, status, diag, activeSolid, this.dwgConverter);
+        const model = new OpenCadModel(this, status, diag, activeSolid, this.dwgConverter);
+        this._activeModel = status === 0 ? model : null;
+        return model;
+    }
+    /** Backward-compatible alias for `cad.cdml(source, opts?)`. */
+    build(source, opts = {}) {
+        return this.cdml(source, opts);
     }
     dispose() {
         if (this._disposed)
             return;
+        if (this._activeModel) {
+            this._activeModel._markCleared();
+            this._activeModel = null;
+        }
         this._disposed = true;
-        if (typeof this.exports.cad_kernel_deinit === 'function') {
+        if (typeof this.wasmExports.cad_kernel_deinit === 'function') {
             try {
-                this.exports.cad_kernel_deinit();
+                this.wasmExports.cad_kernel_deinit();
             }
             catch {
                 // ignore teardown errors
@@ -469,6 +532,7 @@ export class OpenCadModel {
     status;
     diagnostic;
     activeSolid;
+    exports;
     dwgConverter;
     enc = new TextEncoder();
     dec = new TextDecoder();
@@ -479,6 +543,38 @@ export class OpenCadModel {
         this.diagnostic = diagnostic;
         this.activeSolid = activeSolid;
         this.dwgConverter = dwgConverter;
+        const self = this;
+        this.exports = {
+            get three() {
+                return self.toThreeData();
+            },
+            toThreeData: () => self.toThreeData(),
+            toTessellation: () => self.toTessellation(),
+            toStl: (opts) => self.toStl(opts),
+            toStep: () => self.toStep(),
+            toImage: (opts) => self.toImage(opts),
+            toVector: (opts) => self.toVector(opts),
+            toSection: (opts) => self.toSection(opts),
+            extractPartEdges: (edgeMask, viewDir) => self.extractPartEdges(edgeMask, viewDir),
+            sectionViews: () => self.sectionViews(),
+            check: () => self.check(),
+            materials: () => self.materials(),
+            probe: (probeId) => self.probe(probeId),
+        };
+    }
+    /** @internal Invoked by `OpenCad.clear()` to invalidate stale model handles. */
+    _markCleared() {
+        this._disposed = true;
+        this.activeSolid = 0n;
+    }
+    /** Clear this model and reset active kernel geometry while keeping the session alive. */
+    clear() {
+        if (this.session.activeModel === this) {
+            this.session.clear();
+        }
+        else {
+            this._markCleared();
+        }
     }
     assertOk(op) {
         if (this._disposed)
@@ -491,7 +587,7 @@ export class OpenCadModel {
     setVar(id, value) {
         if (this._disposed)
             throw new Error('OpenCadModel.setVar: model has been disposed');
-        const api = this.session.exports;
+        const api = this.session.wasmExports;
         const idBuf = this.session.writeBytes(this.enc.encode(id));
         try {
             const st = Number(api.cdml_set_var(idBuf.ptr, idBuf.len, value));
@@ -517,7 +613,7 @@ export class OpenCadModel {
     /** Query a named `<probe>` value without re-evaluating the model. */
     probe(probeId) {
         this.assertOk('probe');
-        const api = this.session.exports;
+        const api = this.session.wasmExports;
         const idBuf = this.session.writeBytes(this.enc.encode(probeId));
         const outAddr = 0x3EA000;
         try {
@@ -534,7 +630,7 @@ export class OpenCadModel {
     /** Read parsed `<material>` property bags and kernel-computed `mass_g`. */
     materials() {
         this.assertOk('materials');
-        const api = this.session.exports;
+        const api = this.session.wasmExports;
         if (typeof api.cdml_get_materials_json_ptr !== 'function') {
             return { active_material: null, volume_mm3: 0, mass_g: null, materials: [] };
         }
@@ -546,10 +642,37 @@ export class OpenCadModel {
         const jsonStr = this.dec.decode(new Uint8Array(this.session.memory.buffer, ptr, len).slice());
         return JSON.parse(jsonStr);
     }
+    /** Extract 3D HLR part edge polylines for a given edgeMask & viewDir without re-eval. */
+    extractPartEdges(edgeMask = 0x0F, viewDir = [1, -1, 0.8]) {
+        this.assertOk('extractPartEdges');
+        const api = this.session.wasmExports;
+        if (typeof api.hlr_extract_part_edges !== 'function')
+            return new Float32Array(0);
+        const eLen = Number(api.hlr_extract_part_edges(edgeMask >>> 0, viewDir[0], viewDir[1], viewDir[2]));
+        const ePtr = Number(api.get_part_edges_ptr());
+        return ePtr && eLen > 0 ? new Float32Array(this.session.memory.buffer, ePtr, eLen).slice() : new Float32Array(0);
+    }
+    /** Read declared `<section-view>` presets from the evaluated CDML document. */
+    sectionViews() {
+        this.assertOk('sectionViews');
+        const api = this.session.wasmExports;
+        if (typeof api.cdml_get_section_view_json_ptr !== 'function')
+            return [];
+        const jPtr = Number(api.cdml_get_section_view_json_ptr());
+        const jLen = Number(api.cdml_get_section_view_json_len());
+        if (!jPtr || jLen === 0)
+            return [];
+        try {
+            return JSON.parse(this.dec.decode(new Uint8Array(this.session.memory.buffer, jPtr, jLen).slice()));
+        }
+        catch {
+            return [];
+        }
+    }
     /** Extract flat tessellation buffers (`positions`, `normals`, `indices`, `faceIds`, `edgeVertices`, `bbox`) with zero re-eval. */
     toTessellation() {
         this.assertOk('toTessellation');
-        const api = this.session.exports;
+        const api = this.session.wasmExports;
         const mem = this.session.memory.buffer;
         const posPtr = Number(api.get_positions_ptr());
         const posLen = Number(api.get_positions_len());
@@ -565,15 +688,52 @@ export class OpenCadModel {
             const fPtr = Number(api.get_face_ids_ptr());
             const fLen = Number(api.get_face_ids_len());
             if (fPtr && fLen > 0) {
-                // Each 192-bit TopoId is 24 bytes (3 u64 words); take word0 as 64-bit face hash
                 const rawWords = new BigUint64Array(mem, fPtr, fLen * 3);
                 faceIds = new BigUint64Array(fLen);
                 for (let i = 0; i < fLen; i++)
                     faceIds[i] = rawWords[i * 3];
             }
         }
+        let instanceTemplates;
+        let packTotalVerts = 0;
+        let packTotalTris = 0;
+        let packBbox = null;
+        if (typeof api.get_instance_pack_template_count === 'function' &&
+            typeof api.get_instance_pack_header_ptr === 'function') {
+            const tplCount = Number(api.get_instance_pack_template_count());
+            const hdrPtr = Number(api.get_instance_pack_header_ptr());
+            if (tplCount > 0 && hdrPtr > 0) {
+                const hdr = new Uint32Array(mem, hdrPtr, tplCount * 8);
+                const templates = [];
+                for (let i = 0; i < tplCount; i++) {
+                    const base = i * 8;
+                    const tPosPtr = hdr[base + 0], tPosLen = hdr[base + 1];
+                    const tNrmPtr = hdr[base + 2], tNrmLen = hdr[base + 3];
+                    const tIdxPtr = hdr[base + 4], tIdxLen = hdr[base + 5];
+                    const tInstPtr = hdr[base + 6], tInstCnt = hdr[base + 7];
+                    if (!tPosPtr || !tPosLen || !tIdxPtr || !tIdxLen || !tInstPtr || !tInstCnt)
+                        continue;
+                    templates.push({
+                        positions: new Float32Array(mem, tPosPtr, tPosLen).slice(),
+                        normals: new Float32Array(mem, tNrmPtr, tNrmLen).slice(),
+                        indices: new Uint32Array(mem, tIdxPtr, tIdxLen).slice(),
+                        instances: new Float32Array(mem, tInstPtr, tInstCnt * 4).slice(),
+                    });
+                }
+                if (templates.length > 0) {
+                    instanceTemplates = templates;
+                    packTotalVerts = Number(api.get_instance_pack_total_verts?.() ?? 0);
+                    packTotalTris = Number(api.get_instance_pack_total_tris?.() ?? 0);
+                    const bp = Number(api.get_instance_pack_bbox_ptr?.() ?? 0);
+                    if (bp > 0) {
+                        const b64 = new Float64Array(mem, bp, 6);
+                        packBbox = [b64[0], b64[1], b64[2], b64[3], b64[4], b64[5]];
+                    }
+                }
+            }
+        }
         let edgeVertices = new Float32Array(0);
-        if (typeof api.hlr_extract_part_edges === 'function') {
+        if (!instanceTemplates && typeof api.hlr_extract_part_edges === 'function') {
             const eLen = Number(api.hlr_extract_part_edges(0x0F, 1, -1, 0.8));
             const ePtr = Number(api.get_part_edges_ptr());
             if (ePtr && eLen > 0) {
@@ -597,7 +757,8 @@ export class OpenCadModel {
             if (z > maxZ)
                 maxZ = z;
         }
-        const bbox = positions.length > 0 ? [minX, minY, minZ, maxX, maxY, maxZ] : [0, 0, 0, 0, 0, 0];
+        const bbox = packBbox ?? (positions.length > 0 ? [minX, minY, minZ, maxX, maxY, maxZ] : [0, 0, 0, 0, 0, 0]);
+        const solidId = Number(this.activeSolid & 0xffffffffn);
         return {
             positions,
             normals,
@@ -605,22 +766,30 @@ export class OpenCadModel {
             faceIds,
             edgeVertices,
             bbox,
-            vertexCount: Math.floor(positions.length / 3),
-            triangleCount: Math.floor(indices.length / 3),
+            vertexCount: Math.floor(positions.length / 3) + packTotalVerts,
+            triangleCount: Math.floor(indices.length / 3) + packTotalTris,
+            solidId,
+            instanceTemplates,
         };
     }
     /** Return Three.js-ready TypedArrays + Transferables list for Worker postMessage. */
     toThreeData() {
         const tess = this.toTessellation();
+        const transferables = [
+            tess.positions.buffer,
+            tess.normals.buffer,
+            tess.indices.buffer,
+            tess.faceIds.buffer,
+            tess.edgeVertices.buffer,
+        ];
+        if (tess.instanceTemplates) {
+            for (const tpl of tess.instanceTemplates) {
+                transferables.push(tpl.positions.buffer, tpl.normals.buffer, tpl.indices.buffer, tpl.instances.buffer);
+            }
+        }
         return {
             ...tess,
-            transferables: [
-                tess.positions.buffer,
-                tess.normals.buffer,
-                tess.indices.buffer,
-                tess.faceIds.buffer,
-                tess.edgeVertices.buffer,
-            ],
+            transferables,
         };
     }
     /** Verify watertight manifoldness & Euler-Poincaré invariants on the cached mesh. */
@@ -632,7 +801,7 @@ export class OpenCadModel {
     /** Export binary or ASCII STL directly from the cached solid handle (zero re-eval). */
     toStl(opts = {}) {
         this.assertOk('toStl');
-        const api = this.session.exports;
+        const api = this.session.wasmExports;
         const binary = opts.binary !== false;
         const len = Number(api.solid_export_stl(this.activeSolid, binary ? 1 : 0));
         const ptr = Number(api.get_stl_ptr());
@@ -644,7 +813,7 @@ export class OpenCadModel {
     /** Export analytical ISO-10303-21 AP214 STEP directly from the cached solid handle (zero re-eval). */
     toStep() {
         this.assertOk('toStep');
-        const api = this.session.exports;
+        const api = this.session.wasmExports;
         const len = Number(api.solid_export_step(this.activeSolid));
         const ptr = Number(api.get_step_ptr());
         if (!ptr || len === 0)
@@ -654,7 +823,7 @@ export class OpenCadModel {
     /** Headless pure-Zig `a3drlib` software render (PNG / PPM / BMP) with preset or custom camera vector. */
     toImage(opts = {}) {
         this.assertOk('toImage');
-        const api = this.session.exports;
+        const api = this.session.wasmExports;
         const width = Math.max(64, Math.min(4096, Math.round(opts.width ?? 1024)));
         const height = Math.max(64, Math.min(4096, Math.round(opts.height ?? 768)));
         const fmt = opts.format ?? 'png';
@@ -684,7 +853,7 @@ export class OpenCadModel {
     /** Headless pure-Zig `a3drlib` vector HLR projection (SVG, 4-layer DXF, or Option-A pluggable DWG). */
     async toVector(opts = {}) {
         this.assertOk('toVector');
-        const api = this.session.exports;
+        const api = this.session.wasmExports;
         const format = opts.format ?? 'svg';
         const asDxf = format === 'dxf' || format === 'dwg';
         const withCenterlines = opts.centerlines !== false;
@@ -720,7 +889,7 @@ export class OpenCadModel {
     /** Section export: SVG, DXF, 2D ANSI31 section PNG (`mode: '2d'`), 3D cutaway PNG (`mode: 'cutaway3d'`), or 2D SDF grid (`format: 'sdf'`). */
     toSection(opts = {}) {
         this.assertOk('toSection');
-        const api = this.session.exports;
+        const api = this.session.wasmExports;
         const { origin, normal } = resolveSectionPlane(opts);
         const format = opts.format ?? 'svg';
         const hatchSpacing = opts.hatchSpacing ?? 2.0;
