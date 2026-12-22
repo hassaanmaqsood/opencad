@@ -1,0 +1,59 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<cdml version="1.0" units="mm" linear_tol="1e-7" angular_tol="1e-11">
+  <!-- Solid NACA 4-Digit Airfoil Wing with Parametric Camber, Thickness, Taper, Sweep & Washout Twist -->
+  <defs>
+    <var id="chord"         value="100.0" min="40.0"  max="250.0" unit="mm"/>
+    <var id="thickness_pct" value="12.0"  min="6.0"   max="24.0"  unit=""/>
+    <var id="camber_pct"    value="2.0"   min="0.0"   max="6.0"   unit=""/>
+    <var id="span"          value="160.0" min="60.0"  max="350.0" unit="mm"/>
+    <var id="taper_ratio"   value="0.60"  min="0.30"  max="1.00"  unit=""/>
+    <var id="sweep_mm"      value="25.0"  min="0.0"   max="80.0"  unit="mm"/>
+    <var id="twist_deg"     value="-3.0"  min="-10.0" max="5.0"   unit="deg"/>
+
+    <expr id="t_rel"      expr="thickness_pct * 0.01"/>
+    <expr id="m_cam"      expr="camber_pct * 0.01"/>
+    <expr id="twist_rad"  expr="twist_deg * PI / 180.0"/>
+  </defs>
+
+  <body>
+    <chart id="ch_xy">
+      <vars>
+        <vec3 id="p0" x="0" y="0" z="0" fixed="true"/>
+        <vec3 id="e1" x="1" y="0" z="0" fixed="true"/>
+        <vec3 id="e2" x="0" y="1" z="0" fixed="true"/>
+      </vars>
+    </chart>
+
+    <!-- Exact closed NACA 4-digit airfoil: xc = sin(PI*t)^2 -> sqrt(xc) = abs(sin(PI*t)) -->
+    <sketch id="sk_airfoil" chart="ch_xy">
+      <wire id="w_naca" closed="true" role="outer">
+        <!-- Upper surface: TE (t=0, xc=1) -> LE (t=0.5, xc=0), cosine clustered, zero sqrt singularity -->
+        <param-curve id="c_upper" param="t" domain="0 0.5"
+          u-expr="ref(chord) * ((1.0 - (2*t))^2) - ref(chord)*0.25"
+          v-expr="ref(chord) * (ref(m_cam) * 4.0 * ((1.0 - (2*t))^2) * (1.0 - ((1.0 - (2*t))^2)) + 5.0 * ref(t_rel) * (0.2969*(1.0 - (2*t)) - 0.1260*((1.0 - (2*t))^2) - 0.3516*((1.0 - (2*t))^4) + 0.2843*((1.0 - (2*t))^6) - 0.1036*((1.0 - (2*t))^8)))"/>
+        <!-- Lower surface: LE (t=0.5, xc=0) -> TE (t=1.0, xc=1) -->
+        <param-curve id="c_lower" param="t" domain="0.5 1"
+          u-expr="ref(chord) * ((2*(t - 0.5))^2) - ref(chord)*0.25"
+          v-expr="ref(chord) * (ref(m_cam) * 4.0 * ((2*(t - 0.5))^2) * (1.0 - ((2*(t - 0.5))^2)) - 5.0 * ref(t_rel) * (0.2969*(2*(t - 0.5)) - 0.1260*((2*(t - 0.5))^2) - 0.3516*((2*(t - 0.5))^4) + 0.2843*((2*(t - 0.5))^6) - 0.1036*((2*(t - 0.5))^8)))"/>
+      </wire>
+    </sketch>
+
+    <brep id="wing_solid">
+      <sweep id="sw_wing" sketch="sk_airfoil" cap-ends="true">
+        <trajectory>
+          <translate x-expr="ref(sweep_mm) * v" y="0" z-expr="ref(span) * v"/>
+          <rotate axis="0 0 1" angle-expr="ref(twist_rad) * v"/>
+          <scale s-expr="1.0 - (1.0 - ref(taper_ratio)) * v"/>
+        </trajectory>
+      </sweep>
+    </brep>
+
+    <probe id="wing_volume" type="volume" target="wing_solid"/>
+  </body>
+
+  <exports>
+    <tessellate target="wing_solid" chord-tol="0.02" angle-tol="0.05"/>
+    <step target="wing_solid" schema="AP214"/>
+    <stl  target="wing_solid" binary="true"/>
+  </exports>
+</cdml>

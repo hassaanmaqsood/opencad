@@ -1,0 +1,97 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<cdml version="1.0" units="mm" linear_tol="1e-7" angular_tol="1e-11">
+  <!-- Parametric Forged Connecting Rod & Kinematic Pivot Linkage -->
+  <defs>
+    <var id="center_dist"  value="95.0" min="50.0" max="160.0" unit="mm"/>
+    <var id="big_bore_d"   value="32.0" min="18.0" max="55.0"  unit="mm"/>
+    <var id="small_bore_d" value="16.0" min="8.0"  max="30.0"  unit="mm"/>
+    <var id="beam_w"       value="14.0" min="8.0"  max="26.0"  unit="mm"/>
+    <var id="rod_t"        value="14.0" min="6.0"  max="28.0"  unit="mm"/>
+    <var id="wall_t"       value="7.0"  min="4.0"  max="14.0"  unit="mm"/>
+
+    <expr id="big_ri"    expr="big_bore_d * 0.5"/>
+    <expr id="big_ro"    expr="big_ri + wall_t"/>
+    <expr id="small_ri"  expr="small_bore_d * 0.5"/>
+    <expr id="small_ro"  expr="small_ri + wall_t * 0.8"/>
+
+    <assert id="span_ok" expr="center_dist - big_ro - small_ro - 8.0" error="center_dist too short for journal bosses"/>
+  </defs>
+
+  <body>
+    <chart id="ch_xy">
+      <vars>
+        <vec3 id="p0" x="0" y="0" z="0" fixed="true"/>
+        <vec3 id="e1" x="1" y="0" z="0" fixed="true"/>
+        <vec3 id="e2" x="0" y="1" z="0" fixed="true"/>
+      </vars>
+    </chart>
+
+    <!-- Big-end boss at (0, 0) -->
+    <sketch id="sk_big" chart="ch_xy">
+      <wire id="w_big_o" closed="true" role="outer">
+        <param-curve id="c_bo" param="t" domain="0 1" u-expr="ref(big_ro)*cos(2*PI*t)" v-expr="ref(big_ro)*sin(2*PI*t)"/>
+      </wire>
+      <wire id="w_big_h" closed="true" role="hole">
+        <param-curve id="c_bi" param="t" domain="0 1" u-expr="ref(big_ri)*cos(2*PI*t)" v-expr="ref(big_ri)*sin(2*PI*t)"/>
+      </wire>
+    </sketch>
+    <brep id="solid_big">
+      <sweep id="sw_big" sketch="sk_big" cap-ends="true"><trajectory><translate x="0" y="0" z-expr="ref(rod_t)*v"/></trajectory></sweep>
+    </brep>
+
+    <!-- Small-end boss at (center_dist, 0) -->
+    <sketch id="sk_small" chart="ch_xy">
+      <wire id="w_sm_o" closed="true" role="outer">
+        <param-curve id="c_so" param="t" domain="0 1" u-expr="ref(center_dist)+ref(small_ro)*cos(2*PI*t)" v-expr="ref(small_ro)*sin(2*PI*t)"/>
+      </wire>
+      <wire id="w_sm_h" closed="true" role="hole">
+        <param-curve id="c_si" param="t" domain="0 1" u-expr="ref(center_dist)+ref(small_ri)*cos(2*PI*t)" v-expr="ref(small_ri)*sin(2*PI*t)"/>
+      </wire>
+    </sketch>
+    <brep id="solid_small">
+      <sweep id="sw_small" sketch="sk_small" cap-ends="true"><trajectory><translate x="0" y="0" z-expr="ref(rod_t)*v"/></trajectory></sweep>
+    </brep>
+
+    <!-- Tapered H-beam connecting web bridging inside big boss to inside small boss -->
+    <sketch id="sk_beam" chart="ch_xy">
+      <vars>
+        <point2d id="b0" u="ref(big_ri) + 2.0"                v="-ref(beam_w)*0.65" fixed="true"/>
+        <point2d id="b1" u="ref(center_dist)-ref(small_ri)-2.0" v="-ref(beam_w)*0.45" fixed="true"/>
+        <point2d id="b2" u="ref(center_dist)-ref(small_ri)-2.0" v="ref(beam_w)*0.45"  fixed="true"/>
+        <point2d id="b3" u="ref(big_ri) + 2.0"                v="ref(beam_w)*0.65"  fixed="true"/>
+      </vars>
+      <wire id="w_beam" closed="true" role="outer">
+        <line p0="b0" p1="b1"/><line p0="b1" p1="b2"/><line p0="b2" p1="b3"/><line p0="b3" p1="b0"/>
+      </wire>
+    </sketch>
+    <brep id="solid_beam">
+      <sweep id="sw_beam" sketch="sk_beam" cap-ends="true">
+        <trajectory><translate x="0" y="0" z-expr="(ref(rod_t)*0.75)*v + ref(rod_t)*0.125"/></trajectory>
+      </sweep>
+    </brep>
+
+    <!-- Union bosses and web, then keep clean pin bores open -->
+    <implicit id="bore_clean">
+      <domain xmin="-ref(big_ro)-2" xmax="ref(center_dist)+ref(small_ro)+2"
+              ymin="-ref(big_ro)-2" ymax="ref(big_ro)+2"
+              zmin="-2" zmax="ref(rod_t)+2"
+              octree-depth="5" qef-reg="1e-4"/>
+      <def name="d_b" expr="sqrt(x^2 + y^2) - ref(big_ri)"/>
+      <def name="d_s" expr="sqrt((x - ref(center_dist))^2 + y^2) - ref(small_ri)"/>
+      <field expr="r_union(d_b, d_s)"/>
+    </implicit>
+
+    <csg id="conrod_solid">
+      <boolean id="u1" op="union"    left="solid_big" right="solid_beam"/>
+      <boolean id="u2" op="union"    left="u1"        right="solid_small"/>
+      <boolean id="u3" op="subtract" left="u2"        right="bore_clean"/>
+    </csg>
+
+    <probe id="conrod_volume" type="volume" target="conrod_solid"/>
+  </body>
+
+  <exports>
+    <tessellate target="conrod_solid" chord-tol="0.03" angle-tol="0.06"/>
+    <stl target="conrod_solid" binary="true"/>
+  </exports>
+</cdml>

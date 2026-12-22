@@ -1,0 +1,10 @@
+{
+  "name": "joy_input",
+  "version": "1.0.0",
+  "description": "Auto-calibrated KY-023 dual-axis analog joystick with radial deadzone, cubic curve, 8-way chorded sectors, and gesture recognizer.",
+  "platforms": ["espressif32", "native"],
+  "build": {
+    "srcDir": "src",
+    "includeDir": "include"
+  }
+}
