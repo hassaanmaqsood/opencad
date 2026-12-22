@@ -315,6 +315,8 @@ export interface TriangleDifferentialProbe {
   word1: string;
   word2: string;
   hex192: string;
+  feature_id?: string | null;
+  branch_id?: string | null;
   from_id: string;
 }
 

@@ -132,7 +132,8 @@ test('OpenCad stateful session proves zero re-evaluation (evalCount === 1) acros
     assert.ok(triProbe !== null, 'Expected probeTriangle(0) to return differential probe JSON');
     assert.equal(triProbe.tri_index, 0);
     assert.equal(triProbe.hex192.length, 48);
-    assert.ok(triProbe.from_id.startsWith('from_id("0x'));
+    assert.equal(triProbe.feature_id, 'part_box');
+    assert.ok(triProbe.from_id.startsWith("from_id('") && triProbe.from_id.endsWith("')"));
     assert.ok(Math.abs(triProbe.k_gauss) < 1e-4);
     assert.equal(model.exports.probeTriangle(999999), null);
 

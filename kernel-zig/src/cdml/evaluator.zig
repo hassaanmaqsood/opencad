@@ -181,6 +181,7 @@ pub const DocumentEvaluator = struct {
     last_solver_dof: i32 = 0,
     last_solver_iters: u32 = 0,
     eval_telemetry_json_buf: ?[]u8 = null,
+    id_hash_to_name: std.AutoHashMap(u64, []const u8),
     field_slots: std.AutoHashMap(u32, FieldSlotDef),
     charts: std.StringHashMap(ChartDef),
     sketches: std.StringHashMap(SketchDef),
@@ -214,6 +215,7 @@ pub const DocumentEvaluator = struct {
             .asserts = .empty,
             .assert_eval_records = .empty,
             .eval_telemetry_json_buf = null,
+            .id_hash_to_name = std.AutoHashMap(u64, []const u8).init(allocator),
             .field_slots = std.AutoHashMap(u32, FieldSlotDef).init(allocator),
             .charts = std.StringHashMap(ChartDef).init(allocator),
             .sketches = std.StringHashMap(SketchDef).init(allocator),
@@ -253,6 +255,7 @@ pub const DocumentEvaluator = struct {
             self.allocator.free(tbuf);
             self.eval_telemetry_json_buf = null;
         }
+        self.id_hash_to_name.deinit();
         self.field_slots.deinit();
         self.probes.deinit();
         self.section_views.deinit(self.allocator);
@@ -630,10 +633,11 @@ pub fn cdml_eval_document(xml_ptr: [*]const u8, xml_len: usize) u32 {
     }
 
     // 3. Check for 192-bit TopoId SHA-256 hash collisions across distinct element IDs (§10.1)
+    // and retain the H64 -> xml_id table on the active evaluator for live from_id('<id>') probing.
     var seen_hashes = std.AutoHashMap(u64, []const u8).init(alloc);
-    defer seen_hashes.deinit();
 
     if (checkIdHashCollisions(root, &seen_hashes)) |colliding_id| {
+        seen_hashes.deinit();
         setDiagnostic(types.ERR_ID_HASH_COLLISION, colliding_id, "H64 SHA-256 TopoId hash collision detected across distinct IDs", root.line);
         root.deinit();
         if (owned_compact) |b| alloc.free(b);
@@ -646,6 +650,8 @@ pub fn cdml_eval_document(xml_ptr: [*]const u8, xml_len: usize) u32 {
     }
     active_evaluator = DocumentEvaluator.init(alloc);
     var ev = &active_evaluator.?;
+    ev.id_hash_to_name.deinit();
+    ev.id_hash_to_name = seen_hashes;
     ev.root_node = root;
     ev.owned_compact_xml = owned_compact;
     if (root.getAttr("material")) |m_id| {
@@ -1479,6 +1485,7 @@ pub fn executeBodyAndExports(ev: *DocumentEvaluator, skip_heavy_file_exports: bo
                 } else if (implicit_field.last_singularities_filtered > 0) {
                     setDiagnostic(types.CDML_OK, solid_id, "[User CDML Expression Notice] Filtered removable coordinate singularity (e.g. 0/0 on axis) during implicit evaluation.", child.line);
                 }
+                stampSolidNamedTopoIds(ev, solid_id, h);
                 ev.solids.put(solid_id, h) catch {};
                 if (child.getAttr("material")) |mid| {
                     ev.solid_materials.put(solid_id, mid) catch {};
@@ -3202,6 +3209,17 @@ fn constructCsgSolid(ev: *DocumentEvaluator, node: *const XmlNode) !u64 {
 // Probe Evaluation (<probe>, CDML §10.2)
 // ============================================================================
 
+fn stampSolidNamedTopoIds(ev: *DocumentEvaluator, solid_id: []const u8, h: u64) void {
+    const sh = topo_id.h64(solid_id);
+    if (surface_brep.solid_brep_store.getPtr(h)) |mesh| {
+        for (mesh.triangle_to_topo_id.items) |*tid| {
+            if (!ev.id_hash_to_name.contains(tid.words[0])) {
+                tid.words[0] = sh;
+            }
+        }
+    }
+}
+
 fn evaluateProbeNode(ev: *DocumentEvaluator, node: *const XmlNode) u32 {
     const alloc = ev.allocator;
     const id = node.getAttr("id") orelse return types.CDML_OK;
@@ -3211,6 +3229,9 @@ fn evaluateProbeNode(ev: *DocumentEvaluator, node: *const XmlNode) u32 {
     const quant_str = node.getAttr("quantity") orelse "1.0";
 
     const target_h = ev.solids.get(target_id) orelse ev.active_solid_h;
+    if (target_id.len > 0) {
+        stampSolidNamedTopoIds(ev, target_id, target_h);
+    }
     const mesh = tess_export.getSolidMesh(target_h) orelse {
         setDiagnostic(types.ERR_PROBE_NO_MATCH, id, "Probe target solid has no mesh", node.line);
         return types.ERR_PROBE_NO_MATCH;

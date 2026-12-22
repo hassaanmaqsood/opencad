@@ -1,6 +1,6 @@
 # OpenCAD
 
-### Parametric 3D CAD & Technical Drawings in 473 KiB of Freestanding WebAssembly — Zero Backend, Zero COOP/COEP Required.
+### Parametric 3D CAD & Technical Drawings in 478 KiB of Freestanding WebAssembly — Zero Backend, Zero COOP/COEP Required.
 
 > Compile declarative **CDML v1.0** (XML or concise **CDML-C**) into watertight manifold B-Rep & implicit TPMS solids (`openE = 0, nmE = 0`), **AP214 STEP**, **binary STL**, **4-layer HLR SVG/DXF**, and pure-Zig **2D ANSI31 section & 3D cutaway PNGs** — in any browser, Node.js, Python, Rust, Linux CLI, or 1B-parameter AI agent.
 
@@ -8,7 +8,7 @@
 [![Commercial Configurator](https://img.shields.io/badge/Zero--COOP_Configurator-Live_Example-0A50A8?style=for-the-badge)](./examples/commercial-configurator/)
 [![FEAScript Loop Demo](https://img.shields.io/badge/FEAScript_FEM_Loop-Live_Demo-18181B?style=for-the-badge)](https://hassaanmaqsood.github.io/opencad/feascript-demo.html)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-green.svg)](https://opensource.org/licenses/Apache-2.0)
-[![Zig Tests](https://img.shields.io/badge/Zig_Unit_Tests-225%2F225_Passed-brightgreen.svg)](./kernel-zig)
+[![Zig Tests](https://img.shields.io/badge/Zig_Unit_Tests-228%2F228_Passed-brightgreen.svg)](./kernel-zig)
 [![Verification Gates](https://img.shields.io/badge/Verification_Gates-All_10_Passed-success.svg)](./scripts/verify_gates.sh)
 
 <p align="center">
@@ -33,15 +33,15 @@
 
 | Engine | WASM Raw / Brotli-11 (KiB) | Node Cold-Start med / p95 (ms) | S1 PrimBoolean (ms / MB) | S2 ParamBracket (ms / MB) | S3 HelicalCoil (ms / MB) | S4 ImplicitTPMS (ms) | S5 FieldCoupled (ms) |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **OpenCAD (Zig/WASM, `ReleaseFast`)** | **2164.5 / 473.4** | **10.62 / 13.52** | **531.8 / 565.7** (14.81 MB) | **147.3 / 154.1** (10.69 MB) | **18.82 / 19.35** (12.94 MB) | **198.6 / 354.5** | **562.8 / 581.9** |
+| **OpenCAD (Zig/WASM, `ReleaseFast`)** | **2189.1 / 477.8** | **10.62 / 13.52** | **531.8 / 565.7** (14.81 MB) | **147.3 / 154.1** (10.69 MB) | **18.82 / 19.35** (12.94 MB) | **198.6 / 354.5** | **562.8 / 581.9** |
 | **Manifold (C++/WASM)** | 588 / 194 | 13.17 / 23.59 | 99.36 / 109.0 (57.63 MB) | 16.58 / 18.61 (16 MB) | 18.65 / 20.30 (16 MB) | 1091.4 / 1264.8 (n=18) | N/A |
 | **OpenCASCADE.js (OCCT/WASM)** | 64320 / 11011 | 2204.0 / 38779.1 (n=6) | 2328.5 / 2735.5 (n=9) (64 MB) | 1228.8 / 1590.8 (n=16) (64 MB) | 18463.9 / 18607.8 (n=2) (132.75 MB) | N/A | N/A |
 | **OpenSCAD WASM** | 10812 / 2989 | 68.33 / 123.17 | 390.1 / 441.5 (n=10) (16 MB) | 151.3 / 175.0 (n=10) (16 MB) | 2311.8 / 2421.6 (n=5) (16 MB) | N/A | N/A |
 
 | Artifact | Mode | Raw Size | Brotli-11 Size | Purpose |
 | :--- | :---: | :---: | :---: | :--- |
-| [`cad_kernel.wasm`](./web-app/public/cad_kernel.wasm) | `ReleaseFast` (`shared=true`, `128..8192` pages / 8–512 MiB) | `2,216,496 B` (`2,164.5 KiB`) | `484,746 B` (`473.4 KiB`) | Zero-copy `SharedArrayBuffer` Studio, Node, Python, Rust |
-| [`cad_kernel_single.wasm`](./web-app/public/cad_kernel_single.wasm) | `ReleaseFast` (`shared=false`, no `atomics`) | `2,216,564 B` (`2,164.6 KiB`) | `485,278 B` (`473.9 KiB`) | Standard browsers & SaaS embeds **without** COOP/COEP headers |
+| [`cad_kernel.wasm`](./web-app/public/cad_kernel.wasm) | `ReleaseFast` (`shared=true`, `128..8192` pages / 8–512 MiB) | `2,241,685 B` (`2,189.1 KiB`) | `489,302 B` (`477.8 KiB`) | Zero-copy `SharedArrayBuffer` Studio, Node, Python, Rust |
+| [`cad_kernel_single.wasm`](./web-app/public/cad_kernel_single.wasm) | `ReleaseFast` (`shared=false`, no `atomics`) | `2,241,753 B` (`2,189.2 KiB`) | `489,482 B` (`478.0 KiB`) | Standard browsers & SaaS embeds **without** COOP/COEP headers |
 
 *All **24/24** corpus models pass exact watertight manifoldness (`openE = 0, nmE = 0, om = 0, degen = 0`), and OpenCAD runs **5.5× faster** than Manifold on `S4_ImplicitTPMS` while supporting closed-loop `0x1F0000` scalar-field coupling (`S5_FieldCoupled`).*
 <!-- BENCHMARKS:END -->
@@ -182,7 +182,7 @@ Zero-heap freestanding C99/C++17 library in [`packages/edge-sdk/`](./packages/ed
 
 ## Current Limitations
 
-OpenCAD is actively developed and passes `225/225` native Zig zero-leak unit tests, all 10 verification gates, and `24/24` watertight corpus models. Be aware of these real engineering boundaries today:
+OpenCAD is actively developed and passes `228/228` native Zig zero-leak unit tests, all 10 verification gates, `14/14` Playwright E2E tests, and `24/24` watertight corpus models. Be aware of these real engineering boundaries today:
 
 1. **Boolean Edge Cases & Fillet Complexity:**
    Exact Shewchuk indirect-predicate Booleans guarantee watertight manifoldness on the 24-model corpus and explicitly guard coplanar/tangent degeneracies (`ERR_BOOLEAN_COPLANAR` / `ERR_BOOLEAN_TANGENT`). Multi-edge apex rolling-ball fillets and extreme variable-radius curvature transitions remain experimental.
@@ -203,7 +203,7 @@ OpenCAD is actively developed and passes `225/225` native Zig zero-leak unit tes
 
 ```bash
 cd kernel-zig
-zig build test                        # 225/225 native zero-leak Zig unit tests
+zig build test                        # 228/228 native zero-leak Zig unit tests
 zig build -Doptimize=ReleaseFast      # cad_kernel.wasm + cad_kernel_single.wasm
 zig build cli -Doptimize=ReleaseFast  # headless native Linux opencad CLI
 
@@ -217,12 +217,12 @@ node scripts/test_commercial_configurator.mjs
 | :--- | :--- | :--- |
 | **Gate 0 / 0B** | Zero-Primitive & Anti-Cheat | Verifies zero hardcoded box/cylinder meshes and clean AST/symbols. |
 | **Gate 1** | WebAssembly Geometry | Verifies all geometry originates in WASM with zero JS fallbacks. |
-| **Gate 2** | Native Zig Tests | Runs `225/225` native unit tests with `std.testing.allocator` zero-leak checks. |
+| **Gate 2** | Native Zig Tests | Runs `228/228` native unit tests with `std.testing.allocator` zero-leak checks. |
 | **Gate 3 / 3B** | C-ABI & CDML Compiler | Tests C-ABI operators, normative CDML models, assertions, and parameter updates. |
 | **Gate 4** | Shared Memory | Verifies single `SharedArrayBuffer` memory contract and zero-copy transfer. |
 | **Gate 5** | Python Execution | Verifies Python builder and headless `wasmtime` evaluation. |
 | **Gate 7 / 8** | Manifoldness & Precision | Verifies `24/24` corpus Euler-Poincaré invariants (`openE=0, nmE=0, om=0, degen=0`). |
-| **Gate 6** | Browser E2E Tests | Runs Playwright tests for Studio layout and 60-FPS WebGL rendering. |
+| **Gate 6** | Browser E2E Tests | Runs `14/14` Playwright tests for Studio layout, URL-loaded SDK security, differential probe, and 60-FPS WebGL rendering. |
 
 ---
 

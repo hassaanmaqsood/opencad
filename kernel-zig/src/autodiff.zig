@@ -3445,7 +3445,11 @@ const Parser = struct {
                 if (std.mem.eql(u8, name, "from_id")) {
                     if (self.context != .predicate) return error.ErrExprContext;
                     const target_id = try self.parseStringArg();
-                    return self.makeScalarInst(.{ .FromId = h64(target_id) });
+                    const target_hash: u64 = if ((std.mem.startsWith(u8, target_id, "0x") or std.mem.startsWith(u8, target_id, "0X")) and target_id.len > 2)
+                        (std.fmt.parseInt(u64, target_id[2..], 16) catch h64(target_id))
+                    else
+                        h64(target_id);
+                    return self.makeScalarInst(.{ .FromId = target_hash });
                 }
 
                 // Parse argument list

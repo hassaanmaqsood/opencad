@@ -18,6 +18,8 @@ export interface DifferentialProbeData {
   word1: string;
   word2: string;
   hex192: string;
+  feature_id?: string | null;
+  branch_id?: string | null;
   from_id: string;
 }
 
@@ -68,6 +70,7 @@ export class SurfaceProbePanel {
       <span class="probe-k">Normal</span><span class="probe-v">(${fmt(data.normal[0])}, ${fmt(data.normal[1])}, ${fmt(data.normal[2])})</span>
       <span class="probe-k">k_min / k_max</span><span class="probe-v">${fmt(data.k_min)} / ${fmt(data.k_max)}</span>
       <span class="probe-k">k_gauss / k_mean</span><span class="probe-v accent">${fmt(data.k_gauss)} / ${fmt(data.k_mean)}</span>
+      ${data.feature_id || data.branch_id ? `<span class="probe-k">IDs</span><span class="probe-v">${data.feature_id ?? '—'} / ${data.branch_id ?? '—'}</span>` : ''}
       <span class="probe-k">TopoId (192-bit)</span><span class="probe-v probe-hex" data-testid="probe-topoid" title="0x${data.hex192}">0x${data.hex192.slice(0, 16)}…${data.hex192.slice(-8)}</span>
     `;
   }

@@ -982,7 +982,7 @@ async function initApp() {
         word1: `0x${hex.slice(16, 32)}`,
         word2: `0x${hex.slice(32, 48)}`,
         hex192: hex,
-        from_id: `from_id("${w0}")`,
+        from_id: `from_id('${w0}')`,
       });
     };
   }

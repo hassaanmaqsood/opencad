@@ -3163,11 +3163,21 @@ pub export fn cdml_probe_triangle(tri_index: u32) u32 {
         }
     }
 
+    var feature_id: ?[]const u8 = null;
+    var branch_id: ?[]const u8 = null;
+    if (cdml.evaluator.active_evaluator) |ev| {
+        if (word0 != 0) feature_id = ev.id_hash_to_name.get(word0);
+        if (word1 != 0) branch_id = ev.id_hash_to_name.get(word1);
+    }
+
+    const fallback_hash: u64 = if (word0 != 0) word0 else word1;
+    const preferred_name: ?[]const u8 = branch_id orelse feature_id;
+
     var buf: std.ArrayList(u8) = .empty;
     errdefer buf.deinit(alloc);
     buf.print(
         alloc,
-        "{{\"tri_index\":{d},\"point\":[{d:.6},{d:.6},{d:.6}],\"normal\":[{d:.6},{d:.6},{d:.6}],\"k_min\":{d:.6},\"k_max\":{d:.6},\"k_gauss\":{d:.6},\"k_mean\":{d:.6},\"word0\":\"0x{x:0>16}\",\"word1\":\"0x{x:0>16}\",\"word2\":\"0x{x:0>16}\",\"hex192\":\"{x:0>16}{x:0>16}{x:0>16}\",\"from_id\":\"from_id(\\\"0x{x:0>16}\\\")\"}}",
+        "{{\"tri_index\":{d},\"point\":[{d:.6},{d:.6},{d:.6}],\"normal\":[{d:.6},{d:.6},{d:.6}],\"k_min\":{d:.6},\"k_max\":{d:.6},\"k_gauss\":{d:.6},\"k_mean\":{d:.6},\"word0\":\"0x{x:0>16}\",\"word1\":\"0x{x:0>16}\",\"word2\":\"0x{x:0>16}\",\"hex192\":\"{x:0>16}{x:0>16}{x:0>16}\",\"feature_id\":",
         .{
             tri_index,
             cx,
@@ -3186,9 +3196,24 @@ pub export fn cdml_probe_triangle(tri_index: u32) u32 {
             word0,
             word1,
             word2,
-            word0,
         },
     ) catch return 0;
+    if (feature_id) |fid| {
+        buf.print(alloc, "\"{s}\"", .{fid}) catch return 0;
+    } else {
+        buf.appendSlice(alloc, "null") catch return 0;
+    }
+    buf.appendSlice(alloc, ",\"branch_id\":") catch return 0;
+    if (branch_id) |bid| {
+        buf.print(alloc, "\"{s}\"", .{bid}) catch return 0;
+    } else {
+        buf.appendSlice(alloc, "null") catch return 0;
+    }
+    if (preferred_name) |nm| {
+        buf.print(alloc, ",\"from_id\":\"from_id('{s}')\"}}", .{nm}) catch return 0;
+    } else {
+        buf.print(alloc, ",\"from_id\":\"from_id('0x{x:0>16}')\"}}", .{fallback_hash}) catch return 0;
+    }
 
     wasm_probe_buf = buf.toOwnedSlice(alloc) catch return 0;
     return @intCast(wasm_probe_buf.?.len);
@@ -3991,8 +4016,25 @@ test "cdml_probe_triangle returns exact planar & cylindrical curvature and 192-b
     const p_json = p_ptr[0..get_probe_triangle_len()];
     try std.testing.expect(std.mem.indexOf(u8, p_json, "\"k_gauss\":0.000000") != null);
     try std.testing.expect(std.mem.indexOf(u8, p_json, "\"k_mean\":0.000000") != null);
-    try std.testing.expect(std.mem.indexOf(u8, p_json, "\"from_id\":\"from_id(\\\"0x") != null);
+    try std.testing.expect(std.mem.indexOf(u8, p_json, "\"feature_id\":\"b1\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, p_json, "\"from_id\":\"from_id('") != null);
     try std.testing.expect(std.mem.indexOf(u8, p_json, "\"hex192\":\"") != null);
+
+    // Verify BOTH named from_id('b1') AND hex fallback from_id('0x...') evaluate with status 0
+    const b1_hash = autodiff.h64("b1");
+    var pred_hex_buf: [768]u8 = undefined;
+    const pred_hex_doc = try std.fmt.bufPrint(
+        &pred_hex_buf,
+        \\<cdml version="1.1" units="mm"><body>
+        \\<sketch id="s1" chart="XY"><wire id="w1" closed="true" role="outer"><polyline pts="0 0; 20 0; 20 20; 0 20"/></wire></sketch>
+        \\<brep id="b1"><sweep id="sw1" sketch="s1" cap-ends="true"><trajectory><translate x="0" y="0" z-expr="15 * v"/></trajectory></sweep></brep>
+        \\<probe id="p_named" type="face-mean" target="b1" face-predicate="from_id('b1')" quantity="1"/>
+        \\<probe id="p_hex" type="face-mean" target="b1" face-predicate="from_id('0x{x:0>16}')" quantity="1"/>
+        \\</body><exports><tessellate target="b1"/></exports></cdml>
+    ,
+        .{b1_hash},
+    );
+    try std.testing.expectEqual(@as(u32, 0), cdml_eval_document(pred_hex_doc.ptr, pred_hex_doc.len));
 
     // 2. Cylindrical solid R=10 mm: lateral face |k_mean| ~ 1/(2*R) = 0.05 (when analytic curvature is set)
     const cyl_doc =

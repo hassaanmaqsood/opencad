@@ -12,9 +12,8 @@ const showFooter = computed(() => route.path.includes('/announcements/'));
       OpenCAD is a solo Apache-2.0 project that merges B-Rep, CSG, and implicit fields with zero cloud and zero GPU.
     </p>
     <div class="author-support-links">
-      <a href="https://github.com/sponsors/hassaanmaqsood" target="_blank" rel="noopener">GitHub Sponsors</a>
-      <!-- TODO: Replace href with your Buy Me a Coffee URL. -->
-      <a :href="withBase('/sponsor')">Buy Me a Coffee</a>
+      <a href="https://hassaanmaqsood.gumroad.com/l/bncki" target="_blank" rel="noopener">Support on Gumroad</a>
+      <a :href="withBase('/sponsor')">Kernel Backer</a>
       <a :href="withBase('/work-with-me')">Work With Me</a>
     </div>
   </footer>

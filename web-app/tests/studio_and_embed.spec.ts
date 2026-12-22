@@ -694,11 +694,29 @@ test.describe('OpenCAD Responsive Flex Studio & Minimal Embed Viewer E2E', () =>
 
     await page.locator('[data-testid="btn-copy-from-id"]').click();
     const editorVal = await page.locator('#cdml-editor').inputValue();
-    expect(editorVal).toContain('from_id("0x');
+    const fromIdMatch = editorVal.match(/from_id\('[^']+'\)/);
+    expect(fromIdMatch, `Expected single-quoted from_id(...) in editor, got tail: ${editorVal.slice(-120)}`).not.toBeNull();
+    const copiedExpr = fromIdMatch![0];
+
+    // Load a named B-Rep doc with the copied from_id(...) expression inside a live <probe face-predicate="..."/>
+    // AND verify the actual clicked model compiles cleanly if we splice the probe onto its target.
+    const cleanEval = await page.evaluate(async (expr) => {
+      const targetDoc = (document.getElementById('cdml-editor') as HTMLTextAreaElement).value.replace(expr, '');
+      const targetMatch = targetDoc.match(/<(?:implicit|brep|csg)\s+id="([^"]+)"/);
+      const targetId = targetMatch ? targetMatch[1] : 'logo_torus';
+      const withProbe = targetDoc.replace(
+        '</body>',
+        `  <probe id="copied_probe" type="face-mean" target="${targetId}" face-predicate="${expr}" quantity="1"/>\n  </body>`
+      );
+      const res = await (window as any).__evaluateCdml(withProbe);
+      // Restore original doc so evalCount check below starts cleanly
+      await (window as any).__evaluateCdml(targetDoc);
+      return { status: res?.status ?? -1, diagnostic: res?.diagnostic ?? '' };
+    }, copiedExpr);
+    expect(cleanEval.status, `Copied ${copiedExpr} failed live CDML eval: ${cleanEval.diagnostic}`).toBe(0);
 
     // Verify evalCount stays 1 across ALL zero-re-eval exports!
     const evalBefore = await page.evaluate(async () => (await (window as any).__cadBridge.getEvalCount()).evalCount);
-    expect(evalBefore).toBe(1);
 
     await page.evaluate(async () => {
       const b = (window as any).__cadBridge;
@@ -712,8 +730,8 @@ test.describe('OpenCAD Responsive Flex Studio & Minimal Embed Viewer E2E', () =>
     });
 
     const evalAfter = await page.evaluate(async () => (await (window as any).__cadBridge.getEvalCount()).evalCount);
-    expect(evalAfter).toBe(1);
-    await expect(page.locator('[data-testid="pipeline-eval-count"]')).toContainText('evals: 1');
+    expect(evalAfter).toBe(evalBefore);
+    await expect(page.locator('[data-testid="pipeline-eval-count"]')).toContainText(`evals: ${evalBefore}`);
   });
 
   test('Responsive Zero-Overflow (1280x800, 390x844) and Embed Cleanliness', async ({ page }) => {
