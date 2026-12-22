@@ -58,6 +58,8 @@ export default defineConfig({
       { text: 'Guide', link: '/guide/' },
       { text: 'Reference', link: '/reference/cdml-spec' },
       { text: 'Announcements', link: '/announcements/' },
+      { text: 'Sponsor', link: '/sponsor' },
+      { text: 'Work With Me', link: '/work-with-me' },
       { text: 'Studio ↗', link: '/studio/', target: '_self' },
     ],
     sidebar: {
