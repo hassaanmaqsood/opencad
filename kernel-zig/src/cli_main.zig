@@ -1146,6 +1146,7 @@ pub fn main(init: std.process.Init) !u8 {
 
     k.kernel_init();
     defer _ = k.cad_kernel_deinit();
+    defer _ = k.cad_kernel_clear();
 
     if (opts.config_path) |cfg_path| {
         const cfg_bytes = std.Io.Dir.cwd().readFileAlloc(io, cfg_path, alloc, .limited(1024 * 1024)) catch |err| {

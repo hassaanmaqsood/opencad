@@ -149,8 +149,9 @@ pub const PartEdgeMesh = struct {
         const n_raw_tris = indices.len / 3;
         if (n_raw_verts == 0 or n_raw_tris == 0) return mesh;
 
-        // 1. Spatial vertex welding (quantized to 1e-4 mm)
-        const QuantKey = struct { qx: i32, qy: i32, qz: i32 };
+        // 1. Spatial vertex welding (quantized to 1e-5 mm with bin-boundary neighbor check
+        //    so coincident seam vertices across u=0/u=2pi or boolean cuts always weld within 1e-5 mm)
+        const QuantKey = struct { qx: i64, qy: i64, qz: i64 };
         var vmap = std.AutoHashMap(QuantKey, u32).init(allocator);
         defer vmap.deinit();
         try vmap.ensureTotalCapacity(@intCast(n_raw_verts));
@@ -158,22 +159,68 @@ pub const PartEdgeMesh = struct {
         const remap = try allocator.alloc(u32, n_raw_verts);
         defer allocator.free(remap);
 
+        const weld_eps: f64 = 1e-5;
+        const weld_eps2: f64 = weld_eps * weld_eps;
+        const weld_scale: f64 = 1e5;
+
         for (0..n_raw_verts) |i| {
             const x: f64 = positions[3 * i];
             const y: f64 = positions[3 * i + 1];
             const z: f64 = positions[3 * i + 2];
+            const sx = x * weld_scale;
+            const sy = y * weld_scale;
+            const sz = z * weld_scale;
+            const rx = @round(sx);
+            const ry = @round(sy);
+            const rz = @round(sz);
             const key = QuantKey{
-                .qx = @intFromFloat(@round(x * 1e4)),
-                .qy = @intFromFloat(@round(y * 1e4)),
-                .qz = @intFromFloat(@round(z * 1e4)),
+                .qx = @intFromFloat(rx),
+                .qy = @intFromFloat(ry),
+                .qz = @intFromFloat(rz),
             };
-            const gop = try vmap.getOrPut(key);
-            if (!gop.found_existing) {
+            if (vmap.get(key)) |existing| {
+                remap[i] = existing;
+                continue;
+            }
+            // Check immediate adjacent quantization bins when near a 0.5-cell boundary to prevent
+            // f32 seam ulp jitter (e.g. 5e-6 mm across u=0 / u=2pi) from splitting coincident vertices.
+            const dx_alt: i64 = if (sx - rx > 0.25) 1 else if (sx - rx < -0.25) -1 else 0;
+            const dy_alt: i64 = if (sy - ry > 0.25) 1 else if (sy - ry < -0.25) -1 else 0;
+            const dz_alt: i64 = if (sz - rz > 0.25) 1 else if (sz - rz < -0.25) -1 else 0;
+            var matched: ?u32 = null;
+            if (dx_alt != 0 or dy_alt != 0 or dz_alt != 0) {
+                const dxs = [2]i64{ 0, dx_alt };
+                const dys = [2]i64{ 0, dy_alt };
+                const dzs = [2]i64{ 0, dz_alt };
+                outer: for (dxs) |ox| {
+                    if (ox != 0 and dx_alt == 0) continue;
+                    for (dys) |oy| {
+                        if (oy != 0 and dy_alt == 0) continue;
+                        for (dzs) |oz| {
+                            if (oz != 0 and dz_alt == 0) continue;
+                            if (ox == 0 and oy == 0 and oz == 0) continue;
+                            if (vmap.get(.{ .qx = key.qx + ox, .qy = key.qy + oy, .qz = key.qz + oz })) |cand| {
+                                const cv = mesh.verts.items[cand];
+                                const ddx = cv.x - x;
+                                const ddy = cv.y - y;
+                                const ddz = cv.z - z;
+                                if (ddx * ddx + ddy * ddy + ddz * ddz <= weld_eps2) {
+                                    matched = cand;
+                                    break :outer;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if (matched) |m_idx| {
+                remap[i] = m_idx;
+            } else {
                 const idx: u32 = @intCast(mesh.verts.items.len);
                 try mesh.verts.append(allocator, .{ .x = x, .y = y, .z = z });
-                gop.value_ptr.* = idx;
+                try vmap.put(key, idx);
+                remap[i] = idx;
             }
-            remap[i] = gop.value_ptr.*;
         }
 
         // Track kept triangle -> original face_id mapping
@@ -199,8 +246,8 @@ pub const PartEdgeMesh = struct {
             }
         }
 
-        // 2. O(1) directed edge adjacency hash map
-        const EdgeKey = struct { a: u32, b: u32 };
+        // 2. O(1) undirected spatial edge adjacency hash map
+        const EdgeKey = struct { lo: u32, hi: u32 };
         var emap = std.AutoHashMap(EdgeKey, u32).init(allocator);
         defer emap.deinit();
         try emap.ensureTotalCapacity(@intCast(mesh.tris.items.len * 2));
@@ -213,9 +260,12 @@ pub const PartEdgeMesh = struct {
                 .{ tri.i2, tri.i0 },
             };
             for (pairs) |p| {
-                if (emap.get(.{ .a = p[1], .b = p[0] })) |rev_idx| {
-                    mesh.edges.items[rev_idx].tri_b = t_idx;
-                    mesh.edges.items[rev_idx].flags &= ~EDGE_BOUNDARY;
+                const ek = EdgeKey{ .lo = @min(p[0], p[1]), .hi = @max(p[0], p[1]) };
+                if (emap.get(ek)) |ex_idx| {
+                    if (mesh.edges.items[ex_idx].tri_b == NONE_IDX) {
+                        mesh.edges.items[ex_idx].tri_b = t_idx;
+                        mesh.edges.items[ex_idx].flags &= ~EDGE_BOUNDARY;
+                    }
                 } else {
                     const ei: u32 = @intCast(mesh.edges.items.len);
                     try mesh.edges.append(allocator, .{
@@ -225,23 +275,30 @@ pub const PartEdgeMesh = struct {
                         .tri_b = NONE_IDX,
                         .flags = EDGE_BOUNDARY,
                     });
-                    try emap.put(.{ .a = p[0], .b = p[1] }, ei);
+                    try emap.put(ek, ei);
                 }
             }
         }
 
-        // 3. Crease & BREP_EXPLICIT classification
-        const cos_thresh = @cos(crease_angle_deg * (std.math.pi / 180.0));
+        // 3. Position-welded geometric dihedral classification:
+        //    - Reject strictly coplanar edges (theta < 1.0 deg) even if TopoId differs
+        //    - Reject smooth parametric seams (theta < crease_angle_deg)
+        //    - Only classify EDGE_CREASE / EDGE_BREP_EXPLICIT on genuine geometric creases
+        const coplanar_eps_rad: f64 = 1.0 * (std.math.pi / 180.0);
+        const crease_rad: f64 = @max(crease_angle_deg, 1.0) * (std.math.pi / 180.0);
         const has_fids = kept_fids.items.len == mesh.tris.items.len;
         for (mesh.edges.items) |*e| {
             if ((e.flags & EDGE_BOUNDARY) != 0) continue;
             const na = mesh.normals.items[e.tri_a];
             const nb = mesh.normals.items[e.tri_b];
-            if (na.dot(nb) < cos_thresh) {
+            if (na.dot(na) < 1e-12 or nb.dot(nb) < 1e-12) continue;
+            const theta = std.math.acos(std.math.clamp(na.dot(nb), -1.0, 1.0));
+            if (theta < coplanar_eps_rad) continue;
+            if (theta >= crease_rad) {
                 e.flags |= EDGE_CREASE;
-            }
-            if (has_fids and !std.meta.eql(kept_fids.items[e.tri_a], kept_fids.items[e.tri_b])) {
-                e.flags |= EDGE_BREP_EXPLICIT;
+                if (has_fids and !std.meta.eql(kept_fids.items[e.tri_a], kept_fids.items[e.tri_b])) {
+                    e.flags |= EDGE_BREP_EXPLICIT;
+                }
             }
         }
 
@@ -249,12 +306,17 @@ pub const PartEdgeMesh = struct {
     }
 
     pub fn classifySilhouettes(self: *PartEdgeMesh, view_dir: Vec3) void {
+        const cos_coplanar = @cos(1.0 * (std.math.pi / 180.0));
         for (self.edges.items) |*e| {
             e.flags &= ~EDGE_SILHOUETTE;
             if ((e.flags & EDGE_BOUNDARY) != 0) continue;
-            const front_a = self.normals.items[e.tri_a].dot(view_dir) > 0.0;
-            const front_b = self.normals.items[e.tri_b].dot(view_dir) > 0.0;
-            if (front_a != front_b) {
+            const na = self.normals.items[e.tri_a];
+            const nb = self.normals.items[e.tri_b];
+            // Strictly coplanar faces cannot form a geometric silhouette
+            if (na.dot(nb) > cos_coplanar) continue;
+            const da = na.dot(view_dir);
+            const db = nb.dot(view_dir);
+            if ((da > 1e-9 and db <= 1e-9) or (db > 1e-9 and da <= 1e-9)) {
                 e.flags |= EDGE_SILHOUETTE;
             }
         }
@@ -1175,5 +1237,243 @@ test "a3drlib Zig port: EDGE_SILHOUETTE emits 6 silhouette segments on cube cont
     for (segs.items) |s| {
         try std.testing.expect(s.visible);
         try std.testing.expectEqual(HlrLayer.silhouette, s.layer);
+    }
+}
+
+test "test_hlr_no_coplanar_or_seam_edges" {
+    const alloc = std.testing.allocator;
+    const section_mod = @import("section.zig");
+    const raster_mod = @import("raster.zig");
+
+    // 1. Planar square plate ([-20, 20] x [-20, 20] x [0, 10]) with circular through-hole (r=8, N=24)
+    //    Deliberately assign DIFFERENT TopoIds to adjacent coplanar top/bottom triangles AND
+    //    duplicate vertices with 3e-6 mm jitter along the u=0/u=2pi bore seam.
+    {
+        const N: usize = 24;
+        const R: f64 = 8.0;
+        const H: f64 = 10.0;
+        var pos: std.ArrayList(f32) = .empty;
+        defer pos.deinit(alloc);
+        var idx: std.ArrayList(u32) = .empty;
+        defer idx.deinit(alloc);
+        var fids: std.ArrayList(TopoId) = .empty;
+        defer fids.deinit(alloc);
+
+        const pushTri = struct {
+            fn f(
+                a: std.mem.Allocator,
+                p: *std.ArrayList(f32),
+                ix: *std.ArrayList(u32),
+                fd: *std.ArrayList(TopoId),
+                v0: [3]f64,
+                v1: [3]f64,
+                v2: [3]f64,
+                fid_idx: u32,
+            ) !void {
+                const base: u32 = @intCast(p.items.len / 3);
+                try p.appendSlice(a, &[_]f32{
+                    @floatCast(v0[0]), @floatCast(v0[1]), @floatCast(v0[2]),
+                    @floatCast(v1[0]), @floatCast(v1[1]), @floatCast(v1[2]),
+                    @floatCast(v2[0]), @floatCast(v2[1]), @floatCast(v2[2]),
+                });
+                try ix.appendSlice(a, &[_]u32{ base, base + 1, base + 2 });
+                try fd.append(a, TopoId.init(1, 1, @intFromEnum(topo_id.SubshapeType.Face), 0, fid_idx));
+            }
+        }.f;
+
+        // Outer boundary ring mapped onto square [-20, 20]^2 with N segments matching the hole ring
+        var outer_pts: [N][2]f64 = undefined;
+        var inner_pts: [N][2]f64 = undefined;
+        for (0..N) |i| {
+            const th = (2.0 * std.math.pi * @as(f64, @floatFromInt(i))) / @as(f64, @floatFromInt(N));
+            const c = @cos(th);
+            const s = @sin(th);
+            inner_pts[i] = .{ R * c, R * s };
+            const m = @max(@abs(c), @abs(s));
+            outer_pts[i] = .{ 20.0 * (c / m), 20.0 * (s / m) };
+        }
+
+        for (0..N) |i| {
+            const ni = (i + 1) % N;
+            const o0 = outer_pts[i];
+            const o1 = outer_pts[ni];
+            const h0 = inner_pts[i];
+            const h1 = inner_pts[ni];
+            // Simulate UV seam vertex duplication + tiny 3e-6 mm f32 jitter on last segment
+            const jitter: f64 = if (ni == 0) 3e-6 else 0.0;
+
+            // Top flat face (z = H) with DISTINCT TopoIds per triangle (simulating boolean splits)
+            try pushTri(alloc, &pos, &idx, &fids, .{ o0[0], o0[1], H }, .{ o1[0], o1[1], H }, .{ h1[0] + jitter, h1[1], H }, @intCast(100 + 2 * i));
+            try pushTri(alloc, &pos, &idx, &fids, .{ o0[0], o0[1], H }, .{ h1[0] + jitter, h1[1], H }, .{ h0[0], h0[1], H }, @intCast(101 + 2 * i));
+
+            // Bottom flat face (z = 0) with DISTINCT TopoIds per triangle
+            try pushTri(alloc, &pos, &idx, &fids, .{ o0[0], o0[1], 0 }, .{ h1[0] + jitter, h1[1], 0 }, .{ o1[0], o1[1], 0 }, @intCast(200 + 2 * i));
+            try pushTri(alloc, &pos, &idx, &fids, .{ o0[0], o0[1], 0 }, .{ h0[0], h0[1], 0 }, .{ h1[0] + jitter, h1[1], 0 }, @intCast(201 + 2 * i));
+
+            // Outer side wall
+            try pushTri(alloc, &pos, &idx, &fids, .{ o0[0], o0[1], 0 }, .{ o1[0], o1[1], 0 }, .{ o1[0], o1[1], H }, @intCast(300 + i));
+            try pushTri(alloc, &pos, &idx, &fids, .{ o0[0], o0[1], 0 }, .{ o1[0], o1[1], H }, .{ o0[0], o0[1], H }, @intCast(300 + i));
+
+            // Inner circular bore wall (with distinct TopoId across seam i==0 vs i==N-1)
+            const bore_fid: u32 = if (i < N / 2) 400 else 401;
+            try pushTri(alloc, &pos, &idx, &fids, .{ h0[0], h0[1], 0 }, .{ h1[0] + jitter, h1[1], H }, .{ h1[0] + jitter, h1[1], 0 }, bore_fid);
+            try pushTri(alloc, &pos, &idx, &fids, .{ h0[0], h0[1], 0 }, .{ h0[0], h0[1], H }, .{ h1[0] + jitter, h1[1], H }, bore_fid);
+        }
+
+        var mesh = try PartEdgeMesh.buildFromTessellation(alloc, pos.items, idx.items, fids.items, 35.0);
+        defer mesh.deinit();
+        mesh.classifySilhouettes(ViewBasis.fromPreset(.iso).dir);
+
+        // Must be completely watertight (0 open boundary edges across UV seam!)
+        try std.testing.expectEqual(@as(u32, 0), mesh.countBoundaryEdges());
+
+        var stray_top_bot_coplanar: usize = 0;
+        var stray_bore_seam_crease: usize = 0;
+        for (mesh.edges.items) |e| {
+            const va = mesh.verts.items[e.v0];
+            const vb = mesh.verts.items[e.v1];
+            const na = mesh.normals.items[e.tri_a];
+            const nb = mesh.normals.items[e.tri_b];
+            const dot_ab = std.math.clamp(na.dot(nb), -1.0, 1.0);
+            const theta_deg = std.math.acos(dot_ab) * (180.0 / std.math.pi);
+
+            // Any edge strictly inside top/bottom flat faces (coplanar) must have ZERO flags
+            const on_top = @abs(va.z - H) < 1e-3 and @abs(vb.z - H) < 1e-3;
+            const on_bot = @abs(va.z) < 1e-3 and @abs(vb.z) < 1e-3;
+            if ((on_top or on_bot) and theta_deg < 1.0) {
+                if ((e.flags & EDGE_ALL_PART) != 0) stray_top_bot_coplanar += 1;
+            }
+
+            // Longitudinal bore wall edges (radius ~ R, spanning Z) must have ZERO crease/explicit/boundary flags
+            const ra = @sqrt(va.x * va.x + va.y * va.y);
+            const rb = @sqrt(vb.x * vb.x + vb.y * vb.y);
+            if (@abs(ra - R) < 0.05 and @abs(rb - R) < 0.05 and @abs(va.z - vb.z) > 1.0) {
+                if ((e.flags & (EDGE_BOUNDARY | EDGE_CREASE | EDGE_BREP_EXPLICIT)) != 0) {
+                    stray_bore_seam_crease += 1;
+                }
+            }
+        }
+        try std.testing.expectEqual(@as(usize, 0), stray_top_bot_coplanar);
+        try std.testing.expectEqual(@as(usize, 0), stray_bore_seam_crease);
+
+        // 3. 3D cutaway cap at Z = 5.0 mm must emit ZERO internal triangulation diagonals
+        var sliced = try section_mod.sliceMeshByPlane(alloc, pos.items, idx.items, .{ 0, 0, 5.0 }, .{ 0, 0, 1 });
+        defer sliced.outline.deinit(alloc);
+        var stray_cap_diag: usize = 0;
+        for (sliced.outline.items) |seg| {
+            const r0 = @sqrt(seg.u0 * seg.u0 + seg.v0 * seg.v0);
+            const r1 = @sqrt(seg.u1 * seg.u1 + seg.v1 * seg.v1);
+            const on_outer = (@abs(@max(@abs(seg.u0), @abs(seg.v0)) - 20.0) < 0.05) and
+                (@abs(@max(@abs(seg.u1), @abs(seg.v1)) - 20.0) < 0.05);
+            const on_hole = (@abs(r0 - R) < 0.1) and (@abs(r1 - R) < 0.1);
+            if (!on_outer and !on_hole) stray_cap_diag += 1;
+        }
+        try std.testing.expectEqual(@as(usize, 0), stray_cap_diag);
+
+        const cut_png = try raster_mod.renderCutawayToImage(
+            alloc,
+            &mesh,
+            pos.items,
+            idx.items,
+            ViewBasis.fromPreset(.iso),
+            .{ 0, 0, 5.0 },
+            .{ 0, 0, 1 },
+            2.0,
+            45.0,
+            160,
+            120,
+            .png,
+            EDGE_ALL_PART,
+            raster_mod.FLAG_SHADED,
+        );
+        defer alloc.free(cut_png);
+        try std.testing.expect(cut_png.len > 64);
+    }
+
+    // 2. Smooth helical coil tube (with duplicated u=0/u=2pi seam vertices & distinct TopoIds)
+    //    must have ZERO longitudinal seam crease/explicit/boundary edges along the tube wall.
+    {
+        const NU: usize = 24;
+        const NV: usize = 48;
+        const R_coil: f64 = 12.0;
+        const r_wire: f64 = 1.5;
+        const pitch: f64 = 8.0;
+        var pos: std.ArrayList(f32) = .empty;
+        defer pos.deinit(alloc);
+        var idx: std.ArrayList(u32) = .empty;
+        defer idx.deinit(alloc);
+        var fids: std.ArrayList(TopoId) = .empty;
+        defer fids.deinit(alloc);
+
+        const coilPt = struct {
+            fn f(iu: usize, iv: usize) [3]f64 {
+                const u = (2.0 * std.math.pi * @as(f64, @floatFromInt(iu))) / @as(f64, @floatFromInt(NU));
+                const v = @as(f64, @floatFromInt(iv)) / @as(f64, @floatFromInt(NV));
+                const phi = 2.0 * std.math.pi * 2.0 * v;
+                const rad = R_coil + r_wire * @cos(u);
+                const z = pitch * 2.0 * v + r_wire * @sin(u);
+                return .{ rad * @cos(phi), rad * @sin(phi), z };
+            }
+        }.f;
+
+        // Emit tube strips with duplicated vertices at iu==NU (u=2pi) to explicitly test UV seam welding
+        for (0..NV) |iv| {
+            for (0..NU) |iu| {
+                const p00 = coilPt(iu, iv);
+                const p10 = coilPt(iu + 1, iv);
+                const p11 = coilPt(iu + 1, iv + 1);
+                const p01 = coilPt(iu, iv + 1);
+                const base: u32 = @intCast(pos.items.len / 3);
+                try pos.appendSlice(alloc, &[_]f32{
+                    @floatCast(p00[0]), @floatCast(p00[1]), @floatCast(p00[2]),
+                    @floatCast(p10[0]), @floatCast(p10[1]), @floatCast(p10[2]),
+                    @floatCast(p11[0]), @floatCast(p11[1]), @floatCast(p11[2]),
+                    @floatCast(p01[0]), @floatCast(p01[1]), @floatCast(p01[2]),
+                });
+                try idx.appendSlice(alloc, &[_]u32{ base, base + 1, base + 2, base, base + 2, base + 3 });
+                const tid = TopoId.init(2, 2, @intFromEnum(topo_id.SubshapeType.Face), 0, if (iu < NU / 2) 1 else 2);
+                try fids.append(alloc, tid);
+                try fids.append(alloc, tid);
+            }
+        }
+        // Cap ends so tube is closed
+        for ([2]usize{ 0, NV }) |iv_cap| {
+            const v = @as(f64, @floatFromInt(iv_cap)) / @as(f64, @floatFromInt(NV));
+            const phi = 2.0 * std.math.pi * 2.0 * v;
+            const ctr = [3]f64{ R_coil * @cos(phi), R_coil * @sin(phi), pitch * 2.0 * v };
+            for (0..NU) |iu| {
+                const pa = coilPt(iu, iv_cap);
+                const pb = coilPt(iu + 1, iv_cap);
+                const base: u32 = @intCast(pos.items.len / 3);
+                try pos.appendSlice(alloc, &[_]f32{
+                    @floatCast(ctr[0]), @floatCast(ctr[1]), @floatCast(ctr[2]),
+                    @floatCast(pa[0]),  @floatCast(pa[1]),  @floatCast(pa[2]),
+                    @floatCast(pb[0]),  @floatCast(pb[1]),  @floatCast(pb[2]),
+                });
+                if (iv_cap == 0) {
+                    try idx.appendSlice(alloc, &[_]u32{ base, base + 2, base + 1 });
+                } else {
+                    try idx.appendSlice(alloc, &[_]u32{ base, base + 1, base + 2 });
+                }
+                try fids.append(alloc, TopoId.init(2, 2, @intFromEnum(topo_id.SubshapeType.Face), 0, if (iv_cap == 0) 10 else 11));
+            }
+        }
+
+        var coil_mesh = try PartEdgeMesh.buildFromTessellation(alloc, pos.items, idx.items, fids.items, 35.0);
+        defer coil_mesh.deinit();
+
+        try std.testing.expectEqual(@as(u32, 0), coil_mesh.countBoundaryEdges());
+
+        // Every EDGE_CREASE / EDGE_BREP_EXPLICIT on the coil must lie strictly on the two end caps (not along the smooth tube wall!)
+        var wall_seam_creases: usize = 0;
+        for (coil_mesh.edges.items) |e| {
+            if ((e.flags & (EDGE_BOUNDARY | EDGE_CREASE | EDGE_BREP_EXPLICIT)) == 0) continue;
+            const va = coil_mesh.verts.items[e.v0];
+            const vb = coil_mesh.verts.items[e.v1];
+            const near_start = va.z < r_wire + 0.5 and vb.z < r_wire + 0.5;
+            const near_end = va.z > pitch * 2.0 - r_wire - 0.5 and vb.z > pitch * 2.0 - r_wire - 0.5;
+            if (!near_start and !near_end) wall_seam_creases += 1;
+        }
+        try std.testing.expectEqual(@as(usize, 0), wall_seam_creases);
     }
 }

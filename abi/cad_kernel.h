@@ -242,6 +242,12 @@ size_t get_autofix_len(void);
 uint32_t cdml_get_materials_json(uint32_t* out_ptr, uint32_t* out_len);
 
 /**
+ * @brief Clear active model, solid, tessellation, HLR, and export buffers while
+ * keeping the initialized kernel session and runtime configuration alive.
+ */
+cad_status_t cad_kernel_clear(void);
+
+/**
  * @brief Deinitialize the CAD kernel subsystem and reclaim all registry memory.
  */
 cad_status_t cad_kernel_deinit(void);

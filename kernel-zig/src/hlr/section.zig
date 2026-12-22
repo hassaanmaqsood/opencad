@@ -320,7 +320,7 @@ pub fn computeSectionSlice(
                 clipped.pos.items,
                 clipped.idx.items,
                 null,
-                25.0,
+                35.0,
             );
             defer bg_mesh.deinit();
 

@@ -2687,12 +2687,27 @@ fn flipCoplanarSlivers(
 
             const ar_old = @max(surface_brep.triAspectRatio(pu, pv, pa), surface_brep.triAspectRatio(pv, pu, pb));
             const ar_new = @max(surface_brep.triAspectRatio(pa, pb, pv), surface_brep.triAspectRatio(pb, pa, pu));
+            const is_coplanar = (l0 > 1e-11 and l1 > 1e-11 and
+                n0.dot(n1) >= 0.9999 * l0 * l1 and
+                na.dot(nb) >= 0.9999 * la * lb);
+            const uv_has_seam = (u < seam_vert_flags.len and seam_vert_flags[u] == 3) or
+                (v < seam_vert_flags.len and seam_vert_flags[v] == 3);
+            const ab_len = pb.sub(pa).length();
+            const plane_dist = if (l0 > 1e-12) @abs(pb.sub(pu).dot(n0)) / l0 else 1e9;
+            const sliver_geom_ok = is_coplanar or (uv_has_seam and
+                n0.dot(n1) >= 0.95 * l0 * l1 and
+                na.dot(nb) >= 0.95 * la * lb and
+                plane_dist <= 0.005 * @min(uv_len, ab_len));
+            const obtuse_geom_ok = is_coplanar or (uv_has_seam and
+                n0.dot(n1) >= 0.80 * l0 * l1 and
+                na.dot(nb) >= 0.90 * la * lb and
+                plane_dist <= 0.01 * @min(uv_len, ab_len));
             const sliver_ar_fix = (allow_ar_flips and same_operand and diag_distinct_q and !coplanar_zero_fix and ar_old > 15.0 and l0 > 1e-11 and l1 > 1e-11 and
-                n0.dot(n1) >= 0.85 * l0 * l1 and
+                sliver_geom_ok and
                 na.dot(ref_n) > 0.25 * la * ref_l and nb.dot(ref_n) > 0.25 * lb * ref_l and
                 ar_new < ar_old * 0.72);
             const obtuse_cap_fix = (allow_ar_flips and same_operand and diag_distinct_q and !coplanar_zero_fix and ar_old > 25.0 and uv_is_longest and l0 > 1e-11 and l1 > 1e-11 and
-                n0.dot(n1) >= 0.50 * l0 * l1 and na.dot(nb) >= 0.80 * la * lb and
+                obtuse_geom_ok and
                 na.dot(ref_n) > 0.25 * la * ref_l and nb.dot(ref_n) > 0.25 * lb * ref_l and
                 ar_new < ar_old * 0.65);
 

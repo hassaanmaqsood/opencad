@@ -563,11 +563,11 @@ pub fn renderSection2DToImage(
         drawAntiAliasedSegment(rgb, width, height, p0[0], p0[1], p1[0], p1[1], 0.85 * stroke_base, 0x94, 0xA3, 0xB8, dash);
     }
 
-    // 2. ANSI31 cross-hatch lines (technical blueprint cobalt-slate)
+    // 2. ANSI31 cross-hatch lines (Monograph Cobalt Azure #0C71E4)
     for (sec.hatch.items) |h| {
         const p0 = xf.toPx(h.u0, h.v0);
         const p1 = xf.toPx(h.u1, h.v1);
-        drawAntiAliasedSegment(rgb, width, height, p0[0], p0[1], p1[0], p1[1], 1.0 * stroke_base, 0x25, 0x63, 0xEB, 0);
+        drawAntiAliasedSegment(rgb, width, height, p0[0], p0[1], p1[0], p1[1], 1.0 * stroke_base, 0x0C, 0x71, 0xE4, 0);
     }
 
     // 3. Bold section cut contour outline
@@ -939,7 +939,8 @@ pub fn renderCutawayToImage(
     const stroke_base = @max(1.0, @as(f64, @floatFromInt(@min(width, height))) / 640.0);
     const z_bias: f32 = @floatCast(@max(1e-3, 0.002 * @max(span_x, span_y)));
 
-    // 3. Draw clipped feature edges (clipped to d <= 0 half-space)
+    // 3. Draw clipped feature edges (clipped to d <= 0 half-space; suppress edges lying coplanar on the cut plane
+    //    so only clean outer/hole section contour polylines + ANSI31 cross-hatch appear on the exposed cut cap)
     const mask: u8 = if (edge_mask == 0) hlr.EDGE_ALL_PART else edge_mask;
     for (mesh.edges.items) |e| {
         if ((e.flags & mask) == 0) continue;
@@ -948,6 +949,7 @@ pub fn renderCutawayToImage(
         const da = va.sub(clip_origin).dot(clip_normal);
         const db = vb.sub(clip_origin).dot(clip_normal);
         if (da > 1e-6 and db > 1e-6) continue;
+        if (@abs(da) <= 1e-4 and @abs(db) <= 1e-4) continue;
         if (da > 0.0 and db <= 0.0) {
             const alpha = da / (da - db);
             va = .{
@@ -970,7 +972,7 @@ pub fn renderCutawayToImage(
     for (hatch.items) |h| {
         const pa = toWorldOnCutPlane(sliced.basis, sliced.origin, h.u0, h.v0);
         const pb = toWorldOnCutPlane(sliced.basis, sliced.origin, h.u1, h.v1);
-        drawDepthTestedSegment3D(rgb, zbuf, width, height, view, xf, pa, pb, 1.0 * stroke_base, 0x1D, 0x4E, 0xD8, z_bias * 1.5);
+        drawDepthTestedSegment3D(rgb, zbuf, width, height, view, xf, pa, pb, 1.0 * stroke_base, 0x0C, 0x71, 0xE4, z_bias * 1.5);
     }
     for (sliced.outline.items) |o| {
         const pa = toWorldOnCutPlane(sliced.basis, sliced.origin, o.u0, o.v0);

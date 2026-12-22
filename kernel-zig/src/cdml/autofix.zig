@@ -542,8 +542,9 @@ fn autofixXml(alloc: std.mem.Allocator, src: []const u8) ![]u8 {
         const needs_version = std.mem.eql(u8, tag_name, "cdml") and std.mem.indexOf(u8, attr_str, "version=") == null;
         const needs_units = std.mem.eql(u8, tag_name, "cdml") and std.mem.indexOf(u8, attr_str, "units=") == null;
 
-        // Auto-self-close unclosed leaf tags when not followed by </tag>
-        if (!self_closing and isLeafTag(tag_name) and !nextTagIsClosing(trimmed, k, tag_name)) {
+        // Auto-self-close unclosed leaf tags (and shorthand <chart base="...">) when not followed by </tag>
+        const is_shorthand_chart = std.mem.eql(u8, tag_name, "chart") and std.mem.indexOf(u8, attr_str, "base=") != null;
+        if (!self_closing and (isLeafTag(tag_name) or is_shorthand_chart) and !nextTagIsClosing(trimmed, k, tag_name)) {
             self_closing = true;
         }
 

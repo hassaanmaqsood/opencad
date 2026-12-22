@@ -186,6 +186,38 @@ pub export fn cad_kernel_get_effective_config(out_ptr: ?*u32, out_len: ?*u32) Ca
     return .Ok;
 }
 
+/// Clear all active model, solid, tessellation, HLR, and export state while preserving
+/// the initialized kernel session and runtime configuration baseline for subsequent `cdml()` calls.
+pub export fn cad_kernel_clear() CadStatus {
+    ensureInit() catch return .OutOfMemory;
+    const alloc = memory.getAllocator();
+    if (global_mesh.vertex_count > 0) {
+        _ = cad_mesh_free(&global_mesh);
+    }
+    if (global_slice.vertex_count > 0 or global_slice.triangle_count > 0) {
+        _ = cad_slice_free(&global_slice);
+    }
+    wasm_step_export_buf.clearRetainingCapacity();
+    wasm_stl_export_buf.clearRetainingCapacity();
+    if (wasm_autofix_buf) |old| {
+        alloc.free(old);
+        wasm_autofix_buf = null;
+    }
+    hlr_free_buffers();
+    cached_hlr_segs.clearRetainingCapacity();
+    cached_hlr_pts.clearRetainingCapacity();
+    tess_export.freeDynamicTessBuffer();
+    if (cdml.evaluator.active_evaluator) |*ev| {
+        ev.deinit();
+        cdml.evaluator.active_evaluator = null;
+    }
+    config.resetRuntimeToBase();
+    // Zero the tessellation control header (0x0F0000..0x0F0080) so stale pointers/counts are never read
+    const tess_hdr = memory_map.getMemorySlice(memory_map.TESS_BUFFER_OFFSET, memory_map.TESS_HEADER_SIZE);
+    @memset(tess_hdr, 0);
+    return .Ok;
+}
+
 pub export fn cad_kernel_deinit() CadStatus {
     if (is_initialized) {
         const alloc = memory.getAllocator();
@@ -1784,7 +1816,7 @@ pub export fn cad_hlr_project_view(
         pos_ptr[0..pos_len],
         idx_ptr[0..idx_len],
         fids_slice,
-        25.0,
+        35.0,
     ) catch return .OutOfMemory;
     defer part_mesh.deinit();
 
@@ -3027,6 +3059,20 @@ pub fn buildActivePartEdgeMesh(alloc: std.mem.Allocator) !?HlrMod.PartEdgeMesh {
         break :blk null;
     } else null;
 
+    const is_implicit_solid = blk: {
+        if ((tess_export.active_tess_solid_h >> 62) == 0b10) break :blk true;
+        if (implicit_field.periodic_pack_store.contains(tess_export.active_tess_solid_h)) break :blk true;
+        if (surface_brep.solid_brep_store.getPtr(tess_export.active_tess_solid_h)) |s| {
+            if (s.feature_hash == ((@as(u64, s.solid_id) << 32) | 1)) break :blk true;
+        }
+        break :blk false;
+    };
+    const cfg_crease: f64 = @floatCast(config.runtime.viewport_crease_normals_angle_deg);
+    const crease_angle_deg: f64 = if (is_implicit_solid)
+        @max(45.0, cfg_crease)
+    else
+        35.0;
+
     if (implicit_field.periodic_pack_store.getPtr(tess_export.active_tess_solid_h)) |pack| {
         if (pack.total_tris > 0) {
             var comb_pos: std.ArrayList(f32) = .empty;
@@ -3097,7 +3143,7 @@ pub fn buildActivePartEdgeMesh(alloc: std.mem.Allocator) !?HlrMod.PartEdgeMesh {
                 comb_pos.items,
                 comb_idx.items,
                 if (comb_fids.items.len > 0) comb_fids.items else null,
-                25.0,
+                crease_angle_deg,
             );
         }
     }
@@ -3108,7 +3154,7 @@ pub fn buildActivePartEdgeMesh(alloc: std.mem.Allocator) !?HlrMod.PartEdgeMesh {
         base_pos,
         base_idx,
         fids_slice,
-        25.0,
+        crease_angle_deg,
     );
 }
 
@@ -3450,6 +3496,9 @@ pub export fn hlr_render_active_cutaway_image(
 
     const view = HlrMod.ViewBasis.fromDirAndUp(.{ .x = dx, .y = dy, .z = dz }, .{ .x = ux, .y = uy, .z = uz });
     const mask: u8 = if (edge_mask == 0) HlrMod.EDGE_ALL_PART else @truncate(edge_mask);
+    if ((mask & HlrMod.EDGE_SILHOUETTE) != 0) {
+        part_mesh.classifySilhouettes(view.dir);
+    }
     const fmt: HlrRaster.ImageFormat = switch (format_id) {
         0 => .ppm,
         1 => .bmp,
@@ -3684,4 +3733,37 @@ test "Workstream 2: section_render_active_image, hlr_render_active_cutaway_image
     try std.testing.expect(std.mem.indexOf(u8, diag, "\"element_id\":\"cdml\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, diag, "\"id\":\"cdml\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, diag, "\"fix_hint\":\"") != null);
+}
+
+test "cad_kernel_clear resets active solid & tessellation while preserving runtime config" {
+    _ = cad_kernel_init();
+    defer _ = cad_kernel_deinit();
+
+    const cfg_json = "{\"max_output_triangles\":123456,\"eval_fuel_limit\":9876543}";
+    try std.testing.expectEqual(CadStatus.Ok, cad_kernel_init_json(cfg_json.ptr, cfg_json.len));
+
+    const doc =
+        \\<cdml version="1.1" units="mm">
+        \\  <body>
+        \\    <sketch id="s1" chart="XY"><wire id="w1" closed="true" role="outer"><polyline pts="0 0; 10 0; 10 10; 0 10"/></wire></sketch>
+        \\    <brep id="b1"><sweep id="sw1" sketch="s1" cap-ends="true"><trajectory><translate x="0" y="0" z-expr="10 * v"/></trajectory></sweep></brep>
+        \\  </body>
+        \\  <exports><tessellate target="b1"/></exports>
+        \\</cdml>
+    ;
+    try std.testing.expectEqual(@as(u32, 0), cdml_eval_document(doc.ptr, doc.len));
+    try std.testing.expect(cdml_get_active_solid() != 0);
+    try std.testing.expect(get_positions_len() > 0);
+
+    try std.testing.expectEqual(CadStatus.Ok, cad_kernel_clear());
+    try std.testing.expectEqual(@as(u64, 0), cdml_get_active_solid());
+    try std.testing.expectEqual(@as(u32, 0), get_positions_len());
+    try std.testing.expectEqual(@as(u32, 0), get_indices_len());
+    try std.testing.expectEqual(@as(u32, 123456), config.runtime.max_output_triangles);
+    try std.testing.expectEqual(@as(u32, 9876543), config.runtime.eval_fuel_limit);
+
+    // Subsequent cdml() evaluation succeeds cleanly on the still-initialized session
+    try std.testing.expectEqual(@as(u32, 0), cdml_eval_document(doc.ptr, doc.len));
+    try std.testing.expect(cdml_get_active_solid() != 0);
+    try std.testing.expect(get_positions_len() > 0);
 }
