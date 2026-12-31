@@ -1,0 +1,13 @@
+{
+  "name": "ssd1306_oled",
+  "version": "1.0.0",
+  "description": "Zero-dependency 128x64 I2C SSD1306 framebuffer, Bayer 4x4 a3drlib tile blitter, and 5x7 HUD renderer.",
+  "platforms": ["espressif32", "native"],
+  "dependencies": {
+    "a3drlib": "*"
+  },
+  "build": {
+    "srcDir": "src",
+    "includeDir": "include"
+  }
+}

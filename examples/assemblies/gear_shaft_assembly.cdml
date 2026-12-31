@@ -1,0 +1,98 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<cdml version="1.1" units="mm" linear_tol="1e-7" angular_tol="1e-11">
+  <!-- Kinematic Gear & Mounting Plate Assembly (Concentric + Coincident + Gear Ratio 2:1 Mates) -->
+  <defs>
+    <var id="center_dist" value="36.0" min="28.0" max="50.0" unit="mm"/>
+    <var id="plate_t"     value="8.0"  min="4.0"  max="16.0" unit="mm"/>
+    <var id="gear_h"      value="12.0" min="6.0"  max="24.0" unit="mm"/>
+    <var id="drive_r"     value="12.0" min="8.0"  max="18.0" unit="mm"/>
+    <var id="gear_ratio"  value="2.0"  min="1.0"  max="3.0"  unit=""/>
+
+    <expr id="driven_r"   expr="center_dist - drive_r - 0.5"/>
+    <expr id="plate_hw"   expr="center_dist * 0.5 + driven_r + 8.0"/>
+    <expr id="plate_hh"   expr="driven_r + 10.0"/>
+
+    <material id="al6061" name="Aluminum 6061" color="#94A3B8">
+      <prop name="rho" value="2.70" unit="g/cm3"/>
+    </material>
+    <material id="steel_4140" name="Alloy Steel 4140" color="#475569">
+      <prop name="rho" value="7.85" unit="g/cm3"/>
+    </material>
+    <material id="brass_360" name="Free-Machining Brass 360" color="#B45309">
+      <prop name="rho" value="8.50" unit="g/cm3"/>
+    </material>
+  </defs>
+
+  <body>
+    <sketch id="sk_plate" chart="XY">
+      <wire id="w_plate" closed="true" role="outer">
+        <polyline pts="-ref(plate_hw) -ref(plate_hh); ref(plate_hw) -ref(plate_hh); ref(plate_hw) ref(plate_hh); -ref(plate_hw) ref(plate_hh)"/>
+      </wire>
+    </sketch>
+    <brep id="mount_plate" material="al6061">
+      <sweep id="sw_plate" sketch="sk_plate" cap-ends="true">
+        <trajectory><translate x="0" y="0" z-expr="ref(plate_t) * v"/></trajectory>
+      </sweep>
+    </brep>
+
+    <sketch id="sk_drive" chart="XY">
+      <wire id="w_drive" closed="true" role="outer">
+        <param-curve id="c_drive" param="t" domain="0 1"
+          u-expr="(ref(drive_r) + 1.4 * cos(12 * 2 * PI * t)) * cos(2 * PI * t)"
+          v-expr="(ref(drive_r) + 1.4 * cos(12 * 2 * PI * t)) * sin(2 * PI * t)"/>
+      </wire>
+      <wire id="w_drive_bore" closed="true" role="hole">
+        <param-curve id="c_drive_bore" param="t" domain="0 1"
+          u-expr="4.0 * cos(2 * PI * t)"
+          v-expr="4.0 * sin(2 * PI * t)"/>
+      </wire>
+    </sketch>
+    <brep id="drive_gear" material="steel_4140">
+      <sweep id="sw_drive" sketch="sk_drive" cap-ends="true">
+        <trajectory><translate x="0" y="0" z-expr="ref(gear_h) * v"/></trajectory>
+      </sweep>
+    </brep>
+
+    <sketch id="sk_driven" chart="XY">
+      <wire id="w_driven" closed="true" role="outer">
+        <param-curve id="c_driven" param="t" domain="0 1"
+          u-expr="(ref(driven_r) + 1.4 * cos(20 * 2 * PI * t)) * cos(2 * PI * t)"
+          v-expr="(ref(driven_r) + 1.4 * cos(20 * 2 * PI * t)) * sin(2 * PI * t)"/>
+      </wire>
+      <wire id="w_driven_bore" closed="true" role="hole">
+        <param-curve id="c_driven_bore" param="t" domain="0 1"
+          u-expr="5.0 * cos(2 * PI * t)"
+          v-expr="5.0 * sin(2 * PI * t)"/>
+      </wire>
+    </sketch>
+    <brep id="driven_gear" material="brass_360">
+      <sweep id="sw_driven" sketch="sk_driven" cap-ends="true">
+        <trajectory><translate x="0" y="0" z-expr="ref(gear_h) * v"/></trajectory>
+      </sweep>
+    </brep>
+
+    <assembly id="gearbox_asm" units="mm">
+      <part id="plate"  ref="mount_plate" grounded="true" material="al6061" color="#94A3B8"/>
+      <part id="pinion" ref="drive_gear"  material="steel_4140" color="#475569" translate="-15 2 18" rotate="0 0 15"/>
+      <part id="wheel"  ref="driven_gear" material="brass_360"  color="#B45309" translate="22 -3 20"/>
+
+      <mate-connector id="mc_pinion_mount" part="plate"  origin="-ref(center_dist)/2 0 ref(plate_t)" z-axis="0 0 1"/>
+      <mate-connector id="mc_wheel_mount"  part="plate"  origin="ref(center_dist)/2 0 ref(plate_t)"  z-axis="0 0 1"/>
+      <mate-connector id="mc_pinion_base"  part="pinion" origin="0 0 0" z-axis="0 0 1"/>
+      <mate-connector id="mc_wheel_base"   part="wheel"  origin="0 0 0" z-axis="0 0 1"/>
+
+      <mate id="m_pinion_axis"  type="concentric" a="mc_pinion_mount" b="mc_pinion_base"/>
+      <mate id="m_pinion_seat"  type="distance"   a="plate:top_face"  b="pinion:bottom_face" value="0.5" anti-aligned="true"/>
+      <mate id="m_wheel_axis"   type="concentric" a="mc_wheel_mount"  b="mc_wheel_base"/>
+      <mate id="m_wheel_seat"   type="distance"   a="plate:top_face"  b="wheel:bottom_face"  value="0.5" anti-aligned="true"/>
+      <mate id="m_gear_mesh"    type="gear"       a="pinion:axis"     b="wheel:axis"         ratio="ref(gear_ratio)"/>
+
+      <probe id="gear_clearance" type="min-distance" a="pinion" b="wheel"/>
+    </assembly>
+  </body>
+
+  <exports>
+    <tessellate target="gearbox_asm" chord-tol="0.05" angle-tol="0.09"/>
+    <step target="gearbox_asm"/>
+  </exports>
+</cdml>

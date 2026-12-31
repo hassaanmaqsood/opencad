@@ -1,0 +1,69 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<cdml version="1.0" units="mm" linear_tol="1e-7" angular_tol="1e-11">
+  <!-- Parametric Extruded Comb Heatsink & Thermal Mounting Base (0b00 Baseplate + 0b10 Fins + 0b01 CSG) -->
+  <defs>
+    <var id="base_w"    value="60.0" min="30.0" max="120.0" unit="mm"/>
+    <var id="base_l"    value="50.0" min="25.0" max="100.0" unit="mm"/>
+    <var id="base_t"    value="6.0"  min="3.0"  max="15.0"  unit="mm"/>
+    <var id="fin_h"     value="18.0" min="6.0"  max="40.0"  unit="mm"/>
+    <var id="fin_pitch" value="10.0" min="5.0"  max="18.0"  unit="mm"/>
+    <var id="fin_duty"  value="0.35" min="0.2"  max="0.6"   unit=""/>
+
+    <expr id="hw"      expr="base_w * 0.5"/>
+    <expr id="hl"      expr="base_l * 0.5"/>
+    <expr id="tot_h"   expr="base_t + fin_h"/>
+  </defs>
+
+  <body>
+    <chart id="ch_xy">
+      <vars>
+        <vec3 id="p0" x="0" y="0" z="0" fixed="true"/>
+        <vec3 id="e1" x="1" y="0" z="0" fixed="true"/>
+        <vec3 id="e2" x="0" y="1" z="0" fixed="true"/>
+      </vars>
+    </chart>
+
+    <sketch id="sk_base" chart="ch_xy">
+      <vars>
+        <point2d id="b0" u="-ref(hw)" v="-ref(hl)" fixed="true"/>
+        <point2d id="b1" u="ref(hw)"  v="-ref(hl)" fixed="true"/>
+        <point2d id="b2" u="ref(hw)"  v="ref(hl)"  fixed="true"/>
+        <point2d id="b3" u="-ref(hw)" v="ref(hl)"  fixed="true"/>
+      </vars>
+      <wire id="w_base" closed="true" role="outer">
+        <line p0="b0" p1="b1"/><line p0="b1" p1="b2"/>
+        <line p0="b2" p1="b3"/><line p0="b3" p1="b0"/>
+      </wire>
+    </sketch>
+
+    <brep id="solid_base">
+      <sweep id="sw_base" sketch="sk_base" cap-ends="true">
+        <trajectory><translate x="0" y="0" z-expr="ref(base_t) * v"/></trajectory>
+      </sweep>
+    </brep>
+
+    <!-- Periodic cooling fin array anchored into baseplate top -->
+    <implicit id="fin_array">
+      <domain xmin="-ref(hw) - 1" xmax="ref(hw) + 1"
+              ymin="-ref(hl) - 1" ymax="ref(hl) + 1"
+              zmin="ref(base_t) - 2" zmax="ref(tot_h) + 2"
+              octree-depth="5" qef-reg="1e-4"/>
+      <def name="k"      expr="2 * PI / ref(fin_pitch)"/>
+      <def name="d_wave" expr="-(cos(k * x) - cos(PI * ref(fin_duty))) / k"/>
+      <def name="d_box"  expr="r_intersect(abs_smooth(x, 1e-3) - (ref(hw) - 1.0), r_intersect(abs_smooth(y, 1e-3) - ref(hl), abs_smooth(z - (ref(base_t) + ref(fin_h)*0.5 - 0.5), 1e-3) - (ref(fin_h)*0.5 + 0.5)))"/>
+      <field expr="r_intersect(d_wave, d_box)"/>
+    </implicit>
+
+    <csg id="heatsink_solid">
+      <boolean id="u_heatsink" op="union" left="solid_base" right="fin_array"/>
+    </csg>
+
+    <probe id="heatsink_volume" type="volume" target="heatsink_solid"/>
+  </body>
+
+  <exports>
+    <tessellate target="heatsink_solid" chord-tol="0.03" angle-tol="0.06"/>
+    <step target="solid_base" schema="AP214"/>
+    <stl  target="heatsink_solid" binary="true"/>
+  </exports>
+</cdml>

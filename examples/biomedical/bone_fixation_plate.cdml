@@ -1,0 +1,79 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<cdml version="1.0" units="mm" linear_tol="1e-7" angular_tol="1e-11">
+  <!-- Anatomical Contoured Bone Fixation Plate (Bishop-Frame 3D Curve Sweep + Implicit Screw Bores) -->
+  <defs>
+    <var id="plate_len" value="76.0" min="45.0" max="120.0" unit="mm"/>
+    <var id="plate_w"   value="14.0" min="10.0" max="24.0"  unit="mm"/>
+    <var id="plate_t"   value="4.5"  min="2.5"  max="8.0"   unit="mm"/>
+    <var id="bone_r"    value="70.0" min="35.0" max="150.0" unit="mm"/>
+    <var id="screw_d"   value="3.8"  min="2.4"  max="5.5"   unit="mm"/>
+
+    <expr id="hl"      expr="plate_len * 0.5"/>
+    <expr id="hw"      expr="plate_w * 0.5"/>
+    <expr id="ht"      expr="plate_t * 0.5"/>
+    <expr id="sag"     expr="(hl^2) / (2 * bone_r)"/>
+    <expr id="pitch_h" expr="plate_len * 0.28"/>
+    <expr id="scr_r"   expr="screw_d * 0.5"/>
+
+    <assert id="screw_margin" expr="plate_w - screw_d - 4.0" error="screw_d leaves insufficient plate margin"/>
+  </defs>
+
+  <body>
+    <chart id="ch_sec">
+      <vars>
+        <vec3 id="p0" x="0" y="0" z="0" fixed="true"/>
+        <vec3 id="e1" x="0" y="1" z="0" fixed="true"/>
+        <vec3 id="e2" x="0" y="0" z="1" fixed="true"/>
+      </vars>
+    </chart>
+
+    <!-- Rounded oblong plate cross-section -->
+    <sketch id="sk_sec" chart="ch_sec">
+      <vars>
+        <point2d id="p0" u="-ref(hw)" v="-ref(ht)" fixed="true"/>
+        <point2d id="p1" u="ref(hw)"  v="-ref(ht)" fixed="true"/>
+        <point2d id="p2" u="ref(hw)"  v="ref(ht)"  fixed="true"/>
+        <point2d id="p3" u="-ref(hw)" v="ref(ht)"  fixed="true"/>
+      </vars>
+      <wire id="w_sec" closed="true" role="outer">
+        <line p0="p0" p1="p1"/><line p0="p1" p1="p2"/>
+        <line p0="p2" p1="p3"/><line p0="p3" p1="p0"/>
+      </wire>
+    </sketch>
+
+    <!-- Parabolic anatomical bone-contour spine along X -->
+    <curve id="c_spine" param="t" domain="-1 1"
+      x-expr="ref(hl) * t"
+      y-expr="0.0"
+      z-expr="-ref(sag) * (t^2)"/>
+
+    <brep id="solid_plate">
+      <sweep id="sw_plate" sketch="sk_sec" path="c_spine" frame="bishop" cap-ends="true"/>
+    </brep>
+
+    <!-- 4 locking bone-screw bores along contoured span -->
+    <implicit id="screw_holes">
+      <domain xmin="-ref(hl) - 2" xmax="ref(hl) + 2"
+              ymin="-ref(hw) - 2" ymax="ref(hw) + 2"
+              zmin="-ref(sag) - ref(plate_t) - 2" zmax="ref(plate_t) + 2"
+              octree-depth="5" qef-reg="1e-4"/>
+      <def name="d_1" expr="sqrt((x + ref(pitch_h) * 1.1)^2 + y^2) - ref(scr_r)"/>
+      <def name="d_2" expr="sqrt((x + ref(pitch_h) * 0.37)^2 + y^2) - ref(scr_r)"/>
+      <def name="d_3" expr="sqrt((x - ref(pitch_h) * 0.37)^2 + y^2) - ref(scr_r)"/>
+      <def name="d_4" expr="sqrt((x - ref(pitch_h) * 1.1)^2 + y^2) - ref(scr_r)"/>
+      <field expr="r_union(r_union(d_1, d_2), r_union(d_3, d_4))"/>
+    </implicit>
+
+    <csg id="bone_plate">
+      <boolean id="cut_bores" op="subtract" left="solid_plate" right="screw_holes"/>
+    </csg>
+
+    <probe id="plate_volume" type="volume" target="bone_plate"/>
+  </body>
+
+  <exports>
+    <tessellate target="bone_plate" chord-tol="0.03" angle-tol="0.06"/>
+    <step target="solid_plate" schema="AP214"/>
+    <stl  target="bone_plate" binary="true"/>
+  </exports>
+</cdml>

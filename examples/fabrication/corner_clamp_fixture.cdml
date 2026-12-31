@@ -1,0 +1,75 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<cdml version="1.0" units="mm" linear_tol="1e-7" angular_tol="1e-11">
+  <!-- 90-Degree Welding & Assembly Corner Clamp Fixture with Weld-Bead Relief & Clamp Slots -->
+  <defs>
+    <var id="arm_len"  value="80.0" min="50.0" max="140.0" unit="mm"/>
+    <var id="arm_w"    value="24.0" min="14.0" max="40.0"  unit="mm"/>
+    <var id="jaw_h"    value="18.0" min="10.0" max="35.0"  unit="mm"/>
+    <var id="relief_r" value="6.0"  min="2.0"  max="12.0"  unit="mm"/>
+    <var id="slot_w"   value="8.0"  min="4.0"  max="14.0"  unit="mm"/>
+    <var id="fillet_r" value="2.5"  min="0.5"  max="5.0"   unit="mm"/>
+
+    <expr id="slot_r"  expr="slot_w * 0.5"/>
+    <expr id="slot_xc" expr="arm_w + (arm_len - arm_w) * 0.55"/>
+
+    <assert id="arm_ok"    expr="arm_len - arm_w - 20.0" error="arm_len must exceed arm_w + 20 mm"/>
+    <assert id="slot_ok"   expr="arm_w - slot_w - 6.0"   error="slot_w exceeds arm width"/>
+  </defs>
+
+  <body>
+    <chart id="ch_xy">
+      <vars>
+        <vec3 id="p0" x="0" y="0" z="0" fixed="true"/>
+        <vec3 id="e1" x="1" y="0" z="0" fixed="true"/>
+        <vec3 id="e2" x="0" y="1" z="0" fixed="true"/>
+      </vars>
+    </chart>
+
+    <!-- 90-degree L-square frame with diagonal gusset -->
+    <sketch id="sk_clamp" chart="ch_xy">
+      <vars>
+        <point2d id="c0" u="0"            v="0"            fixed="true"/>
+        <point2d id="c1" u="ref(arm_len)" v="0"            fixed="true"/>
+        <point2d id="c2" u="ref(arm_len)" v="ref(arm_w)"   fixed="true"/>
+        <point2d id="c3" u="ref(arm_w)"   v="ref(arm_w)"   fixed="true"/>
+        <point2d id="c4" u="ref(arm_w)"   v="ref(arm_len)" fixed="true"/>
+        <point2d id="c5" u="0"            v="ref(arm_len)" fixed="true"/>
+      </vars>
+      <wire id="w_L" closed="true" role="outer">
+        <line p0="c0" p1="c1"/><line p0="c1" p1="c2"/><line p0="c2" p1="c3"/>
+        <line p0="c3" p1="c4"/><line p0="c4" p1="c5"/><line p0="c5" p1="c0"/>
+      </wire>
+    </sketch>
+
+    <brep id="solid_frame">
+      <sweep id="sw_frame" sketch="sk_clamp" cap-ends="true">
+        <trajectory><translate x="0" y="0" z-expr="ref(jaw_h) * v"/></trajectory>
+      </sweep>
+      <fillet id="fillet_outer" edge-predicate="abs(tz) > 0.99" radius-expr="ref(fillet_r)"/>
+    </brep>
+
+    <!-- Inner corner weld-bead relief hole + slotted F-clamp pockets on both arms -->
+    <implicit id="clamp_cutouts">
+      <domain xmin="-2" xmax="ref(arm_len) + 2"
+              ymin="-2" ymax="ref(arm_len) + 2"
+              zmin="-2" zmax="ref(jaw_h) + 2"
+              octree-depth="5" qef-reg="1e-4"/>
+      <def name="d_relief" expr="sqrt((x - ref(arm_w))^2 + (y - ref(arm_w))^2) - ref(relief_r)"/>
+      <def name="d_slot_x" expr="r_intersect(abs_smooth(x - ref(slot_xc), 1e-3) - (ref(arm_len)-ref(arm_w))*0.28, abs_smooth(y - ref(arm_w)*0.5, 1e-3) - ref(slot_r))"/>
+      <def name="d_slot_y" expr="r_intersect(abs_smooth(y - ref(slot_xc), 1e-3) - (ref(arm_len)-ref(arm_w))*0.28, abs_smooth(x - ref(arm_w)*0.5, 1e-3) - ref(slot_r))"/>
+      <field expr="r_union(d_relief, r_union(d_slot_x, d_slot_y))"/>
+    </implicit>
+
+    <csg id="clamp_solid">
+      <boolean id="cut_clamp" op="subtract" left="solid_frame" right="clamp_cutouts"/>
+    </csg>
+
+    <probe id="clamp_volume" type="volume" target="clamp_solid"/>
+  </body>
+
+  <exports>
+    <tessellate target="clamp_solid" chord-tol="0.03" angle-tol="0.06"/>
+    <step target="solid_frame" schema="AP214"/>
+    <stl  target="clamp_solid" binary="true"/>
+  </exports>
+</cdml>

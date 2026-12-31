@@ -1,0 +1,84 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<cdml version="1.0" units="mm" linear_tol="1e-7" angular_tol="1e-11">
+  <!-- Self-Centering Perpendicular Drill & Dowel Alignment Jig -->
+  <defs>
+    <var id="stock_w"      value="30.0" min="16.0" max="60.0"  unit="mm"/>
+    <var id="jig_len"      value="68.0" min="40.0" max="120.0" unit="mm"/>
+    <var id="jig_h"        value="26.0" min="16.0" max="45.0"  unit="mm"/>
+    <var id="bushing_d"    value="8.0"  min="3.0"  max="16.0"  unit="mm"/>
+    <var id="hole_spacing" value="28.0" min="14.0" max="50.0"  unit="mm"/>
+    <var id="fillet_r"     value="3.0"  min="0.5"  max="6.0"   unit="mm"/>
+
+    <expr id="jig_w"      expr="stock_w + 16.0"/>
+    <expr id="half_w"     expr="jig_w * 0.5"/>
+    <expr id="half_l"     expr="jig_len * 0.5"/>
+    <expr id="chan_h"     expr="jig_h * 0.42"/>
+    <expr id="bus_r"      expr="bushing_d * 0.5"/>
+    <expr id="half_sp"    expr="hole_spacing * 0.5"/>
+
+    <assert id="spacing_ok" expr="jig_len - hole_spacing - bushing_d - 8.0" error="holes exceed jig length margin"/>
+    <assert id="bushing_ok" expr="stock_w - bushing_d - 4.0"                error="bushing_d exceeds stock width"/>
+  </defs>
+
+  <body>
+    <chart id="ch_xy">
+      <vars>
+        <vec3 id="p0" x="0" y="0" z="0" fixed="true"/>
+        <vec3 id="e1" x="1" y="0" z="0" fixed="true"/>
+        <vec3 id="e2" x="0" y="1" z="0" fixed="true"/>
+      </vars>
+    </chart>
+
+    <!-- Constrained outer saddle block -->
+    <sketch id="sk_jig" chart="ch_xy" max-iter="80">
+      <vars>
+        <point2d id="v0" u="-34" v="-23"/><point2d id="v1" u="34" v="-23"/>
+        <point2d id="v2" u="34"  v="23"/> <point2d id="v3" u="-34" v="23"/>
+      </vars>
+      <wire id="w_outer" closed="true" role="outer">
+        <curve id="s0" degree="1" ctrl="v0 v1" weights="1 1" knots="0 0 1 1"/>
+        <curve id="s1" degree="1" ctrl="v1 v2" weights="1 1" knots="0 0 1 1"/>
+        <curve id="s2" degree="1" ctrl="v2 v3" weights="1 1" knots="0 0 1 1"/>
+        <curve id="s3" degree="1" ctrl="v3 v0" weights="1 1" knots="0 0 1 1"/>
+      </wire>
+      <constraints>
+        <residual id="cx" expr="v0.u + v1.u"/><residual id="cy" expr="v0.v + v3.v"/>
+        <residual id="sy" expr="v2.u + v3.u"/><residual id="h0" expr="v1.v - v0.v"/>
+        <residual id="h1" expr="v2.v - v3.v"/><residual id="ot" expr="dot(v1 - v0, v2 - v1)"/>
+        <residual id="ln" expr="dot(v1 - v0, v1 - v0) - ref(jig_len)^2"/>
+        <residual id="wd" expr="dot(v2 - v1, v2 - v1) - ref(jig_w)^2"/>
+      </constraints>
+    </sketch>
+
+    <brep id="solid_block">
+      <sweep id="sw_block" sketch="sk_jig" cap-ends="true">
+        <trajectory><translate x="0" y="0" z-expr="ref(jig_h) * v"/></trajectory>
+      </sweep>
+      <fillet id="fillet_corners" edge-predicate="abs(tz) > 0.99" radius-expr="ref(fillet_r)"/>
+    </brep>
+
+    <!-- Bottom centering saddle channel + twin vertical drill bushing bores -->
+    <implicit id="jig_cutouts">
+      <domain xmin="-ref(half_l) - 2" xmax="ref(half_l) + 2"
+              ymin="-ref(half_w) - 2" ymax="ref(half_w) + 2"
+              zmin="-2" zmax="ref(jig_h) + 2"
+              octree-depth="5" qef-reg="1e-4"/>
+      <def name="d_chan" expr="r_intersect(abs_smooth(y, 1e-3) - ref(stock_w)*0.5, z - ref(chan_h))"/>
+      <def name="d_h1"   expr="sqrt((x - ref(half_sp))^2 + y^2) - ref(bus_r)"/>
+      <def name="d_h2"   expr="sqrt((x + ref(half_sp))^2 + y^2) - ref(bus_r)"/>
+      <field expr="r_union(d_chan, r_union(d_h1, d_h2))"/>
+    </implicit>
+
+    <csg id="jig_solid">
+      <boolean id="cut_jig" op="subtract" left="solid_block" right="jig_cutouts"/>
+    </csg>
+
+    <probe id="jig_volume" type="volume" target="jig_solid"/>
+  </body>
+
+  <exports>
+    <tessellate target="jig_solid" chord-tol="0.03" angle-tol="0.06"/>
+    <step target="solid_block" schema="AP214"/>
+    <stl  target="jig_solid" binary="true"/>
+  </exports>
+</cdml>

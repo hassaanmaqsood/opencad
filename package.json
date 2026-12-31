@@ -1,0 +1,47 @@
+{
+  "name": "opencad",
+  "version": "0.1.0",
+  "description": "Zero-account GitHub-distributed OpenCAD WebAssembly Core & Web Component",
+  "type": "module",
+  "main": "./opencad.mjs",
+  "module": "./opencad.mjs",
+  "types": "./opencad.d.ts",
+  "bin": {
+    "opencad-mcp": "./opencad-mcp.mjs"
+  },
+  "exports": {
+    ".": {
+      "import": "./opencad.mjs",
+      "types": "./opencad.d.ts"
+    },
+    "./element": {
+      "import": "./opencad-element.mjs"
+    },
+    "./mcp": {
+      "import": "./opencad-mcp.mjs"
+    }
+  },
+  "files": [
+    "opencad.mjs",
+    "opencad.d.ts",
+    "opencad-element.mjs",
+    "opencad-mcp.mjs",
+    "cad_core.wasm",
+    "cad_kernel.wasm",
+    "cad_kernel_single.wasm",
+    "README.md",
+    "skill.md",
+    "examples",
+    "python",
+    "rust"
+  ],
+  "keywords": [
+    "cad",
+    "b-rep",
+    "wasm",
+    "parametric",
+    "web-component"
+  ],
+  "author": "OpenCAD Contributors",
+  "license": "Apache-2.0"
+}

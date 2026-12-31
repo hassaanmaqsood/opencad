@@ -1,0 +1,88 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<cdml version="1.0" units="mm" linear_tol="1e-7" angular_tol="1e-11">
+  <!-- Automotive Vented Brake Rotor & Hub Adapter (0b00 Turned Rotor + 0b10 Radial Vents & Lug Bores + 0b01 CSG) -->
+  <defs>
+    <var id="rotor_od"    value="260.0" min="180.0" max="360.0" unit="mm"/>
+    <var id="hat_od"      value="135.0" min="90.0"  max="180.0" unit="mm"/>
+    <var id="center_bore" value="64.0"  min="45.0"  max="90.0"  unit="mm"/>
+    <var id="disc_t"      value="24.0"  min="16.0"  max="36.0"  unit="mm"/>
+    <var id="hat_h"       value="38.0"  min="22.0"  max="60.0"  unit="mm"/>
+    <var id="lug_pcd"     value="108.0" min="88.0"  max="130.0" unit="mm"/>
+
+    <expr id="r_outer" expr="rotor_od * 0.5"/>
+    <expr id="r_hat"   expr="hat_od * 0.5"/>
+    <expr id="r_bore"  expr="center_bore * 0.5"/>
+    <expr id="r_lug"   expr="lug_pcd * 0.5"/>
+    <expr id="vent_h"  expr="disc_t * 0.38"/>
+
+    <assert id="hat_ok"  expr="rotor_od - hat_od - 30.0"   error="rotor_od must exceed hat_od"/>
+    <assert id="lug_ok"  expr="hat_od - lug_pcd - 16.0"    error="lug_pcd too close to hat outer edge"/>
+    <assert id="bore_ok" expr="lug_pcd - center_bore - 18" error="lug_pcd too close to center_bore"/>
+  </defs>
+
+  <body>
+    <chart id="ch_xz">
+      <vars>
+        <vec3 id="p0" x="0" y="0" z="0" fixed="true"/>
+        <vec3 id="e1" x="1" y="0" z="0" fixed="true"/>
+        <vec3 id="e2" x="0" y="0" z="1" fixed="true"/>
+      </vars>
+    </chart>
+
+    <!-- Stepped friction disc + hub hat cross-section -->
+    <sketch id="sk_rotor" chart="ch_xz">
+      <vars>
+        <point2d id="r0" u="ref(r_hat) - 10.0" v="0"            fixed="true"/>
+        <point2d id="r1" u="ref(r_outer)"      v="0"            fixed="true"/>
+        <point2d id="r2" u="ref(r_outer)"      v="ref(disc_t)"  fixed="true"/>
+        <point2d id="r3" u="ref(r_hat)"        v="ref(disc_t)"  fixed="true"/>
+        <point2d id="r4" u="ref(r_hat)"        v="ref(hat_h)"   fixed="true"/>
+        <point2d id="r5" u="ref(r_bore)"       v="ref(hat_h)"   fixed="true"/>
+        <point2d id="r6" u="ref(r_bore)"       v="ref(hat_h) - 8.0" fixed="true"/>
+        <point2d id="r7" u="ref(r_hat) - 10.0" v="ref(hat_h) - 8.0" fixed="true"/>
+      </vars>
+      <wire id="w_rotor" closed="true" role="outer">
+        <line p0="r0" p1="r1"/><line p0="r1" p1="r2"/><line p0="r2" p1="r3"/><line p0="r3" p1="r4"/>
+        <line p0="r4" p1="r5"/><line p0="r5" p1="r6"/><line p0="r6" p1="r7"/><line p0="r7" p1="r0"/>
+      </wire>
+    </sketch>
+
+    <brep id="solid_rotor_blank">
+      <solid_revolve sketch="sk_rotor" axis_origin="vec3(0, 0, 0)" axis_direction="vec3(0, 0, 1)" angle="360.0"/>
+    </brep>
+
+    <!-- Symmetric 4-bolt wheel lug pattern + radial internal rotor cooling slots -->
+    <implicit id="rotor_cutouts">
+      <domain xmin="-ref(r_outer) - 2" xmax="ref(r_outer) + 2"
+              ymin="-ref(r_outer) - 2" ymax="ref(r_outer) + 2"
+              zmin="-2" zmax="ref(hat_h) + 2"
+              octree-depth="5" qef-reg="1e-4"/>
+      <def name="r_xy"   expr="sqrt(x^2 + y^2 + 1e-4)"/>
+      <def name="d_l1"   expr="sqrt((x - ref(r_lug))^2 + y^2) - 7.5"/>
+      <def name="d_l2"   expr="sqrt((x + ref(r_lug))^2 + y^2) - 7.5"/>
+      <def name="d_l3"   expr="sqrt(x^2 + (y - ref(r_lug))^2) - 7.5"/>
+      <def name="d_l4"   expr="sqrt(x^2 + (y + ref(r_lug))^2) - 7.5"/>
+      <def name="d_lugs" expr="r_union(r_union(d_l1, d_l2), r_union(d_l3, d_l4))"/>
+
+      <!-- 8 angularly periodic radial cooling channels in mid-plane of friction disc -->
+      <def name="ang_wave" expr="abs_smooth(x^2 - y^2, 1e-2) / (r_xy^2 + 1e-2)"/>
+      <def name="d_rad"    expr="r_intersect((ref(r_hat) + 4.0) - r_xy, r_xy - (ref(r_outer) + 2.0))"/>
+      <def name="d_zvent"  expr="abs_smooth(z - ref(disc_t)*0.5, 1e-3) - ref(vent_h)*0.5"/>
+      <def name="d_vents"  expr="r_intersect(r_intersect(d_rad, d_zvent), 0.35 - ang_wave)"/>
+
+      <field expr="r_union(d_lugs, d_vents)"/>
+    </implicit>
+
+    <csg id="brake_rotor">
+      <boolean id="cut_rotor" op="subtract" left="solid_rotor_blank" right="rotor_cutouts"/>
+    </csg>
+
+    <probe id="rotor_volume" type="volume" target="brake_rotor"/>
+  </body>
+
+  <exports>
+    <tessellate target="brake_rotor" chord-tol="0.05" angle-tol="0.08"/>
+    <step target="solid_rotor_blank" schema="AP214"/>
+    <stl  target="brake_rotor" binary="true"/>
+  </exports>
+</cdml>

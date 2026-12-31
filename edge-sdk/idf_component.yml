@@ -1,0 +1,11 @@
+version: "1.0.0"
+description: "Zero-heap embedded C99/C++17 B-Rep and Implicit CAD library for ESP32/RISC-V/ARM/AVR"
+url: "https://github.com/hassaanmaqsood/opencad"
+repository: "https://github.com/hassaanmaqsood/opencad-edge.git"
+targets:
+  - esp32
+  - esp32s2
+  - esp32s3
+  - esp32c3
+  - esp32c6
+  - esp32h2

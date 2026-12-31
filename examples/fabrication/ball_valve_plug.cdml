@@ -1,0 +1,45 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<cdml version="1.0" units="mm" linear_tol="1e-7" angular_tol="1e-11">
+  <!-- Morphs Spherical Ball Valve Plug <-> Cross-Drilled Manifold Block via flat_mix -->
+  <defs>
+    <var id="ball_d"      value="36.0" min="18.0" max="70.0" unit="mm"/>
+    <var id="port_d"      value="18.0" min="6.0"  max="40.0" unit="mm"/>
+    <var id="stem_slot_w" value="6.0"  min="3.0"  max="14.0" unit="mm"/>
+    <var id="stem_slot_d" value="6.0"  min="3.0"  max="14.0" unit="mm"/>
+    <var id="flat_mix"    value="0.0"  min="0.0"  max="1.0"  unit=""/>
+
+    <expr id="ball_r" expr="ball_d * 0.5"/>
+    <expr id="port_r" expr="port_d * 0.5"/>
+    <expr id="dom_r"  expr="ball_r + 3.0"/>
+
+    <assert id="port_ok" expr="ball_d - port_d - 6.0"      error="port_d exceeds valve ball diameter"/>
+    <assert id="slot_ok" expr="ball_d - stem_slot_w - 6.0" error="stem slot width exceeds ball diameter"/>
+  </defs>
+
+  <body>
+    <implicit id="valve_plug">
+      <domain xmin="-ref(dom_r)" xmax="ref(dom_r)"
+              ymin="-ref(dom_r)" ymax="ref(dom_r)"
+              zmin="-ref(dom_r)" zmax="ref(dom_r)"
+              octree-depth="5" qef-reg="1e-4"/>
+
+      <def name="d_sphere" expr="sqrt(x^2 + y^2 + z^2) - ref(ball_r)"/>
+      <def name="d_box"    expr="r_intersect(abs_smooth(x, 1e-3) - ref(ball_r)*0.92, r_intersect(abs_smooth(y, 1e-3) - ref(ball_r)*0.92, abs_smooth(z, 1e-3) - ref(ball_r)*0.92))"/>
+      <def name="d_body"   expr="(1.0 - ref(flat_mix)) * d_sphere + ref(flat_mix) * d_box"/>
+
+      <!-- Main flow port bore along X, plus top rectangular stem drive slot along Z -->
+      <def name="d_port"   expr="sqrt(y^2 + z^2) - ref(port_r)"/>
+      <def name="d_slot"   expr="r_intersect(abs_smooth(x, 1e-3) - ref(ball_r), r_intersect(abs_smooth(y, 1e-3) - ref(stem_slot_w)*0.5, (ref(ball_r) - ref(stem_slot_d)) - z))"/>
+      <def name="d_cut"    expr="r_union(d_port, d_slot)"/>
+
+      <field expr="r_intersect(d_body, -d_cut)"/>
+    </implicit>
+
+    <probe id="valve_volume" type="volume" target="valve_plug"/>
+  </body>
+
+  <exports>
+    <tessellate target="valve_plug" chord-tol="0.03" angle-tol="0.06"/>
+    <stl target="valve_plug" binary="true"/>
+  </exports>
+</cdml>

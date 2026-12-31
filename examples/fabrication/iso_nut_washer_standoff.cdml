@@ -1,0 +1,98 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<cdml version="1.0" units="mm" linear_tol="1e-7" angular_tol="1e-11">
+  <!-- Folds Hex Nut, Jam Nut, Flange Nut, Washer, and Hex Standoff into One Parametric File -->
+  <defs>
+    <var id="thread_d"     value="8.0"  min="3.0"  max="12.0" unit="mm"/>
+    <var id="hex_s"        value="15.0" min="13.5" max="32.0" unit="mm"/>
+    <var id="nut_h"        value="6.5"  min="1.0"  max="32.0" unit="mm"/>
+    <var id="flange_scale" value="1.25" min="1.0"  max="1.6"  unit=""/>
+    <var id="round_mix"    value="0.0"  min="0.0"  max="1.0"  unit=""/>
+
+    <expr id="bore_r"   expr="thread_d * 0.5"/>
+    <expr id="hex_r"    expr="hex_s * 0.5 / sqrt(0.75)"/>
+    <expr id="base_h"   expr="nut_h * 0.25"/>
+
+    <assert id="wall_ok" expr="hex_s * 0.5 - bore_r - 0.8" error="hex_s must leave wall thickness around bore"/>
+  </defs>
+
+  <body>
+    <chart id="ch_bot">
+      <vars>
+        <vec3 id="p0" x="0" y="0" z="0" fixed="true"/>
+        <vec3 id="e1" x="1" y="0" z="0" fixed="true"/>
+        <vec3 id="e2" x="0" y="1" z="0" fixed="true"/>
+      </vars>
+    </chart>
+    <chart id="ch_mid">
+      <vars>
+        <vec3 id="p0" x="0" y="0" z="ref(base_h)" fixed="true"/>
+        <vec3 id="e1" x="1" y="0" z="0" fixed="true"/>
+        <vec3 id="e2" x="0" y="1" z="0" fixed="true"/>
+      </vars>
+    </chart>
+    <chart id="ch_top">
+      <vars>
+        <vec3 id="p0" x="0" y="0" z="ref(nut_h)" fixed="true"/>
+        <vec3 id="e1" x="1" y="0" z="0" fixed="true"/>
+        <vec3 id="e2" x="0" y="1" z="0" fixed="true"/>
+      </vars>
+    </chart>
+
+    <!-- Bottom flange collar (blends hex perimeter <-> circular washer via round_mix) -->
+    <sketch id="sk_bot" chart="ch_bot">
+      <wire id="w_bot" closed="true" role="outer">
+        <param-curve id="c_bot" param="t" domain="0 1"
+          u-expr="ref(flange_scale) * (ref(round_mix) * ref(hex_s)*0.55 + (1.0 - ref(round_mix)) * (ref(hex_s)*0.5 / cos(PI/6 * (1.0 - abs_smooth(2.0 * abs_smooth(cos(3*PI*t), 0.02) - 1.0, 0.02))))) * cos(2*PI*t)"
+          v-expr="ref(flange_scale) * (ref(round_mix) * ref(hex_s)*0.55 + (1.0 - ref(round_mix)) * (ref(hex_s)*0.5 / cos(PI/6 * (1.0 - abs_smooth(2.0 * abs_smooth(cos(3*PI*t), 0.02) - 1.0, 0.02))))) * sin(2*PI*t)"/>
+      </wire>
+      <wire id="w_bore_b" closed="true" role="hole">
+        <param-curve id="c_bb" param="t" domain="0 1"
+          u-expr="ref(bore_r) * cos(2*PI*t)"
+          v-expr="ref(bore_r) * sin(2*PI*t)"/>
+      </wire>
+    </sketch>
+
+    <!-- Upper hex/round body -->
+    <sketch id="sk_mid" chart="ch_mid">
+      <wire id="w_mid" closed="true" role="outer">
+        <param-curve id="c_mid" param="t" domain="0 1"
+          u-expr="(ref(round_mix) * ref(hex_s)*0.55 + (1.0 - ref(round_mix)) * (ref(hex_s)*0.5 / cos(PI/6 * (1.0 - abs_smooth(2.0 * abs_smooth(cos(3*PI*t), 0.02) - 1.0, 0.02))))) * cos(2*PI*t)"
+          v-expr="(ref(round_mix) * ref(hex_s)*0.55 + (1.0 - ref(round_mix)) * (ref(hex_s)*0.5 / cos(PI/6 * (1.0 - abs_smooth(2.0 * abs_smooth(cos(3*PI*t), 0.02) - 1.0, 0.02))))) * sin(2*PI*t)"/>
+      </wire>
+      <wire id="w_bore_m" closed="true" role="hole">
+        <param-curve id="c_bm" param="t" domain="0 1"
+          u-expr="ref(bore_r) * cos(2*PI*t)"
+          v-expr="ref(bore_r) * sin(2*PI*t)"/>
+      </wire>
+    </sketch>
+
+    <sketch id="sk_top" chart="ch_top">
+      <wire id="w_top" closed="true" role="outer">
+        <param-curve id="c_top" param="t" domain="0 1"
+          u-expr="(ref(round_mix) * ref(hex_s)*0.55 + (1.0 - ref(round_mix)) * (ref(hex_s)*0.5 / cos(PI/6 * (1.0 - abs_smooth(2.0 * abs_smooth(cos(3*PI*t), 0.02) - 1.0, 0.02))))) * cos(2*PI*t)"
+          v-expr="(ref(round_mix) * ref(hex_s)*0.55 + (1.0 - ref(round_mix)) * (ref(hex_s)*0.5 / cos(PI/6 * (1.0 - abs_smooth(2.0 * abs_smooth(cos(3*PI*t), 0.02) - 1.0, 0.02))))) * sin(2*PI*t)"/>
+      </wire>
+      <wire id="w_bore_t" closed="true" role="hole">
+        <param-curve id="c_bt" param="t" domain="0 1"
+          u-expr="ref(bore_r) * cos(2*PI*t)"
+          v-expr="ref(bore_r) * sin(2*PI*t)"/>
+      </wire>
+    </sketch>
+
+    <brep id="nut_solid">
+      <loft id="lf_nut" continuity="G0" cap-ends="true">
+        <section v="0.0"  sketch="sk_bot"/>
+        <section v="0.25" sketch="sk_mid"/>
+        <section v="1.0"  sketch="sk_top"/>
+      </loft>
+    </brep>
+
+    <probe id="nut_volume" type="volume" target="nut_solid"/>
+  </body>
+
+  <exports>
+    <tessellate target="nut_solid" chord-tol="0.02" angle-tol="0.05"/>
+    <step target="nut_solid" schema="AP214"/>
+    <stl  target="nut_solid" binary="true"/>
+  </exports>
+</cdml>
